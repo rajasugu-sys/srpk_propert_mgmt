@@ -3,6 +3,7 @@ import type {
   AuthSession,
   AutoLockTimerMode,
 } from '../types/estate';
+import { formatErrorMessage } from '../utils/errorFormat';
 
 export const AUTH_SESSION_STORAGE_KEY = 'srpk_auth_session_v1';
 export const LAST_ACTIVITY_TS_KEY = 'srpk_last_activity_ts_v1';
@@ -300,7 +301,7 @@ export async function probePreviewSessionHealth(): Promise<
   }
 }
 
-async function postAuthJson<TResponse extends { ok?: boolean; error?: string }>(
+async function postAuthJson<TResponse extends { ok?: boolean; error?: unknown }>(
   url: string,
   payload: Record<string, unknown>,
   fallbackError: string,
@@ -402,7 +403,10 @@ async function postAuthJson<TResponse extends { ok?: boolean; error?: string }>(
   if (!res.ok || !parsed.ok) {
     return {
       ok: false,
-      error: parsed.error || fallbackError,
+      error: formatErrorMessage(
+        parsed.error !== undefined ? parsed.error : parsed,
+        fallbackError
+      ),
     };
   }
 
@@ -461,7 +465,10 @@ export async function resetPasswordWithIdentifier(payload: {
   if (!result.ok) return result;
   return {
     ok: true,
-    message: result.data.message || 'Password updated. You can sign in now.',
+    message: formatErrorMessage(
+      result.data.message,
+      'Password updated. You can sign in now.'
+    ),
   };
 }
 
@@ -484,7 +491,10 @@ export async function changeAccountPassword(
   if (!result.ok) return result;
   return {
     ok: true,
-    message: result.data.message || 'Password changed successfully.',
+    message: formatErrorMessage(
+      result.data.message,
+      'Password changed successfully.'
+    ),
   };
 }
 
@@ -512,17 +522,23 @@ export async function fetchMasterAdminPin(
     const res = await fetch('/api/auth/master-pin', {
       headers: getAuthFetchHeaders(authToken),
     });
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       masterAdminPin?: string;
-      error?: string;
+      error?: unknown;
     };
     if (!res.ok || !data.ok || !data.masterAdminPin) {
-      return { ok: false, error: data.error || 'Unable to load Master Admin PIN.' };
+      return {
+        ok: false,
+        error: formatErrorMessage(
+          data.error !== undefined ? data.error : data,
+          'Unable to load Master Admin PIN.'
+        ),
+      };
     }
-    return { ok: true, masterAdminPin: data.masterAdminPin };
-  } catch {
-    return { ok: false, error: 'Unable to reach server.' };
+    return { ok: true, masterAdminPin: String(data.masterAdminPin) };
+  } catch (err) {
+    return { ok: false, error: formatErrorMessage(err, 'Unable to reach server.') };
   }
 }
 
@@ -536,16 +552,22 @@ export async function updateMasterAdminPin(
       headers: getAuthFetchHeaders(authToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       masterAdminPin?: string;
-      error?: string;
+      error?: unknown;
     };
     if (!res.ok || !data.ok || !data.masterAdminPin) {
-      return { ok: false, error: data.error || 'Unable to update Master Admin PIN.' };
+      return {
+        ok: false,
+        error: formatErrorMessage(
+          data.error !== undefined ? data.error : data,
+          'Unable to update Master Admin PIN.'
+        ),
+      };
     }
-    return { ok: true, masterAdminPin: data.masterAdminPin };
-  } catch {
-    return { ok: false, error: 'Unable to reach server.' };
+    return { ok: true, masterAdminPin: String(data.masterAdminPin) };
+  } catch (err) {
+    return { ok: false, error: formatErrorMessage(err, 'Unable to reach server.') };
   }
 }

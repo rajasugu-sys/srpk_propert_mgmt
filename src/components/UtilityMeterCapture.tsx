@@ -24,6 +24,7 @@ import {
   extractBillOrMeterWithGemini,
   WaterMeterOcrResult,
 } from '../services/ocrService';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
 interface UtilityMeterCaptureProps {
@@ -261,7 +262,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     } catch (err) {
       updateDraft(
         unit,
-        { errorMsg: err instanceof Error ? err.message : 'EB OCR failed.' },
+        { errorMsg: formatErrorMessage(err, 'EB OCR failed.') },
         false
       );
     } finally {
@@ -307,7 +308,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       updateDraft(
         unit,
         {
-          errorMsg: err instanceof Error ? err.message : 'Water meter OCR failed.',
+          errorMsg: formatErrorMessage(err, 'Water meter OCR failed.'),
         },
         false
       );
@@ -584,14 +585,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         {globalError && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{globalError}</span>
+            <span>{safeUiText(globalError)}</span>
           </div>
         )}
 
         {savedToast && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
             <Check className="w-4 h-4 text-[#489E44] shrink-0" />
-            <span>{savedToast}</span>
+            <span>{safeUiText(savedToast)}</span>
           </div>
         )}
 
@@ -741,7 +742,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
 
                     {draft.ebOcrNote && (
                       <div className="text-[11px] font-semibold text-[#3E8E41]">
-                        {draft.ebOcrNote}
+                        {safeUiText(draft.ebOcrNote)}
                       </div>
                     )}
                   </div>
@@ -894,14 +895,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
 
                     {draft.waterOcrNote && (
                       <div className="text-[11px] font-semibold text-[#3E8E41]">
-                        {draft.waterOcrNote}
+                        {safeUiText(draft.waterOcrNote)}
                       </div>
                     )}
                   </div>
 
                   {draft.errorMsg && (
                     <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] font-semibold text-rose-700">
-                      {draft.errorMsg}
+                      {safeUiText(draft.errorMsg)}
                     </div>
                   )}
                 </div>

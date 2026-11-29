@@ -28,6 +28,7 @@ import {
   isPlatformBiometricSupported,
 } from '../services/biometricAuth';
 import type { AccessType, AuthSession } from '../types/estate';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 
 type AuthScreenMode = 'login' | 'signup' | 'reset';
 
@@ -112,7 +113,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     setIsSubmitting(false);
 
     if (res.ok === false) {
-      setError(res.error || 'Authentication failed.');
+      setError(formatErrorMessage(res.error, 'Authentication failed.'));
       setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
@@ -135,7 +136,10 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     if (!webauthnRes.ok) {
       setIsBiometricPending(false);
       setError(
-        'error' in webauthnRes ? webauthnRes.error : 'Biometric verification failed.'
+        formatErrorMessage(
+          'error' in webauthnRes ? webauthnRes.error : webauthnRes,
+          'Biometric verification failed.'
+        )
       );
       return;
     }
@@ -144,7 +148,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     setIsBiometricPending(false);
 
     if (sessionRes.ok === false) {
-      setError(sessionRes.error || 'Biometric sign-in rejected.');
+      setError(formatErrorMessage(sessionRes.error, 'Biometric sign-in rejected.'));
       setNeedsSessionRefresh(Boolean(sessionRes.needsSessionRefresh));
       return;
     }
@@ -176,7 +180,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     setIsSubmitting(false);
 
     if (res.ok === false) {
-      setError(res.error || 'Could not complete registration.');
+      setError(formatErrorMessage(res.error, 'Could not complete registration.'));
       setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
@@ -207,12 +211,12 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     setIsSubmitting(false);
 
     if (res.ok === false) {
-      setError(res.error || 'Password reset failed.');
+      setError(formatErrorMessage(res.error, 'Password reset failed.'));
       setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
-    setSuccessMsg(res.message);
+    setSuccessMsg(formatErrorMessage(res.message, 'Password reset successfully.'));
     setIdentifier(resetIdentifier.trim());
     setPassword('');
     setResetNewPassword('');
@@ -274,7 +278,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           >
             <div className="flex items-center gap-2 min-w-0">
               <Lock className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{lockNotice}</span>
+              <span className="truncate">{safeUiText(lockNotice)}</span>
             </div>
             {onDismissNotice && (
               <button
@@ -295,7 +299,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-[#3E8E41]"
           >
             <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="leading-relaxed">{successMsg}</span>
+            <span className="leading-relaxed">{safeUiText(successMsg)}</span>
           </div>
         )}
 
@@ -306,7 +310,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           >
             <div className="flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{error}</span>
+              <span className="leading-relaxed">{safeUiText(error)}</span>
             </div>
             {needsSessionRefresh && (
               <button

@@ -17,6 +17,7 @@ import {
 } from '../types/estate';
 import { formatBillingMonthLabel, formatINR } from '../utils/billingEngine';
 import { EbOcrResult, extractBillOrMeterWithGemini } from '../services/ocrService';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
 interface MaintenanceViewProps {
@@ -134,7 +135,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
         setOcrError('Could not detect a payable amount from the uploaded Common EB bill.');
       }
     } catch (err) {
-      setOcrError(err instanceof Error ? err.message : 'OCR extraction failed.');
+      setOcrError(formatErrorMessage(err, 'OCR extraction failed.'));
     } finally {
       setIsScanningOcr(false);
       e.target.value = '';
@@ -302,10 +303,14 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             />
 
             {ocrMessage && (
-              <div className="text-xs font-semibold text-[#3E8E41]">{ocrMessage}</div>
+              <div className="text-xs font-semibold text-[#3E8E41]">
+                {safeUiText(ocrMessage)}
+              </div>
             )}
             {ocrError && (
-              <div className="text-xs font-semibold text-rose-600">{ocrError}</div>
+              <div className="text-xs font-semibold text-rose-600">
+                {safeUiText(ocrError)}
+              </div>
             )}
           </div>
 
@@ -378,7 +383,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
           {savedToast && (
             <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
               <Check className="w-4 h-4 text-[#489E44] shrink-0" />
-              <span>{savedToast}</span>
+              <span>{safeUiText(savedToast)}</span>
             </div>
           )}
 

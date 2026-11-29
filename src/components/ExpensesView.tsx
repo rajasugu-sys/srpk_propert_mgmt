@@ -37,6 +37,7 @@ import {
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
 import { exportExpensesSummaryPdf } from '../utils/expensePdfExport';
+import { safeUiText } from '../utils/errorFormat';
 
 const EXPENSES_VIEW_MODE_KEY = 'srpk_expenses_view_mode_v1';
 type ExpenseViewMode = 'card' | 'table';
@@ -999,7 +1000,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
 
               {editError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {editError}
+                  {safeUiText(editError)}
                 </div>
               )}
 

@@ -20,6 +20,7 @@ import {
   TenantRecord,
   Unit,
 } from '../types/estate';
+import { safeUiText } from '../utils/errorFormat';
 
 interface RequestsViewProps {
   properties: PropertyHouse[];
@@ -581,7 +582,7 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
 
               {formError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {formError}
+                  {safeUiText(formError)}
                 </div>
               )}
 

@@ -42,6 +42,7 @@ import type {
   SyncDiagnostics,
   SyncStatus,
 } from '../types/estate';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { PWAInstallButton } from './PWAControls';
 
 interface SettingsModalProps {
@@ -172,7 +173,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const res = await updateMasterAdminPin(session.authToken, { mode: 'generate' });
     setMasterPinBusy(false);
     if (!res.ok) {
-      setAccessError('error' in res ? res.error : 'Could not rotate Master Admin PIN.');
+      setAccessError(
+        formatErrorMessage(
+          'error' in res ? res.error : res,
+          'Could not rotate Master Admin PIN.'
+        )
+      );
       return;
     }
     setMasterPin(res.masterAdminPin);
@@ -199,7 +205,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
     setMasterPinBusy(false);
     if (!res.ok) {
-      setAccessError('error' in res ? res.error : 'Could not save Master Admin PIN.');
+      setAccessError(
+        formatErrorMessage(
+          'error' in res ? res.error : res,
+          'Could not save Master Admin PIN.'
+        )
+      );
       return;
     }
     setMasterPin(res.masterAdminPin);
@@ -421,7 +432,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         : 'bg-rose-100 text-rose-800'
                     }`}
                   >
-                    HTTP {diagnostics.httpStatus ?? '—'}
+                    HTTP {safeUiText(diagnostics.httpStatus, '—')}
                   </span>
                 ) : (
                   <span className="text-[11px] text-gray-500 font-medium">
@@ -439,7 +450,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         : 'border-rose-200 bg-rose-50 text-rose-900'
                     }`}
                   >
-                    <div className="font-semibold break-words">{diagnostics.message}</div>
+                    <div className="font-semibold break-words">
+                      {safeUiText(diagnostics.message)}
+                    </div>
                     <div className="text-[10px] font-mono opacity-80 mt-0.5">
                       Checked: {new Date(diagnostics.testedAt).toLocaleTimeString()}
                     </div>
@@ -465,7 +478,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             </span>
                           </div>
                           <span className="font-mono text-[10px] text-gray-500 shrink-0">
-                            {typeof ts.rows === 'number' ? `${ts.rows}r` : ts.httpStatus || 'err'}
+                            {typeof ts.rows === 'number'
+                              ? `${ts.rows}r`
+                              : safeUiText(ts.httpStatus, 'err')}
                           </span>
                         </div>
                       ))}
@@ -569,7 +584,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {masterPinStatus && (
               <div className="text-[11px] font-semibold text-[#3E8E41]">
-                {masterPinStatus}
+                {safeUiText(masterPinStatus)}
               </div>
             )}
           </section>
@@ -677,20 +692,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {accessError && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-800">
-                {accessError}
+                {safeUiText(accessError)}
               </div>
             )}
 
             {savedNotice && (
               <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-[#3E8E41]">
                 <Check className="w-4 h-4 text-[#489E44] shrink-0" />
-                <span>{savedNotice}</span>
+                <span>{safeUiText(savedNotice)}</span>
               </div>
             )}
 
             {pullFeedback && (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-[#3E8E41] break-words">
-                {pullFeedback}
+                {safeUiText(pullFeedback)}
               </div>
             )}
 
@@ -780,7 +795,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     : 'border-rose-200 bg-rose-50 text-rose-800'
                 }`}
               >
-                {pushFeedback.message}
+                {safeUiText(pushFeedback.message)}
               </div>
             )}
           </section>

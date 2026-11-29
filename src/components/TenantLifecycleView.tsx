@@ -34,6 +34,7 @@ import {
   getTenureRemainingInfo,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
 interface TenantLifecycleViewProps {
@@ -380,7 +381,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       if (mode === 'onboard') setOnboardAgreement(parsed);
       else setEditAgreement(parsed);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to attach agreement.';
+      const msg = formatErrorMessage(err, 'Failed to attach agreement.');
       if (mode === 'onboard') setOnboardError(msg);
       else setEditError(msg);
     } finally {
@@ -1268,7 +1269,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
               {onboardError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {onboardError}
+                  {safeUiText(onboardError)}
                 </div>
               )}
 
@@ -1652,7 +1653,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
               {editError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {editError}
+                  {safeUiText(editError)}
                 </div>
               )}
 

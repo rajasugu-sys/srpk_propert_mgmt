@@ -90,6 +90,7 @@ import {
   isInvoiceProtectedFromAutoSync,
   resolveEbCollectionMode,
 } from './utils/billingEngine';
+import { formatErrorMessage, safeUiText } from './utils/errorFormat';
 
 const LOCAL_STORAGE_KEY = 'srpk_hierarchy_estate_v5';
 
@@ -144,16 +145,27 @@ function migrateTenantRecord(raw: Record<string, unknown>): TenantRecord {
     }
   }
 
+  const sanitizedDeductions: DeductionRow[] | undefined = Array.isArray(deductions)
+    ? deductions.map((d, idx) => {
+        const rec = (d && typeof d === 'object' ? d : {}) as unknown as Record<string, unknown>;
+        return {
+          id: safeUiText(rec.id, `ded-${idx}`),
+          deduction_reason: safeUiText(rec.deduction_reason ?? rec.label, 'Deduction'),
+          amount: toNum(rec.amount, 0),
+        };
+      })
+    : undefined;
+
   return {
-    id: String(raw.id || ''),
-    property_id: String(raw.property_id || ''),
-    unit_id: String(raw.unit_id || ''),
-    full_name: String(raw.full_name || ''),
-    whatsapp_phone: String(raw.whatsapp_phone || ''),
+    id: safeUiText(raw.id, ''),
+    property_id: safeUiText(raw.property_id, ''),
+    unit_id: safeUiText(raw.unit_id, ''),
+    full_name: safeUiText(raw.full_name, ''),
+    whatsapp_phone: safeUiText(raw.whatsapp_phone, ''),
     move_in_date: moveIn,
     tenure_months: tenure,
     lease_end_date: endDate,
-    move_out_date: raw.move_out_date ? String(raw.move_out_date) : null,
+    move_out_date: raw.move_out_date ? safeUiText(raw.move_out_date, '') || null : null,
     lease_type: raw.lease_type === 'Lease' ? 'Lease' : 'Rental',
     monthly_rent: toNum(raw.monthly_rent, 0),
     security_deposit: toNum(raw.security_deposit, 0),
@@ -164,8 +176,10 @@ function migrateTenantRecord(raw: Record<string, unknown>): TenantRecord {
     initial_water_reading_2: toNum(raw.initial_water_reading_2, 0),
     is_active: toBool(raw.is_active, true),
     agreement_file: agreementFile,
-    agreement_url: raw.agreement_url ? String(raw.agreement_url) : agreementFile?.server_url || '',
-    deductions,
+    agreement_url: raw.agreement_url
+      ? safeUiText(raw.agreement_url, '')
+      : agreementFile?.server_url || '',
+    deductions: sanitizedDeductions,
     final_refundable_amount:
       raw.final_refundable_amount !== undefined && raw.final_refundable_amount !== ''
         ? toNum(raw.final_refundable_amount, 0)
@@ -240,14 +254,31 @@ function migrateInvoiceRecord(rawInv: Record<string, unknown>): InvoiceRecord {
         ? String(rawEbPaidDate).trim()
         : null;
 
+  const sanitizedBldgItems = bldgItems.map((item) => ({
+    name: safeUiText((item as { name?: unknown })?.name, 'Item'),
+    amount: toNum((item as { amount?: unknown })?.amount, 0),
+  }));
+
   return {
     ...(rawInv as unknown as InvoiceRecord),
+    id: safeUiText(rawInv.id, ''),
+    property_id: safeUiText(rawInv.property_id, ''),
+    property_name: safeUiText(rawInv.property_name, ''),
+    unit_id: safeUiText(rawInv.unit_id, ''),
+    unit_name: safeUiText(rawInv.unit_name, ''),
+    unit_type: safeUiText(rawInv.unit_type, ''),
+    floor: safeUiText(rawInv.floor, ''),
+    tenant_id: safeUiText(rawInv.tenant_id, ''),
+    tenant_name: safeUiText(rawInv.tenant_name, ''),
+    whatsapp_phone: safeUiText(rawInv.whatsapp_phone, ''),
+    billing_month: safeUiText(rawInv.billing_month, ''),
+    generated_at: safeUiText(rawInv.generated_at, new Date().toISOString()),
     rent_amount: toNum(rawInv.rent_amount, 0),
     tenant_cleaning_fee: cleaningFee,
     building_maintenance_total: toNum(rawInv.building_maintenance_total, 0),
     building_unit_count: toNum(rawInv.building_unit_count, 0),
     building_maintenance_share: toNum(rawInv.building_maintenance_share, 0),
-    building_maintenance_items: bldgItems,
+    building_maintenance_items: sanitizedBldgItems,
     eb_amount: toNum(rawInv.eb_amount, 0),
     eb_paid_to_owner: ebPaidToOwner,
     eb_collection_mode: ebCollectionMode,
@@ -291,20 +322,20 @@ const VALID_EXPENSE_CATEGORIES = new Set<ExpenseCategory>([
 ]);
 
 function migrateExpenseRecord(raw: Record<string, unknown>): ExpenseRecord {
-  const dateStr = String(raw.date || new Date().toISOString().slice(0, 10));
-  const rawMonth = String(raw.month || '').trim();
+  const dateStr = safeUiText(raw.date, new Date().toISOString().slice(0, 10));
+  const rawMonth = safeUiText(raw.month, '').trim();
   const monthStr = rawMonth || dateStr.slice(0, 7);
-  const rawCategory = String(raw.category || 'Other') as ExpenseCategory;
+  const rawCategory = safeUiText(raw.category, 'Other') as ExpenseCategory;
   return {
-    id: String(raw.id || `EXP-${Date.now()}`),
+    id: safeUiText(raw.id, `EXP-${Date.now()}`),
     date: dateStr,
     month: monthStr,
-    house_id: String(raw.house_id || 'OTHER'),
-    house_name: String(raw.house_name || 'General / Other'),
+    house_id: safeUiText(raw.house_id, 'OTHER'),
+    house_name: safeUiText(raw.house_name, 'General / Other'),
     category: VALID_EXPENSE_CATEGORIES.has(rawCategory) ? rawCategory : 'Other',
-    description: String(raw.description || ''),
+    description: safeUiText(raw.description, ''),
     amount: Math.max(0, toNum(raw.amount, 0)),
-    created_by: String(raw.created_by || 'Owner'),
+    created_by: safeUiText(raw.created_by, 'Owner'),
   };
 }
 
@@ -534,25 +565,29 @@ function parsePulledTables(
   expenses: ExpenseRecord[];
 } {
   const properties: PropertyHouse[] = (tables.Properties || []).map((r) => ({
-    property_id: String(r.property_id || r.recordId || ''),
-    property_name: String(r.property_name || ''),
-    address: String(r.address || ''),
+    property_id: safeUiText(r.property_id || r.recordId, ''),
+    property_name: safeUiText(r.property_name, ''),
+    address: safeUiText(r.address, ''),
     total_floors: toNum(r.total_floors, 1),
-    common_eb_rr_number: String(r.common_eb_rr_number || ''),
+    common_eb_rr_number: safeUiText(r.common_eb_rr_number, ''),
     utility_provider: r.utility_provider === 'TNEB' ? 'TNEB' : 'BESCOM',
   }));
 
   const units: Unit[] = (tables.Units || []).map((r) => ({
-    unit_id: String(r.unit_id || r.recordId || ''),
-    property_id: String(r.property_id || ''),
-    unit_name: String(r.unit_name || ''),
-    unit_type: String(r.unit_type || ''),
-    floor: String(r.floor || 'Ground Floor'),
-    eb_rr_number: String(r.eb_rr_number || ''),
-    water_rr_number: String(r.water_rr_number || ''),
-    water_rr_number2: r.water_rr_number2 ? String(r.water_rr_number2) : undefined,
+    unit_id: safeUiText(r.unit_id || r.recordId, ''),
+    property_id: safeUiText(r.property_id, ''),
+    unit_name: safeUiText(r.unit_name, ''),
+    unit_type: safeUiText(r.unit_type, ''),
+    floor: safeUiText(r.floor, 'Ground Floor'),
+    eb_rr_number: safeUiText(r.eb_rr_number, ''),
+    water_rr_number: safeUiText(r.water_rr_number, ''),
+    water_rr_number2: r.water_rr_number2
+      ? safeUiText(r.water_rr_number2, '') || undefined
+      : undefined,
     status: r.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
-    current_tenant_id: r.current_tenant_id ? String(r.current_tenant_id) : null,
+    current_tenant_id: r.current_tenant_id
+      ? safeUiText(r.current_tenant_id, '') || null
+      : null,
     last_water_reading_1: toNum(r.last_water_reading_1, 0),
     last_water_reading_2: toNum(r.last_water_reading_2, 0),
   }));
@@ -589,22 +624,30 @@ function parsePulledTables(
         charges = [];
       }
     }
+    const normalizedCharges = (Array.isArray(charges) ? charges : []).map((c, idx) => {
+      const rec = (c && typeof c === 'object' ? c : {}) as Record<string, unknown>;
+      return {
+        id: safeUiText(rec.id, `hc-${idx}`),
+        charge_name: safeUiText(rec.charge_name, 'Charge'),
+        charge_amount: toNum(rec.charge_amount, 0),
+      };
+    });
     return {
-      id: String(r.id || r.recordId || ''),
-      property_id: String(r.property_id || ''),
-      billing_month: String(r.billing_month || ''),
+      id: safeUiText(r.id || r.recordId, ''),
+      property_id: safeUiText(r.property_id, ''),
+      billing_month: safeUiText(r.billing_month, ''),
       common_eb_amount: toNum(r.common_eb_amount, 0),
-      additional_charges: charges as HouseMaintenanceBill['additional_charges'],
+      additional_charges: normalizedCharges,
       total_house_maintenance: toNum(r.total_house_maintenance, 0),
-      updated_at: String(r.updated_at || new Date().toISOString()),
+      updated_at: safeUiText(r.updated_at, new Date().toISOString()),
     };
   });
 
   const utilityReadings: UtilityReading[] = (tables.UtilityReadings || []).map((r) => ({
-    id: String(r.id || r.recordId || ''),
-    property_id: String(r.property_id || ''),
-    unit_id: String(r.unit_id || ''),
-    billing_month: String(r.billing_month || ''),
+    id: safeUiText(r.id || r.recordId, ''),
+    property_id: safeUiText(r.property_id, ''),
+    unit_id: safeUiText(r.unit_id, ''),
+    billing_month: safeUiText(r.billing_month, ''),
     eb_bill_amount: toNum(r.eb_bill_amount, 0),
     eb_paid_to_owner: toBool(r.eb_paid_to_owner, true),
     prev_reading_1: toNum(r.prev_reading_1, 0),
@@ -614,7 +657,7 @@ function parsePulledTables(
     net_consumption: toNum(r.net_consumption, 0),
     water_rate: toNum(r.water_rate, 45),
     water_bill_amount: toNum(r.water_bill_amount, 0),
-    captured_at: String(r.captured_at || new Date().toISOString()),
+    captured_at: safeUiText(r.captured_at, new Date().toISOString()),
   }));
 
   const invoices: InvoiceRecord[] = (tables.Invoices || []).map((raw) =>
@@ -705,15 +748,22 @@ export default function App() {
       setSyncStatus('Syncing...');
 
       const res = await pullAllFromGoogleSheet();
+      const errMsg = formatErrorMessage(
+        res.error,
+        'Could not pull from Google Sheet. Check Sync Diagnostics in Settings.'
+      );
       if (res.diagnostics) {
-        setSyncDiagnostics(res.diagnostics);
+        setSyncDiagnostics({
+          ...res.diagnostics,
+          message: formatErrorMessage(res.diagnostics.message, errMsg),
+        });
       } else {
         setSyncDiagnostics({
           connected: res.ok,
           authMode: res.mode,
           httpStatus: res.httpStatus ?? (res.ok ? 200 : 403),
           tokenStatus: res.ok ? 'Active' : 'Auth Required',
-          message: res.error || 'Could not read Google Sheet.',
+          message: res.ok ? 'Synced from Google Sheet.' : errMsg,
           testedAt: new Date().toISOString(),
           tabStatuses: res.tabStatuses,
         });
@@ -722,10 +772,7 @@ export default function App() {
       if (!res.ok || !res.data || res.existingTabsCount === 0) {
         setSyncStatus('Offline/Error');
         if (!silent) {
-          setPullFeedback(
-            res.error ||
-              'Could not pull from Google Sheet. Check Sync Diagnostics in Settings.'
-          );
+          setPullFeedback(errMsg);
         }
         setIsPulling(false);
         return res;
@@ -765,7 +812,7 @@ export default function App() {
     []
   );
 
-  const lockApp = useCallback((noticeMessage: string) => {
+  const lockApp = useCallback((noticeMessage: unknown) => {
     savePersistedAuthSession(null);
     setSession(null);
     setShowSettingsModal(false);
@@ -773,7 +820,7 @@ export default function App() {
     setShowBiometricPrompt(false);
     setBiometricPromptFeedback(null);
     setActiveView('dashboard');
-    setLockNotice(noticeMessage);
+    setLockNotice(formatErrorMessage(noticeMessage, 'Session locked.'));
   }, []);
 
   // 2. Hydrate from server-side /api/estate, fetch Sheets status, then Auto-Pull when authenticated
@@ -785,8 +832,13 @@ export default function App() {
           headers: getAuthFetchHeaders(authToken),
         });
         if (res.status === 401 || res.status === 403) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          lockApp(errBody.error || 'Session expired or access revoked.');
+          const errBody = (await res.json().catch(() => ({}))) as { error?: unknown };
+          lockApp(
+            formatErrorMessage(
+              errBody.error !== undefined ? errBody.error : errBody,
+              'Session expired or access revoked.'
+            )
+          );
           return;
         }
         const payload = res.ok ? await res.json() : null;
@@ -976,7 +1028,10 @@ export default function App() {
       );
     } else {
       setBiometricPromptFeedback(
-        'error' in res ? res.error : 'Biometric enrollment failed.'
+        formatErrorMessage(
+          'error' in res ? res.error : res,
+          'Biometric enrollment failed.'
+        )
       );
     }
   };
@@ -1020,7 +1075,15 @@ export default function App() {
         setPushDeviceCount(res.subscriptionCount);
       }
     }
-    setPushFeedback({ ok: res.ok, message: res.message });
+    setPushFeedback({
+      ok: res.ok,
+      message: formatErrorMessage(
+        res.message,
+        res.ok
+          ? 'Phone Push Notifications enabled on this device!'
+          : 'Failed enabling push notifications.'
+      ),
+    });
     setPushBusy(false);
   };
 
@@ -1029,7 +1092,15 @@ export default function App() {
     setPushBusy(true);
     setPushFeedback(null);
     const res = await sendTestPhonePush(session.authToken);
-    setPushFeedback({ ok: res.ok, message: res.message });
+    setPushFeedback({
+      ok: res.ok,
+      message: formatErrorMessage(
+        res.message,
+        res.ok
+          ? 'Test push notification sent.'
+          : 'Failed sending test push notification.'
+      ),
+    });
     setPushBusy(false);
   };
 
@@ -1040,7 +1111,14 @@ export default function App() {
     setPullFeedback(null);
 
     const result = await testConnectionAndSyncNow(datasetRef.current);
-    setSyncDiagnostics(result.diagnostics);
+    const safeDiagMessage = formatErrorMessage(
+      result.diagnostics?.message,
+      'Google Sheets sync check completed.'
+    );
+    setSyncDiagnostics({
+      ...result.diagnostics,
+      message: safeDiagMessage,
+    });
 
     if (result.action === 'pulled' && result.pulledData) {
       const pulled = parsePulledTables(result.pulledData, datasetRef.current.tenants);
@@ -1052,7 +1130,7 @@ export default function App() {
         },
       }));
       setSyncStatus('Synced');
-      setPullFeedback(result.diagnostics.message);
+      setPullFeedback(safeDiagMessage);
     } else if (result.action === 'initialized_sheet') {
       setSyncStatus('Synced');
       setDataset((prev) => ({
@@ -1062,10 +1140,10 @@ export default function App() {
           last_synced_at: new Date().toISOString(),
         },
       }));
-      setPullFeedback(result.diagnostics.message);
+      setPullFeedback(safeDiagMessage);
     } else {
       setSyncStatus('Offline/Error');
-      setPullFeedback(result.diagnostics.message);
+      setPullFeedback(safeDiagMessage);
     }
 
     setIsTestingConnection(false);
@@ -1077,8 +1155,15 @@ export default function App() {
     setSyncStatus('Syncing...');
 
     const res = await pushAllTablesToGoogleSheet(datasetRef.current);
+    const pushErrMsg = formatErrorMessage(
+      res.error,
+      'Failed to push all tables to Google Sheet.'
+    );
     if (res.diagnostics) {
-      setSyncDiagnostics(res.diagnostics);
+      setSyncDiagnostics({
+        ...res.diagnostics,
+        message: formatErrorMessage(res.diagnostics.message, pushErrMsg),
+      });
     } else {
       setSyncDiagnostics({
         connected: res.ok,
@@ -1087,7 +1172,7 @@ export default function App() {
         tokenStatus: res.ok ? 'Active' : 'Auth Required',
         message: res.ok
           ? `Pushed all ${REQUIRED_SHEET_TABS.length} tables to Google Sheet (${SPREADSHEET_ID}).`
-          : res.error || 'Failed to push all tables to Google Sheet.',
+          : pushErrMsg,
         testedAt: new Date().toISOString(),
         tabStatuses: res.tabStatuses,
       });
@@ -1108,7 +1193,7 @@ export default function App() {
       );
     } else {
       setSyncStatus('Offline/Error');
-      setPullFeedback(res.error || 'Failed to push all tables to Google Sheet.');
+      setPullFeedback(pushErrMsg);
     }
     setIsPushingAll(false);
   };
@@ -1125,13 +1210,17 @@ export default function App() {
         settings: { ...prev.settings, last_synced_at: new Date().toISOString() },
       }));
     } else {
+      const syncErrMsg = formatErrorMessage(
+        res.error,
+        `Failed to auto-sync ${table} to Google Sheet.`
+      );
       setSyncStatus('Offline/Error');
       setSyncDiagnostics({
         connected: false,
         authMode: res.authMode || 'none',
         httpStatus: res.httpStatus || 403,
         tokenStatus: res.tokenStatus || 'Auth Required',
-        message: res.error || `Failed to auto-sync ${table} to Google Sheet.`,
+        message: syncErrMsg,
         testedAt: new Date().toISOString(),
         tabStatuses: REQUIRED_SHEET_TABS.map((t) => ({
           tab: t,
@@ -1139,7 +1228,7 @@ export default function App() {
           httpStatus: t === table ? res.httpStatus : undefined,
         })),
       });
-      setPullFeedback(res.error || `Failed to auto-sync ${table} to Google Sheet.`);
+      setPullFeedback(syncErrMsg);
     }
   }, [session?.accessType]);
 
@@ -1600,7 +1689,7 @@ export default function App() {
               </p>
               {biometricPromptFeedback && (
                 <p className="text-[11px] font-semibold text-rose-700 mt-1">
-                  {biometricPromptFeedback}
+                  {safeUiText(biometricPromptFeedback)}
                 </p>
               )}
             </div>
@@ -1628,7 +1717,7 @@ export default function App() {
       {/* Compact Sync Notification Banner */}
       {pullFeedback && !showSettingsModal && (
         <div className="mx-3 mt-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#3E8E41] print:hidden">
-          <span className="min-w-0 flex-1 break-words">{pullFeedback}</span>
+          <span className="min-w-0 flex-1 break-words">{safeUiText(pullFeedback)}</span>
           <div className="flex items-center gap-1.5 shrink-0">
             <a
               href={SPREADSHEET_URL}

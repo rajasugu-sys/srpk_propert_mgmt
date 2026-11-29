@@ -27,6 +27,7 @@ import {
   calculateLeaseEndDate,
   getTenureRemainingInfo,
 } from './src/utils/billingEngine.ts';
+import { formatErrorMessage } from './src/utils/errorFormat.ts';
 import type {
   AccessType,
   AccountAccessStatus,
@@ -1027,7 +1028,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Sign-in failed.',
+        error: formatErrorMessage(err, 'Sign-in failed.'),
       });
     }
   });
@@ -1165,7 +1166,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Sign-up failed.',
+        error: formatErrorMessage(err, 'Sign-up failed.'),
       });
     }
   });
@@ -1236,7 +1237,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Password reset failed.',
+        error: formatErrorMessage(err, 'Password reset failed.'),
       });
     }
   });
@@ -1295,7 +1296,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed changing password.',
+        error: formatErrorMessage(err, 'Failed changing password.'),
       });
     }
   });
@@ -1340,7 +1341,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Biometric sign-in failed.',
+        error: formatErrorMessage(err, 'Biometric sign-in failed.'),
       });
     }
   });
@@ -1392,7 +1393,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed updating Master Admin PIN.',
+        error: formatErrorMessage(err, 'Failed updating Master Admin PIN.'),
       });
     }
   });
@@ -1425,8 +1426,7 @@ async function startServer() {
         },
       });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to load estate data';
+      const message = formatErrorMessage(err, 'Failed to load estate data');
       res.status(500).json({ error: message });
     }
   });
@@ -1477,8 +1477,7 @@ async function startServer() {
       await persistEstateDataset(mergedDataset);
       res.json({ ok: true, savedAt: new Date().toISOString() });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to persist estate data';
+      const message = formatErrorMessage(err, 'Failed to persist estate data');
       res.status(500).json({ error: message });
     }
   });
@@ -1512,8 +1511,7 @@ async function startServer() {
         mimeType: mimeType || 'application/octet-stream',
       });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to store lease agreement';
+      const message = formatErrorMessage(err, 'Failed to store lease agreement');
       res.status(500).json({ error: message });
     }
   });
@@ -1677,8 +1675,7 @@ async function startServer() {
       const parsed = JSON.parse((response.text || '{}').trim());
       res.json({ ok: true, mode, extracted: parsed });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Gemini OCR extraction failed';
+      const message = formatErrorMessage(err, 'Gemini OCR extraction failed');
       console.error('OCR error:', message);
       res.status(500).json({ error: message });
     }
@@ -1707,11 +1704,24 @@ async function startServer() {
         }).toString(),
       });
 
-      const data = await tokenRes.json().catch(() => ({}));
+      const data = (await tokenRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        expires_in?: number;
+        error?: unknown;
+        error_description?: unknown;
+      };
+      if (!tokenRes.ok || !data.access_token) {
+        const errMsg = formatErrorMessage(
+          data,
+          `Google OAuth2 token exchange failed (HTTP ${tokenRes.status}).`
+        );
+        res.status(tokenRes.status).json({ error: errMsg });
+        return;
+      }
       res.status(tokenRes.status).json(data);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'OAuth2 token relay failed.',
+        error: formatErrorMessage(err, 'OAuth2 token relay failed.'),
       });
     }
   });
@@ -1860,8 +1870,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.send(text);
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to read Google Sheet endpoint';
+      const message = formatErrorMessage(err, 'Failed to read Google Sheet endpoint');
       res.status(502).json({ httpStatus: 502, error: message });
     }
   });
@@ -1883,10 +1892,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Unable to load VAPID public key.',
+        error: formatErrorMessage(err, 'Unable to load VAPID public key.'),
       });
     }
   });
@@ -1907,8 +1913,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error ? err.message : 'Unable to check push status.',
+        error: formatErrorMessage(err, 'Unable to check push status.'),
       });
     }
   });
@@ -1966,10 +1971,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed saving push subscription.',
+        error: formatErrorMessage(err, 'Failed saving push subscription.'),
       });
     }
   });
@@ -1997,10 +1999,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed removing push subscription.',
+        error: formatErrorMessage(err, 'Failed removing push subscription.'),
       });
     }
   });
@@ -2050,10 +2049,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed sending test push notification.',
+        error: formatErrorMessage(err, 'Failed sending test push notification.'),
       });
     }
   });
@@ -2101,10 +2097,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed executing monthly reminder trigger.',
+        error: formatErrorMessage(err, 'Failed executing monthly reminder trigger.'),
       });
     }
   });

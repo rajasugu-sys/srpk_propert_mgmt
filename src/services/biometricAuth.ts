@@ -1,3 +1,5 @@
+import { formatErrorMessage } from '../utils/errorFormat';
+
 const WEBAUTHN_STORAGE_KEY = 'srpk_webauthn_credentials_v1';
 
 export interface StoredBiometricCredential {
@@ -116,9 +118,10 @@ function mapWebAuthnError(err: unknown): string {
       return 'A biometric passkey is already registered on this device.';
     }
   }
-  return err instanceof Error
-    ? err.message
-    : 'Biometric authentication could not complete on this browser.';
+  return formatErrorMessage(
+    err,
+    'Biometric authentication could not complete on this browser.'
+  );
 }
 
 export async function registerPlatformBiometric(

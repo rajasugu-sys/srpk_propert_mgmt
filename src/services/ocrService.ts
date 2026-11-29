@@ -31,6 +31,7 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 import { AUTH_SESSION_STORAGE_KEY, getAuthFetchHeaders } from '../config/authConfig';
+import { formatErrorMessage } from '../utils/errorFormat';
 
 export async function extractBillOrMeterWithGemini(
   file: File,
@@ -57,9 +58,17 @@ export async function extractBillOrMeterWithGemini(
     }),
   });
 
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `OCR extraction failed (${res.status})`);
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: unknown;
+    extracted?: EbOcrResult | WaterMeterOcrResult;
+  };
+  if (!res.ok || !data.extracted) {
+    throw new Error(
+      formatErrorMessage(
+        data.error !== undefined ? data.error : data,
+        `OCR extraction failed (${res.status})`
+      )
+    );
   }
 
   return data.extracted;

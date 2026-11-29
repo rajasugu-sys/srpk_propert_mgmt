@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import { formatErrorMessage, safeUiText } from './utils/errorFormat';
 
 async function clearAppCachesAndReload(): Promise<void> {
   try {
@@ -50,10 +51,10 @@ class AppErrorBoundary extends React.Component<
     this.state = { hasError: false, message: '' };
   }
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error?.message || 'Unexpected rendering error.',
+      message: formatErrorMessage(error, 'Unexpected rendering error.'),
     };
   }
 
@@ -74,7 +75,7 @@ class AppErrorBoundary extends React.Component<
               </p>
               {this.state.message && (
                 <p className="text-[11px] font-mono text-rose-600 break-words pt-1">
-                  {this.state.message}
+                  {safeUiText(this.state.message)}
                 </p>
               )}
             </div>

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { formatErrorMessage } from '../src/utils/errorFormat.ts';
 
 export type SyncTable =
   | 'Properties'
@@ -368,8 +369,8 @@ async function mintTokenViaServiceAccountKey(creds: ParsedSaCreds): Promise<{
   const data = (await tokenRes.json().catch(() => ({}))) as {
     access_token?: string;
     expires_in?: number;
-    error?: string;
-    error_description?: string;
+    error?: unknown;
+    error_description?: unknown;
   };
 
   if (!tokenRes.ok || !data.access_token) {
@@ -377,10 +378,10 @@ async function mintTokenViaServiceAccountKey(creds: ParsedSaCreds): Promise<{
       ok: false,
       httpStatus: tokenRes.status,
       tokenStatus: 'Secret JWT Exchange Failed',
-      error:
-        data.error_description ||
-        data.error ||
-        `Google OAuth2 token endpoint returned HTTP ${tokenRes.status}.`,
+      error: formatErrorMessage(
+        data,
+        `Google OAuth2 token endpoint returned HTTP ${tokenRes.status}.`
+      ),
     };
   }
 
@@ -581,9 +582,8 @@ async function fetchSheetsApiJson<T>(
   }
 
   if (!res.ok) {
-    const errObj = json as { error?: { message?: string; status?: string } };
     throw new SheetsServerError(
-      errObj?.error?.message || `Google Sheets API error (HTTP ${res.status})`,
+      formatErrorMessage(json, `Google Sheets API error (HTTP ${res.status})`),
       res.status
     );
   }
@@ -828,7 +828,7 @@ export async function syncTableServer(
       httpStatus,
       authMode,
       tokenStatus,
-      error: err instanceof Error ? err.message : `Failed to sync ${table} to Google Sheet.`,
+      error: formatErrorMessage(err, `Failed to sync ${table} to Google Sheet.`),
     };
   }
 }
@@ -867,7 +867,10 @@ export async function pushAllTablesServer(
   if (!tokenInfo) {
     const tokenRes = await getGoogleSheetsAccessToken();
     if (!tokenRes.ok || !tokenRes.accessToken || tokenRes.authMode === 'none') {
-      const msg = tokenRes.error || 'Google Sheets authentication failed.';
+      const msg = formatErrorMessage(
+        tokenRes.error,
+        'Google Sheets authentication failed.'
+      );
       return {
         ok: false,
         httpStatus: tokenRes.httpStatus,
@@ -932,7 +935,7 @@ export async function pushAllTablesServer(
       });
 
       if (!res.ok) {
-        const msg = res.error || `Failed pushing ${tab}.`;
+        const msg = formatErrorMessage(res.error, `Failed pushing ${tab}.`);
         return {
           ok: false,
           httpStatus: res.httpStatus || 500,
@@ -973,7 +976,7 @@ export async function pushAllTablesServer(
     };
   } catch (err) {
     const httpStatus = err instanceof SheetsServerError ? err.httpStatus : 500;
-    const rawMsg = err instanceof Error ? err.message : 'Failed to push tables to Google Sheet.';
+    const rawMsg = formatErrorMessage(err, 'Failed to push tables to Google Sheet.');
     const msg =
       httpStatus === 403 || httpStatus === 404
         ? `${rawMsg} — Verify Editor access on Google Sheet ${HARDCODED_SPREADSHEET_ID}.`
@@ -1028,7 +1031,10 @@ export async function pullAllFromSheetServer(): Promise<{
 
   const tokenRes = await getGoogleSheetsAccessToken();
   if (!tokenRes.ok || !tokenRes.accessToken || tokenRes.authMode === 'none') {
-    const msg = tokenRes.error || 'Google Sheets authentication not configured.';
+    const msg = formatErrorMessage(
+      tokenRes.error,
+      'Google Sheets authentication not configured.'
+    );
     const tabStatuses = REQUIRED_SHEET_TABS.map((tab) => ({
       tab,
       ok: false,
@@ -1168,8 +1174,10 @@ export async function pullAllFromSheetServer(): Promise<{
     };
   } catch (err) {
     const httpStatus = err instanceof SheetsServerError ? err.httpStatus : 403;
-    const rawMsg =
-      err instanceof Error ? err.message : 'Failed to read Google Sheet via API v4.';
+    const rawMsg = formatErrorMessage(
+      err,
+      'Failed to read Google Sheet via API v4.'
+    );
     const msg =
       httpStatus === 403 || httpStatus === 404
         ? `${rawMsg} — Confirm Editor access on Sheet ${HARDCODED_SPREADSHEET_ID}.`
@@ -1212,7 +1220,10 @@ export async function testConnectionAndSyncServer(
   const tokenRes = await getGoogleSheetsAccessToken(true);
 
   if (!tokenRes.ok || !tokenRes.accessToken || tokenRes.authMode === 'none') {
-    const msg = tokenRes.error || 'Could not authenticate with Google Sheets.';
+    const msg = formatErrorMessage(
+      tokenRes.error,
+      'Could not authenticate with Google Sheets.'
+    );
     return {
       action: 'failed',
       diagnostics: {
@@ -1292,7 +1303,7 @@ export async function testConnectionAndSyncServer(
     };
   } catch (err) {
     const httpStatus = err instanceof SheetsServerError ? err.httpStatus : 403;
-    const rawMsg = err instanceof Error ? err.message : 'Google Sheets API request failed.';
+    const rawMsg = formatErrorMessage(err, 'Google Sheets API request failed.');
     const msg =
       httpStatus === 403 || httpStatus === 404
         ? `${rawMsg} — Confirm Editor access on Google Sheet ${HARDCODED_SPREADSHEET_ID}.`

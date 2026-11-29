@@ -1,4 +1,5 @@
 import { EstateDataset, SyncDiagnostics, TabSyncStatus } from '../types/estate';
+import { formatErrorMessage } from '../utils/errorFormat';
 
 export type SyncTable =
   | 'Properties'
@@ -341,18 +342,18 @@ async function getClientBearerToken(forceRefresh = false): Promise<{
     const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
       access_token?: string;
       expires_in?: number;
-      error?: string;
-      error_description?: string;
+      error?: unknown;
+      error_description?: unknown;
     };
 
     if (!tokenRes.ok || !tokenJson.access_token) {
       return {
         ok: false,
         httpStatus: tokenRes.status || 401,
-        error:
-          tokenJson.error_description ||
-          tokenJson.error ||
-          `Google OAuth2 token exchange failed (HTTP ${tokenRes.status}).`,
+        error: formatErrorMessage(
+          tokenJson,
+          `Google OAuth2 token exchange failed (HTTP ${tokenRes.status}).`
+        ),
       };
     }
 
@@ -370,10 +371,10 @@ async function getClientBearerToken(forceRefresh = false): Promise<{
     return {
       ok: false,
       httpStatus: 500,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Web Crypto JWT signing failed for Google Sheets.',
+      error: formatErrorMessage(
+        err,
+        'Web Crypto JWT signing failed for Google Sheets.'
+      ),
     };
   }
 }
@@ -413,9 +414,8 @@ async function fetchClientSheetsJson<T>(
   }
 
   if (!res.ok) {
-    const errObj = json as { error?: { message?: string } };
     throw new ClientSheetsApiError(
-      errObj?.error?.message || `Google Sheets API error (HTTP ${res.status})`,
+      formatErrorMessage(json, `Google Sheets API error (HTTP ${res.status})`),
       res.status
     );
   }
@@ -684,7 +684,7 @@ async function pullClientDirect(accessToken: string): Promise<PullSheetsResult> 
     };
   } catch (err) {
     const httpStatus = err instanceof ClientSheetsApiError ? err.httpStatus : 403;
-    const msg = err instanceof Error ? err.message : 'Failed to pull from Google Sheet.';
+    const msg = formatErrorMessage(err, 'Failed to pull from Google Sheet.');
     const tabStatuses = REQUIRED_SHEET_TABS.map((tab) => ({
       tab,
       ok: false,
@@ -764,7 +764,7 @@ async function syncTableClientDirect(
       httpStatus,
       authMode: 'service_account',
       tokenStatus: 'Write Error',
-      error: err instanceof Error ? err.message : `Failed to sync ${table} to Google Sheet.`,
+      error: formatErrorMessage(err, `Failed to sync ${table} to Google Sheet.`),
     };
   }
 }
@@ -807,6 +807,59 @@ function getAuthHeaders(extra: Record<string, string> = {}): Record<string, stri
   return headers;
 }
 
+function sanitizeTabStatuses(rawTabs: unknown): TabSyncStatus[] {
+  if (!Array.isArray(rawTabs)) return [];
+  return rawTabs.map((item) => {
+    const ts = (item && typeof item === 'object' ? item : {}) as Partial<TabSyncStatus> & {
+      error?: unknown;
+    };
+    return {
+      tab: ts.tab || 'Properties',
+      ok: Boolean(ts.ok),
+      httpStatus: typeof ts.httpStatus === 'number' ? ts.httpStatus : undefined,
+      rows: typeof ts.rows === 'number' ? ts.rows : undefined,
+      created: typeof ts.created === 'boolean' ? ts.created : undefined,
+      error:
+        ts.error !== undefined && ts.error !== null
+          ? formatErrorMessage(ts.error, 'Tab sync failed.')
+          : undefined,
+    };
+  });
+}
+
+function sanitizeDiagnostics(
+  rawDiag: unknown,
+  fallbackMessage: string,
+  fallbackStatus = 500
+): SyncDiagnostics {
+  const diag = (rawDiag && typeof rawDiag === 'object'
+    ? rawDiag
+    : {}) as Partial<SyncDiagnostics> & { message?: unknown };
+  return {
+    connected: Boolean(diag.connected),
+    authMode:
+      diag.authMode === 'service_account' || diag.authMode === 'iam_impersonation'
+        ? diag.authMode
+        : 'none',
+    httpStatus: typeof diag.httpStatus === 'number' ? diag.httpStatus : fallbackStatus,
+    tokenStatus:
+      typeof diag.tokenStatus === 'string' && diag.tokenStatus.trim()
+        ? diag.tokenStatus
+        : diag.connected
+          ? 'Active'
+          : 'Error',
+    message: formatErrorMessage(
+      diag.message !== undefined ? diag.message : rawDiag,
+      fallbackMessage
+    ),
+    testedAt:
+      typeof diag.testedAt === 'string' && diag.testedAt.trim()
+        ? diag.testedAt
+        : new Date().toISOString(),
+    tabStatuses: sanitizeTabStatuses(diag.tabStatuses),
+  };
+}
+
 export async function pullAllFromGoogleSheet(): Promise<PullSheetsResult> {
   const clientEnv = getClientEnvCredentials();
   if (clientEnv.configured) {
@@ -821,10 +874,43 @@ export async function pullAllFromGoogleSheet(): Promise<PullSheetsResult> {
       method: 'POST',
       headers: getAuthHeaders(),
     });
-    return (await res.json()) as PullSheetsResult;
+    const raw = (await res.json().catch(() => ({}))) as Partial<PullSheetsResult> & {
+      error?: unknown;
+    };
+    const fallbackError = `Could not pull from Google Sheet (HTTP ${res.status}).`;
+    const normalizedError =
+      raw.ok === true
+        ? undefined
+        : formatErrorMessage(
+            raw.error !== undefined ? raw.error : raw,
+            fallbackError
+          );
+    const tabStatuses = sanitizeTabStatuses(raw.tabStatuses);
+    return {
+      ok: Boolean(res.ok && raw.ok),
+      mode:
+        raw.mode === 'service_account' || raw.mode === 'iam_impersonation'
+          ? raw.mode
+          : 'none',
+      httpStatus: typeof raw.httpStatus === 'number' ? raw.httpStatus : res.status,
+      existingTabsCount: Number(raw.existingTabsCount || 0),
+      totalRowCount: Number(raw.totalRowCount || 0),
+      tabStatuses:
+        tabStatuses.length > 0
+          ? tabStatuses
+          : REQUIRED_SHEET_TABS.map((tab) => ({
+              tab,
+              ok: Boolean(res.ok && raw.ok),
+              httpStatus: res.status,
+            })),
+      data: raw.data,
+      diagnostics: raw.diagnostics
+        ? sanitizeDiagnostics(raw.diagnostics, normalizedError || fallbackError, res.status)
+        : undefined,
+      error: normalizedError,
+    };
   } catch (err) {
-    const msg =
-      err instanceof Error ? err.message : 'Unable to reach Google Sheets sync endpoint.';
+    const msg = formatErrorMessage(err, 'Unable to reach Google Sheets sync endpoint.');
     return {
       ok: false,
       mode: 'none',
@@ -866,19 +952,33 @@ export async function syncTableToGoogleSheet(
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ table, records }),
     });
-    return (await res.json()) as {
-      ok: boolean;
+    const raw = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
       httpStatus?: number;
       rows?: number;
       authMode?: 'service_account' | 'iam_impersonation' | 'none';
       tokenStatus?: string;
-      error?: string;
+      error?: unknown;
+    };
+    const ok = Boolean(res.ok && raw.ok);
+    return {
+      ok,
+      httpStatus: typeof raw.httpStatus === 'number' ? raw.httpStatus : res.status,
+      rows: typeof raw.rows === 'number' ? raw.rows : undefined,
+      authMode: raw.authMode,
+      tokenStatus: typeof raw.tokenStatus === 'string' ? raw.tokenStatus : undefined,
+      error: ok
+        ? undefined
+        : formatErrorMessage(
+            raw.error !== undefined ? raw.error : raw,
+            `Failed to sync ${table} to Google Sheet.`
+          ),
     };
   } catch (err) {
     return {
       ok: false,
       httpStatus: 502,
-      error: err instanceof Error ? err.message : `Failed to sync ${table} to Google Sheet.`,
+      error: formatErrorMessage(err, `Failed to sync ${table} to Google Sheet.`),
     };
   }
 }
@@ -935,18 +1035,22 @@ export async function pushAllTablesToGoogleSheet(dataset: EstateDataset): Promis
             error: syncRes.error,
           });
           if (!syncRes.ok) {
+            const syncErrMsg = formatErrorMessage(
+              syncRes.error,
+              `Failed pushing ${tab}.`
+            );
             return {
               ok: false,
               httpStatus: syncRes.httpStatus || 500,
               createdTabs: ensureRes.createdTabs,
               tabStatuses,
-              error: syncRes.error,
+              error: syncErrMsg,
               diagnostics: {
                 connected: false,
                 authMode: 'service_account',
                 httpStatus: syncRes.httpStatus || 500,
                 tokenStatus: 'Web Crypto Bearer Active',
-                message: syncRes.error || `Failed pushing ${tab}.`,
+                message: syncErrMsg,
                 testedAt,
                 tabStatuses,
               },
@@ -972,8 +1076,7 @@ export async function pushAllTablesToGoogleSheet(dataset: EstateDataset): Promis
         };
       } catch (err) {
         const httpStatus = err instanceof ClientSheetsApiError ? err.httpStatus : 500;
-        const msg =
-          err instanceof Error ? err.message : 'Failed to push tables to Google Sheet.';
+        const msg = formatErrorMessage(err, 'Failed to push tables to Google Sheet.');
         return {
           ok: false,
           httpStatus,
@@ -995,17 +1098,31 @@ export async function pushAllTablesToGoogleSheet(dataset: EstateDataset): Promis
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ dataset }),
     });
-    return (await res.json()) as {
-      ok: boolean;
+    const raw = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
       httpStatus?: number;
-      createdTabs: SyncTable[];
-      tabStatuses: TabSyncStatus[];
-      diagnostics?: SyncDiagnostics;
-      error?: string;
+      createdTabs?: SyncTable[];
+      tabStatuses?: unknown;
+      diagnostics?: unknown;
+      error?: unknown;
+    };
+    const ok = Boolean(res.ok && raw.ok);
+    const fallbackMsg = `Failed to push tables to Google Sheet (HTTP ${res.status}).`;
+    const errMsg = ok
+      ? undefined
+      : formatErrorMessage(raw.error !== undefined ? raw.error : raw, fallbackMsg);
+    return {
+      ok,
+      httpStatus: typeof raw.httpStatus === 'number' ? raw.httpStatus : res.status,
+      createdTabs: Array.isArray(raw.createdTabs) ? raw.createdTabs : [],
+      tabStatuses: sanitizeTabStatuses(raw.tabStatuses),
+      diagnostics: raw.diagnostics
+        ? sanitizeDiagnostics(raw.diagnostics, errMsg || fallbackMsg, res.status)
+        : undefined,
+      error: errMsg,
     };
   } catch (err) {
-    const msg =
-      err instanceof Error ? err.message : 'Failed to push tables to Google Sheet.';
+    const msg = formatErrorMessage(err, 'Failed to push tables to Google Sheet.');
     return {
       ok: false,
       httpStatus: 502,
@@ -1042,7 +1159,10 @@ export async function testConnectionAndSyncNow(dataset: EstateDataset): Promise<
               authMode: 'service_account',
               httpStatus: pullRes.httpStatus,
               tokenStatus: 'Read Failed',
-              message: pullRes.error || 'Could not inspect Google Sheet.',
+              message: formatErrorMessage(
+                pullRes.error,
+                'Could not inspect Google Sheet.'
+              ),
               testedAt,
               tabStatuses: pullRes.tabStatuses,
             },
@@ -1059,7 +1179,10 @@ export async function testConnectionAndSyncNow(dataset: EstateDataset): Promise<
                 authMode: 'service_account',
                 httpStatus: pushRes.httpStatus,
                 tokenStatus: 'Write Failed',
-                message: pushRes.error || 'Failed initializing Google Sheet.',
+                message: formatErrorMessage(
+                  pushRes.error,
+                  'Failed initializing Google Sheet.'
+                ),
                 testedAt,
                 tabStatuses: pushRes.tabStatuses,
               },
@@ -1105,7 +1228,7 @@ export async function testConnectionAndSyncNow(dataset: EstateDataset): Promise<
             authMode: 'service_account',
             httpStatus,
             tokenStatus: 'Connection Failed',
-            message: err instanceof Error ? err.message : 'Google Sheets request failed.',
+            message: formatErrorMessage(err, 'Google Sheets request failed.'),
             testedAt,
             tabStatuses: REQUIRED_SHEET_TABS.map((tab) => ({
               tab,
@@ -1124,16 +1247,31 @@ export async function testConnectionAndSyncNow(dataset: EstateDataset): Promise<
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ dataset }),
     });
-    return (await res.json()) as {
-      diagnostics: SyncDiagnostics;
-      action: 'pulled' | 'initialized_sheet' | 'failed';
+    const raw = (await res.json().catch(() => ({}))) as {
+      diagnostics?: unknown;
+      action?: 'pulled' | 'initialized_sheet' | 'failed';
       pulledData?: Record<SyncTable, Record<string, unknown>[]>;
     };
+    const action =
+      res.ok &&
+      (raw.action === 'pulled' || raw.action === 'initialized_sheet')
+        ? raw.action
+        : 'failed';
+    const fallbackMsg = `Google Sheets sync check returned HTTP ${res.status}.`;
+    return {
+      action,
+      pulledData: raw.pulledData,
+      diagnostics: sanitizeDiagnostics(
+        raw.diagnostics !== undefined ? raw.diagnostics : raw,
+        fallbackMsg,
+        res.status
+      ),
+    };
   } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.message
-        : 'Unable to reach /api/sheets/test-and-sync endpoint.';
+    const msg = formatErrorMessage(
+      err,
+      'Unable to reach /api/sheets/test-and-sync endpoint.'
+    );
     return {
       action: 'failed',
       diagnostics: {

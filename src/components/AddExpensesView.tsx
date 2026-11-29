@@ -24,6 +24,7 @@ import {
   formatWhatsAppPnLReport,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
+import { safeUiText } from '../utils/errorFormat';
 
 interface AddExpensesViewProps {
   session: AuthSession;
@@ -437,7 +438,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
           {formError && (
             <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{formError}</span>
+              <span>{safeUiText(formError)}</span>
             </div>
           )}
 
@@ -445,7 +446,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
             <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3.5 space-y-2.5">
               <div className="flex items-start gap-2 text-xs font-semibold text-[#3E8E41]">
                 <CheckCircle2 className="w-4 h-4 text-[#489E44] shrink-0 mt-0.5" />
-                <span>{savedBanner}</span>
+                <span>{safeUiText(savedBanner)}</span>
               </div>
               <button
                 type="button"

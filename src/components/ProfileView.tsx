@@ -21,6 +21,7 @@ import {
   removeBiometricForUser,
 } from '../services/biometricAuth';
 import type { AuthSession } from '../types/estate';
+import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
 interface ProfileViewProps {
@@ -70,7 +71,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } else {
       setBioMsg({
         type: 'err',
-        text: 'error' in res ? res.error : 'Biometric enrollment failed.',
+        text: formatErrorMessage(
+          'error' in res ? res.error : res,
+          'Biometric enrollment failed.'
+        ),
       });
     }
   };
@@ -117,14 +121,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (!res.ok) {
       setPwdFeedback({
         type: 'err',
-        text: 'error' in res ? res.error : 'Failed changing password.',
+        text: formatErrorMessage(
+          'error' in res ? res.error : res,
+          'Failed changing password.'
+        ),
       });
       return;
     }
     setCurrentPwd('');
     setNewPwd('');
     setConfirmPwd('');
-    setPwdFeedback({ type: 'ok', text: res.message });
+    setPwdFeedback({
+      type: 'ok',
+      text: formatErrorMessage(res.message, 'Password updated successfully.'),
+    });
   };
 
   const displayName = session.fullName || session.username || session.userId;
@@ -247,7 +257,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               ) : (
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               )}
-              <span>{pwdFeedback.text}</span>
+              <span>{safeUiText(pwdFeedback.text)}</span>
             </div>
           )}
 
@@ -361,7 +371,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 bioMsg.type === 'ok' ? 'text-[#3E8E41]' : 'text-rose-700'
               }`}
             >
-              {bioMsg.text}
+              {safeUiText(bioMsg.text)}
             </p>
           )}
         </section>

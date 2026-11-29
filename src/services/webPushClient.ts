@@ -1,4 +1,5 @@
 import { getAuthFetchHeaders } from '../config/authConfig';
+import { formatErrorMessage } from '../utils/errorFormat';
 
 export interface WebPushEnableResult {
   ok: boolean;
@@ -144,13 +145,16 @@ export async function enablePhonePushNotifications(
     const keyData = (await keyRes.json().catch(() => ({}))) as {
       ok?: boolean;
       publicKey?: string;
-      error?: string;
+      error?: unknown;
     };
     if (!keyRes.ok || !keyData.ok || !keyData.publicKey) {
       return {
         ok: false,
         permission,
-        message: keyData.error || 'Could not retrieve server VAPID public key.',
+        message: formatErrorMessage(
+          keyData.error !== undefined ? keyData.error : keyData,
+          'Could not retrieve server VAPID public key.'
+        ),
       };
     }
 
@@ -179,15 +183,18 @@ export async function enablePhonePushNotifications(
     const subData = (await subRes.json().catch(() => ({}))) as {
       ok?: boolean;
       subscriptionCount?: number;
-      error?: string;
-      message?: string;
+      error?: unknown;
+      message?: unknown;
     };
 
     if (!subRes.ok || !subData.ok) {
       return {
         ok: false,
         permission,
-        message: subData.error || 'Failed saving push subscription on server.',
+        message: formatErrorMessage(
+          subData.error !== undefined ? subData.error : subData,
+          'Failed saving push subscription on server.'
+        ),
       };
     }
 
@@ -195,9 +202,10 @@ export async function enablePhonePushNotifications(
       ok: true,
       permission,
       subscriptionCount: Number(subData.subscriptionCount || 1),
-      message:
-        subData.message ||
-        'Phone Push Notifications enabled on this device!',
+      message: formatErrorMessage(
+        subData.message,
+        'Phone Push Notifications enabled on this device!'
+      ),
     };
   } catch (err) {
     return {
@@ -206,10 +214,7 @@ export async function enablePhonePushNotifications(
         typeof window !== 'undefined' && 'Notification' in window
           ? Notification.permission
           : 'unsupported',
-      message:
-        err instanceof Error
-          ? err.message
-          : 'Failed enabling Web Push notifications.',
+      message: formatErrorMessage(err, 'Failed enabling Web Push notifications.'),
     };
   }
 }
@@ -234,30 +239,35 @@ export async function sendTestPhonePush(
       ok?: boolean;
       sentCount?: number;
       removedCount?: number;
-      message?: string;
-      error?: string;
+      message?: unknown;
+      error?: unknown;
     };
     if (!res.ok || !data.ok) {
       return {
         ok: false,
-        message:
-          data.error ||
-          data.message ||
-          'Failed to send test push notification.',
+        message: formatErrorMessage(
+          data.error !== undefined
+            ? data.error
+            : data.message !== undefined
+              ? data.message
+              : data,
+          'Failed to send test push notification.'
+        ),
       };
     }
     return {
       ok: true,
       sentCount: data.sentCount ?? 0,
       removedCount: data.removedCount ?? 0,
-      message:
-        data.message ||
-        `Test push delivered to ${data.sentCount ?? 0} subscribed device(s).`,
+      message: formatErrorMessage(
+        data.message,
+        `Test push delivered to ${data.sentCount ?? 0} subscribed device(s).`
+      ),
     };
-  } catch {
+  } catch (err) {
     return {
       ok: false,
-      message: 'Unable to reach push notification server.',
+      message: formatErrorMessage(err, 'Unable to reach push notification server.'),
     };
   }
 }

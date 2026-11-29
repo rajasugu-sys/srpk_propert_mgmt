@@ -38,6 +38,7 @@ import {
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
+import { safeUiText } from '../utils/errorFormat';
 import { InvoiceImageTemplate } from './InvoiceImageTemplate';
 import { MobileShellHeader } from './MobileShellHeader';
 
@@ -822,14 +823,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             {genWarning && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-semibold text-amber-900">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <span>{genWarning}</span>
+                <span>{safeUiText(genWarning)}</span>
               </div>
             )}
 
             {genSuccess && (
               <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[11px] font-semibold text-[#3E8E41]">
                 <CheckCircle2 className="w-4 h-4 text-[#489E44] shrink-0 mt-0.5" />
-                <span>{genSuccess}</span>
+                <span>{safeUiText(genSuccess)}</span>
               </div>
             )}
           </section>
@@ -1605,7 +1606,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
               {editError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {editError}
+                  {safeUiText(editError)}
                 </div>
               )}
 
@@ -1885,7 +1886,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             {shareFeedback && (
               <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-[#3E8E41]">
                 <CheckCircle2 className="w-4 h-4 text-[#489E44] shrink-0" />
-                <span>{shareFeedback}</span>
+                <span>{safeUiText(shareFeedback)}</span>
               </div>
             )}
 

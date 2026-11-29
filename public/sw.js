@@ -6,7 +6,18 @@ if (typeof workbox === 'undefined') {
   });
 
   self.addEventListener('activate', (event) => {
-    event.waitUntil(self.clients.claim());
+    event.waitUntil(
+      Promise.all([
+        self.clients.claim(),
+        caches.keys().then((keys) =>
+          Promise.all(
+            keys
+              .filter((k) => k.startsWith('workbox-precache'))
+              .map((k) => caches.delete(k))
+          )
+        ),
+      ])
+    );
   });
 }
 

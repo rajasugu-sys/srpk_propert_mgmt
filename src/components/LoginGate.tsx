@@ -9,12 +9,15 @@ import {
   Fingerprint,
   KeyRound,
   Lock,
+  RefreshCw,
   ShieldCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import {
+  clearServiceWorkerCachesAndReconnect,
   loginWithCredentials,
+  probePreviewSessionHealth,
   resetPasswordWithIdentifier,
   resolveBiometricLogin,
   signUpAccount,
@@ -63,6 +66,8 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
   // Shared UI Feedback
   const [error, setError] = useState<string | null>(null);
+  const [needsSessionRefresh, setNeedsSessionRefresh] = useState(false);
+  const [isRefreshingSession, setIsRefreshingSession] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [biometricSupported, setBiometricSupported] = useState(false);
@@ -74,25 +79,41 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     void isPlatformBiometricSupported().then((supported) => {
       setBiometricSupported(supported);
     });
+    void probePreviewSessionHealth().then((status) => {
+      if (status === 'auth_redirect') {
+        setNeedsSessionRefresh(true);
+        setError(
+          'Your browser session for this app link expired. Tap "Refresh App Session & Reconnect" below before signing in.'
+        );
+      }
+    });
   }, []);
 
   const switchMode = (nextMode: AuthScreenMode) => {
     setMode(nextMode);
     setError(null);
+    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
+  };
+
+  const handleRefreshSession = async () => {
+    setIsRefreshingSession(true);
+    await clearServiceWorkerCachesAndReconnect();
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
     setIsSubmitting(true);
 
     const res = await loginWithCredentials(identifier, password);
     setIsSubmitting(false);
 
-    if (!res.ok) {
-      setError('error' in res ? res.error : 'Authentication failed.');
+    if (res.ok === false) {
+      setError(res.error || 'Authentication failed.');
+      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
@@ -122,10 +143,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     const sessionRes = await resolveBiometricLogin(webauthnRes.username);
     setIsBiometricPending(false);
 
-    if (!sessionRes.ok) {
-      setError(
-        'error' in sessionRes ? sessionRes.error : 'Biometric sign-in rejected.'
-      );
+    if (sessionRes.ok === false) {
+      setError(sessionRes.error || 'Biometric sign-in rejected.');
+      setNeedsSessionRefresh(Boolean(sessionRes.needsSessionRefresh));
       return;
     }
 
@@ -135,6 +155,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
 
     if (signupAccessType === 'admin' && signupMasterPin.trim().length !== 12) {
@@ -154,8 +175,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     });
     setIsSubmitting(false);
 
-    if (!res.ok) {
-      setError('error' in res ? res.error : 'Could not complete registration.');
+    if (res.ok === false) {
+      setError(res.error || 'Could not complete registration.');
+      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
@@ -165,6 +187,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
 
     if (resetNewPassword.trim().length < 4) {
@@ -183,8 +206,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     });
     setIsSubmitting(false);
 
-    if (!res.ok) {
-      setError('error' in res ? res.error : 'Password reset failed.');
+    if (res.ok === false) {
+      setError(res.error || 'Password reset failed.');
+      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
@@ -234,7 +258,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             )}
             {mode === 'reset' && (
               <>
-                Reset your account password using your registered <span className="font-bold">User ID or Mobile Number</span>.
+                Reset your account password using your registered <span className="font-bold">User ID, Mobile Number, or Email</span>.
               </>
             )}
           </div>
@@ -278,10 +302,29 @@ export const LoginGate: React.FC<LoginGateProps> = ({
         {error && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800 space-y-2.5"
           >
-            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-            <span className="leading-relaxed">{error}</span>
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">{error}</span>
+            </div>
+            {needsSessionRefresh && (
+              <button
+                type="button"
+                disabled={isRefreshingSession}
+                onClick={() => void handleRefreshSession()}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-700 px-3 py-2 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isRefreshingSession ? 'animate-spin' : ''}`}
+                />
+                <span>
+                  {isRefreshingSession
+                    ? 'Refreshing Session...'
+                    : 'Refresh App Session & Reconnect'}
+                </span>
+              </button>
+            )}
           </div>
         )}
 
@@ -594,7 +637,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               <div>
                 <h2 className="text-base font-bold text-[#0f172a]">Reset Password</h2>
                 <p className="text-xs text-gray-500">
-                  Update password using your User ID or Mobile Number
+                  Update password using your User ID, Mobile Number, or Email
                 </p>
               </div>
             </div>
@@ -602,13 +645,13 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             <form onSubmit={(e) => void handleResetSubmit(e)} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                  Registered User ID or Mobile Number
+                  Registered User ID, Mobile Number, or Email
                 </label>
                 <input
                   type="text"
                   value={resetIdentifier}
                   onChange={(e) => setResetIdentifier(e.target.value)}
-                  placeholder="Enter your User ID or 10-digit mobile"
+                  placeholder="Enter User ID, 10-digit mobile, or email"
                   className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
                   required
                 />

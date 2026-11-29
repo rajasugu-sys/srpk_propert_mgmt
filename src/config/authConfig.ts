@@ -247,28 +247,183 @@ export function getAuthFetchHeaders(
   return headers;
 }
 
+export type AuthRequestFailure = {
+  ok: false;
+  error: string;
+  needsSessionRefresh?: boolean;
+};
+
+export async function clearServiceWorkerCachesAndReconnect(): Promise<void> {
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+  const url = new URL(window.location.href);
+  url.searchParams.set('reconnect', String(Date.now()));
+  window.location.replace(url.toString());
+}
+
+export async function probePreviewSessionHealth(): Promise<
+  'ok' | 'auth_redirect' | 'unreachable'
+> {
+  try {
+    const res = await fetch('/healthz', {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      redirect: 'manual',
+    });
+    if (res.type === 'opaqueredirect' || res.status === 0) {
+      return 'auth_redirect';
+    }
+    if (res.status === 401 || res.status === 403) {
+      return 'auth_redirect';
+    }
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return 'auth_redirect';
+      }
+      return 'ok';
+    }
+    return 'unreachable';
+  } catch {
+    return 'unreachable';
+  }
+}
+
+async function postAuthJson<TResponse extends { ok?: boolean; error?: string }>(
+  url: string,
+  payload: Record<string, unknown>,
+  fallbackError: string,
+  extraHeaders: Record<string, string> = {}
+): Promise<{ ok: true; data: TResponse; status: number } | AuthRequestFailure> {
+  const executeFetch = async () =>
+    fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...extraHeaders,
+      },
+      body: JSON.stringify(payload),
+    });
+
+  let res: Response;
+  try {
+    res = await executeFetch();
+  } catch {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        ok: false,
+        error: 'You appear to be offline. Please check your Wi-Fi or mobile data and try again.',
+      };
+    }
+
+    const health = await probePreviewSessionHealth();
+    if (health === 'auth_redirect') {
+      return {
+        ok: false,
+        needsSessionRefresh: true,
+        error:
+          'Your browser session for this app link expired. Tap "Refresh App Session" below to reconnect.',
+      };
+    }
+
+    if (health === 'ok') {
+      try {
+        res = await executeFetch();
+      } catch {
+        return {
+          ok: false,
+          needsSessionRefresh: true,
+          error:
+            'Connection to authentication server was interrupted. Tap "Refresh App Session" or try again.',
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        needsSessionRefresh: true,
+        error:
+          'Could not reach authentication server. Your app link session may have expired — tap "Refresh App Session" below.',
+      };
+    }
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    return { ok: false, error: fallbackError };
+  }
+
+  let parsed: TResponse | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText) as TResponse;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!parsed) {
+    if (
+      res.redirected ||
+      contentType.includes('text/html') ||
+      res.status === 401 ||
+      res.status === 403
+    ) {
+      return {
+        ok: false,
+        needsSessionRefresh: true,
+        error:
+          'Your browser session for this app link expired. Tap "Refresh App Session" below to reconnect.',
+      };
+    }
+    return {
+      ok: false,
+      needsSessionRefresh: true,
+      error: `Authentication server returned an unexpected response (HTTP ${res.status}). Tap "Refresh App Session" below.`,
+    };
+  }
+
+  if (!res.ok || !parsed.ok) {
+    return {
+      ok: false,
+      error: parsed.error || fallbackError,
+    };
+  }
+
+  return { ok: true, data: parsed, status: res.status };
+}
+
 export async function loginWithCredentials(
   identifier: string,
   password: string
-): Promise<{ ok: true; session: AuthSession } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier, password }),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      session?: AuthSession;
-      error?: string;
-    };
-    if (!res.ok || !data.ok || !data.session) {
-      return { ok: false, error: data.error || 'Sign-in failed.' };
-    }
-    return { ok: true, session: data.session };
-  } catch {
-    return { ok: false, error: 'Unable to reach authentication server.' };
+): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
+  const result = await postAuthJson<{
+    ok?: boolean;
+    session?: AuthSession;
+    error?: string;
+  }>('/api/auth/login', { identifier, password }, 'Sign-in failed.');
+
+  if (!result.ok) return result;
+  if (!result.data.session) {
+    return { ok: false, error: 'Sign-in failed.' };
   }
+  return { ok: true, session: result.data.session };
 }
 
 export async function signUpAccount(payload: {
@@ -279,101 +434,74 @@ export async function signUpAccount(payload: {
   accessType: AccessType;
   password: string;
   masterAdminPin?: string;
-}): Promise<{ ok: true; session: AuthSession } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      session?: AuthSession;
-      error?: string;
-    };
-    if (!res.ok || !data.ok || !data.session) {
-      return { ok: false, error: data.error || 'Sign-up failed.' };
-    }
-    return { ok: true, session: data.session };
-  } catch {
-    return { ok: false, error: 'Unable to reach authentication server.' };
+}): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
+  const result = await postAuthJson<{
+    ok?: boolean;
+    session?: AuthSession;
+    error?: string;
+  }>('/api/auth/signup', payload, 'Sign-up failed.');
+
+  if (!result.ok) return result;
+  if (!result.data.session) {
+    return { ok: false, error: 'Sign-up failed.' };
   }
+  return { ok: true, session: result.data.session };
 }
 
 export async function resetPasswordWithIdentifier(payload: {
   identifier: string;
   newPassword: string;
-}): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/reset-password', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      message?: string;
-      error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Password reset failed.' };
-    }
-    return {
-      ok: true,
-      message: data.message || 'Password updated. You can sign in now.',
-    };
-  } catch {
-    return { ok: false, error: 'Unable to reach authentication server.' };
-  }
-}
+}): Promise<{ ok: true; message: string } | AuthRequestFailure> {
+  const result = await postAuthJson<{
+    ok?: boolean;
+    message?: string;
+    error?: string;
+  }>('/api/auth/reset-password', payload, 'Password reset failed.');
 
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    message: result.data.message || 'Password updated. You can sign in now.',
+  };
+}
 
 export async function changeAccountPassword(
   authToken: string,
   currentPassword: string,
   newPassword: string
-): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/change-password', {
-      method: 'POST',
-      headers: getAuthFetchHeaders(authToken, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      message?: string;
-      error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Failed changing password.' };
-    }
-    return { ok: true, message: data.message || 'Password changed successfully.' };
-  } catch {
-    return { ok: false, error: 'Unable to reach authentication server.' };
-  }
+): Promise<{ ok: true; message: string } | AuthRequestFailure> {
+  const result = await postAuthJson<{
+    ok?: boolean;
+    message?: string;
+    error?: string;
+  }>(
+    '/api/auth/change-password',
+    { currentPassword, newPassword },
+    'Failed changing password.',
+    getAuthFetchHeaders(authToken)
+  );
+
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    message: result.data.message || 'Password changed successfully.',
+  };
 }
 
 export async function resolveBiometricLogin(
   identifier: string
-): Promise<{ ok: true; session: AuthSession } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/biometric-resolve', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier }),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      session?: AuthSession;
-      error?: string;
-    };
-    if (!res.ok || !data.ok || !data.session) {
-      return { ok: false, error: data.error || 'Biometric sign-in failed.' };
-    }
-    return { ok: true, session: data.session };
-  } catch {
-    return { ok: false, error: 'Unable to reach authentication server.' };
+): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
+  const result = await postAuthJson<{
+    ok?: boolean;
+    session?: AuthSession;
+    error?: string;
+  }>('/api/auth/biometric-resolve', { identifier }, 'Biometric sign-in failed.');
+
+  if (!result.ok) return result;
+  if (!result.data.session) {
+    return { ok: false, error: 'Biometric sign-in failed.' };
   }
+  return { ok: true, session: result.data.session };
 }
 
 

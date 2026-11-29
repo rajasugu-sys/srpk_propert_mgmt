@@ -944,6 +944,10 @@ async function runMonthlyRemindersJob(options?: {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
 
   // Bootstrap DB, auth secret, and Web Push VAPID keys on startup
   await getAuthSecret();

@@ -354,14 +354,74 @@
       "password_hash": "6841beac09b489e4f2f994712eaaa40bd43a5c5f0fd423af6cf0a14dcd278e3f051991d50ce636bf179c0add6a330b8736c9e43a448ac4fc786da8f8de5795bb",
       "created_at": "2026-11-22T21:00:02.028Z",
       "updated_at": "2026-11-22T21:00:02.028Z"
+    },
+    {
+      "user_id": "testadmin2",
+      "full_name": "Test Admin 2",
+      "email": "testadmin2@example.com",
+      "mobile_number": "9999900003",
+      "access_type": "admin",
+      "access_status": "active",
+      "password_salt": "7bee54838d493c04b7957ceb78da0ef8",
+      "password_hash": "b7c776de033ccb36cedf082157dd4924e3d7c6f4a241822303841a345e6c83292ab07c3849ee3d2ab853611f953b9c37ec2a53eef9c92ec3bde4ce5c8f73574c",
+      "created_at": "2026-11-22T21:00:34.563Z",
+      "updated_at": "2026-11-22T21:00:34.563Z"
+    },
+    {
+      "user_id": "testviewer1",
+      "full_name": "Test Viewer",
+      "email": "testviewer1@example.com",
+      "mobile_number": "9999900004",
+      "access_type": "viewer",
+      "access_status": "active",
+      "password_salt": "57666fc61d255e5ef3ab5845a34309fe",
+      "password_hash": "3b6c0ddfcb3e16c22f192dde21c3df6431a65c890615df37a51bde0c4dc63916618cdd12bd771c52f35a61e63320e5decc64c85e1a5aba71447c53e41ed02f74",
+      "created_at": "2026-11-22T21:00:35.108Z",
+      "updated_at": "2026-11-22T21:00:35.108Z"
+    },
+    {
+      "user_id": "9876543219",
+      "full_name": "Test Tenant",
+      "email": "",
+      "mobile_number": "9876543219",
+      "access_type": "viewer",
+      "access_status": "revoked",
+      "password_salt": "2a3ecc8d01077e462862e45c5c9740a8",
+      "password_hash": "92db799b03659928ff16cb0ccc638747610925394a183732997ce8a2b117489f766736d6e76fb2c35253f4c20a98040dc96675bff6c98ae8cd81c1c7da96edad",
+      "created_at": "2026-11-22T21:00:35.228Z",
+      "updated_at": "2026-11-22T21:00:35.347Z"
+    },
+    {
+      "user_id": "testviewer2",
+      "full_name": "Test Viewer 2",
+      "email": "testviewer2@example.com",
+      "mobile_number": "9999900005",
+      "access_type": "viewer",
+      "access_status": "active",
+      "password_salt": "03d0ce65f17c110e57bb7f6940b24bf5",
+      "password_hash": "ed367febce8d4a9a46df0dd12370cbdcb57acbb90017dc86ed78e6e264472696d25333fe4993ba4e3dd5a5e2e2d3725f286109705b192ed72c88c3408fd8e685",
+      "created_at": "2026-11-22T21:00:46.950Z",
+      "updated_at": "2026-11-22T21:00:46.950Z"
+    },
+    {
+      "user_id": "9864512659",
+      "full_name": "agds",
+      "email": "",
+      "mobile_number": "9864512659",
+      "access_type": "viewer",
+      "access_status": "active",
+      "password_salt": "f09248eac5b5bb1f2711f9a730505e78",
+      "password_hash": "c7d8c67865c9bb26d0185efb850ffe6d688e7049d039c28a748a29a23a4039f957d7b14408ff2f7f53eb15688747f5e0049596a430f46c70a79cf50354592588",
+      "created_at": "2026-11-22T21:00:47.093Z",
+      "updated_at": "2026-11-22T21:00:47.222Z"
     }
   ],
   "settings": {
-    "merchant_upi_id": "srpk.estate@okicici",
     "merchant_name": "SRKP Rental Management",
     "owner_whatsapp_phone": "+919845011223",
     "last_synced_at": "2026-11-22T20:35:08.701Z",
     "auto_lock_timer": "15m",
+    "merchant_upi_id": "srpk.estate@okicici",
     "master_admin_pin": "SRKP2026ADMN"
   }
 }

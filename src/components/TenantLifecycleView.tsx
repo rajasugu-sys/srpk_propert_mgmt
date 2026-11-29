@@ -16,7 +16,6 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { getAuthFetchHeaders } from '../config/authConfig';
 import {
   DeductionRow,
   InvoiceRecord,
@@ -68,7 +67,7 @@ interface TenantLifecycleViewProps {
 
 async function readAndUploadAgreement(
   file: File,
-  authToken?: string
+  _authToken?: string
 ): Promise<TenantAgreementFile> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -77,25 +76,6 @@ async function readAndUploadAgreement(
     reader.readAsDataURL(file);
   });
 
-  let serverUrl: string | undefined;
-  try {
-    const res = await fetch('/api/agreements/upload', {
-      method: 'POST',
-      headers: getAuthFetchHeaders(authToken, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        dataUrl,
-      }),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as { url?: string };
-      if (json.url) serverUrl = json.url;
-    }
-  } catch {
-    // fallback to dataUrl offline
-  }
-
   return {
     name: file.name,
     mime_type:
@@ -103,7 +83,6 @@ async function readAndUploadAgreement(
       (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg'),
     size_bytes: file.size,
     data_url: dataUrl,
-    server_url: serverUrl,
     uploaded_at: new Date().toISOString(),
   };
 }
@@ -144,6 +123,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [assignedUnitId, setAssignedUnitId] = useState('');
   const [fullName, setFullName] = useState('');
   const [whatsappPhone, setWhatsappPhone] = useState('+91');
+  const [email, setEmail] = useState('');
   const [moveInDate, setMoveInDate] = useState(new Date().toISOString().slice(0, 10));
   const [tenureMonths, setTenureMonths] = useState('11');
   const [leaseEndDate, setLeaseEndDate] = useState(
@@ -176,6 +156,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [editingTenant, setEditingTenant] = useState<TenantRecord | null>(null);
   const [editFullName, setEditFullName] = useState('');
   const [editWhatsapp, setEditWhatsapp] = useState('');
+  const [editEmail, setEditEmail] = useState('');
   const [editTenureMonths, setEditTenureMonths] = useState('11');
   const [editLeaseEndDate, setEditLeaseEndDate] = useState('');
   const [editMaintCharge, setEditMaintCharge] = useState('0');
@@ -227,12 +208,21 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setAssignedUnitId(targetUnit?.unit_id || '');
     setFullName('');
     setWhatsappPhone('+91');
+    setEmail('');
     setMoveInDate(todayStr);
     setTenureMonths('11');
     setLeaseEndDate(calculateLeaseEndDate(todayStr, 11));
     setLeaseType('Rental');
-    setMonthlyRent('25000');
-    setSecurityDeposit('100000');
+    setMonthlyRent(
+      targetUnit?.base_rent && targetUnit.base_rent > 0
+        ? String(targetUnit.base_rent)
+        : '25000'
+    );
+    setSecurityDeposit(
+      targetUnit?.security_deposit && targetUnit.security_deposit > 0
+        ? String(targetUnit.security_deposit)
+        : '100000'
+    );
     setLeaseDeposit('1200000');
     setMonthlyMaintCharge('1000');
     setWaterCharge('45.00');
@@ -359,6 +349,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setAssignedUnitId(firstVacant?.unit_id || '');
     setInitWater1(String(firstVacant?.last_water_reading_1 || 0));
     setInitWater2(String(firstVacant?.last_water_reading_2 || 0));
+    if (leaseType === 'Rental' && firstVacant) {
+      if (firstVacant.base_rent && firstVacant.base_rent > 0) {
+        setMonthlyRent(String(firstVacant.base_rent));
+      }
+      if (firstVacant.security_deposit && firstVacant.security_deposit > 0) {
+        setSecurityDeposit(String(firstVacant.security_deposit));
+      }
+    }
   };
 
   const handleAgreementSelect = async (
@@ -466,6 +464,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       unit_id: selectedUnitForOnboard.unit_id,
       full_name: fullName.trim(),
       whatsapp_phone: whatsappPhone.trim(),
+      email: email.trim(),
       move_in_date: moveInDate,
       tenure_months: finalTenure,
       lease_end_date: finalEndDate,
@@ -513,6 +512,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setEditingTenant(tenant);
     setEditFullName(tenant.full_name);
     setEditWhatsapp(tenant.whatsapp_phone);
+    setEditEmail(tenant.email || '');
     setEditTenureMonths(String(tenant.tenure_months || 11));
     setEditLeaseEndDate(
       tenant.lease_end_date ||
@@ -557,6 +557,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       ...editingTenant,
       full_name: editFullName.trim(),
       whatsapp_phone: editWhatsapp.trim(),
+      email: editEmail.trim(),
       tenure_months: tenure,
       lease_end_date:
         editLeaseEndDate ||
@@ -839,6 +840,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                                 {tenant.whatsapp_phone}
                               </span>
                             </div>
+                            {tenant.email && (
+                              <div className="flex justify-between gap-2">
+                                <span>Email</span>
+                                <span className="font-mono text-[#0f172a] truncate">
+                                  {tenant.email}
+                                </span>
+                              </div>
+                            )}
                             <div className="flex justify-between gap-2">
                               <span>Move-In → End</span>
                               <span className="font-mono text-[#0f172a]">
@@ -1009,6 +1018,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         if (u) {
                           setInitWater1(String(u.last_water_reading_1 || 0));
                           setInitWater2(String(u.last_water_reading_2 || 0));
+                          if (leaseType === 'Rental') {
+                            if (u.base_rent && u.base_rent > 0) {
+                              setMonthlyRent(String(u.base_rent));
+                            }
+                            if (u.security_deposit && u.security_deposit > 0) {
+                              setSecurityDeposit(String(u.security_deposit));
+                            }
+                          }
                         }
                       }}
                       className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-[#0f172a] min-h-[42px]"
@@ -1034,6 +1051,19 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="e.g., Vikramaditya Rao"
+                      className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Tenant Email Address
+                    </label>
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="tenant@example.com"
                       className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
                     />
                   </div>
@@ -1510,6 +1540,19 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                     className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  value={editEmail}
+                  onChange={(e) => setEditEmail(e.target.value)}
+                  placeholder="tenant@example.com"
+                  className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a]"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3 rounded-xl bg-gray-50 p-3">

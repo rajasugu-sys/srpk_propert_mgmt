@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Building2,
   CheckCircle2,
@@ -9,19 +10,18 @@ import {
   Fingerprint,
   KeyRound,
   Lock,
-  RefreshCw,
+  Mail,
   ShieldCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import {
-  clearServiceWorkerCachesAndReconnect,
   loginWithCredentials,
-  probePreviewSessionHealth,
-  resetPasswordWithIdentifier,
-  resolveBiometricLogin,
+  resolveBiometricSession,
+  sendPasswordResetEmail,
   signUpAccount,
 } from '../config/authConfig';
+import { isSupabaseConfigured } from '../lib/supabase';
 import {
   authenticateWithPlatformBiometric,
   hasAnyBiometricEnrolled,
@@ -46,12 +46,11 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const [mode, setMode] = useState<AuthScreenMode>('login');
 
   // Sign In State
-  const [identifier, setIdentifier] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Sign Up State (Admin & Viewer only)
-  const [signupUserId, setSignupUserId] = useState('');
+  // Sign Up State (Admin & Viewer)
   const [signupFullName, setSignupFullName] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
   const [signupMobile, setSignupMobile] = useState('');
@@ -61,14 +60,10 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const [showSignupPassword, setShowSignupPassword] = useState(false);
 
   // Reset Password State
-  const [resetIdentifier, setResetIdentifier] = useState('');
-  const [resetNewPassword, setResetNewPassword] = useState('');
-  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetEmail, setResetEmail] = useState('');
 
   // Shared UI Feedback
   const [error, setError] = useState<string | null>(null);
-  const [needsSessionRefresh, setNeedsSessionRefresh] = useState(false);
-  const [isRefreshingSession, setIsRefreshingSession] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [biometricSupported, setBiometricSupported] = useState(false);
@@ -80,41 +75,25 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     void isPlatformBiometricSupported().then((supported) => {
       setBiometricSupported(supported);
     });
-    void probePreviewSessionHealth().then((status) => {
-      if (status === 'auth_redirect') {
-        setNeedsSessionRefresh(true);
-        setError(
-          'Your browser session for this app link expired. Tap "Refresh App Session & Reconnect" below before signing in.'
-        );
-      }
-    });
   }, []);
 
   const switchMode = (nextMode: AuthScreenMode) => {
     setMode(nextMode);
     setError(null);
-    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
-  };
-
-  const handleRefreshSession = async () => {
-    setIsRefreshingSession(true);
-    await clearServiceWorkerCachesAndReconnect();
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
     setIsSubmitting(true);
 
-    const res = await loginWithCredentials(identifier, password);
+    const res = await loginWithCredentials(email, password);
     setIsSubmitting(false);
 
     if (res.ok === false) {
       setError(formatErrorMessage(res.error, 'Authentication failed.'));
-      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
@@ -126,7 +105,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     setSuccessMsg(null);
     if (!biometricEnrolled) {
       setError(
-        'No biometric passkey is enrolled on this device yet. Sign in with your password first and enable Biometrics in Profile.'
+        'No biometric passkey is enrolled on this device yet. Sign in with your Email & Password first and enable Biometrics in Profile.'
       );
       return;
     }
@@ -144,12 +123,11 @@ export const LoginGate: React.FC<LoginGateProps> = ({
       return;
     }
 
-    const sessionRes = await resolveBiometricLogin(webauthnRes.username);
+    const sessionRes = await resolveBiometricSession();
     setIsBiometricPending(false);
 
     if (sessionRes.ok === false) {
       setError(formatErrorMessage(sessionRes.error, 'Biometric sign-in rejected.'));
-      setNeedsSessionRefresh(Boolean(sessionRes.needsSessionRefresh));
       return;
     }
 
@@ -159,17 +137,15 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
 
-    if (signupAccessType === 'admin' && signupMasterPin.trim().length !== 12) {
-      setError('Enter the valid 12-character alphanumeric Master Admin PIN.');
+    if (signupAccessType === 'admin' && !signupMasterPin.trim()) {
+      setError('Enter the Master Admin PIN configured in Supabase settings.');
       return;
     }
 
     setIsSubmitting(true);
     const res = await signUpAccount({
-      userId: signupUserId,
       fullName: signupFullName,
       email: signupEmail,
       mobileNumber: signupMobile,
@@ -181,46 +157,38 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
     if (res.ok === false) {
       setError(formatErrorMessage(res.error, 'Could not complete registration.'));
-      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
-    onAuthenticated(res.session);
+    if (res.session) {
+      onAuthenticated(res.session);
+      return;
+    }
+
+    setSuccessMsg(
+      res.message ||
+        'Account created! Please confirm your email if required, then sign in.'
+    );
+    setEmail(signupEmail.trim().toLowerCase());
+    setMode('login');
   };
 
   const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setNeedsSessionRefresh(false);
     setSuccessMsg(null);
-
-    if (resetNewPassword.trim().length < 4) {
-      setError('New password must be at least 4 characters.');
-      return;
-    }
-    if (resetNewPassword.trim() !== resetConfirmPassword.trim()) {
-      setError('New password and confirmation do not match.');
-      return;
-    }
-
     setIsSubmitting(true);
-    const res = await resetPasswordWithIdentifier({
-      identifier: resetIdentifier,
-      newPassword: resetNewPassword,
-    });
+
+    const res = await sendPasswordResetEmail(resetEmail);
     setIsSubmitting(false);
 
     if (res.ok === false) {
       setError(formatErrorMessage(res.error, 'Password reset failed.'));
-      setNeedsSessionRefresh(Boolean(res.needsSessionRefresh));
       return;
     }
 
-    setSuccessMsg(formatErrorMessage(res.message, 'Password reset successfully.'));
-    setIdentifier(resetIdentifier.trim());
-    setPassword('');
-    setResetNewPassword('');
-    setResetConfirmPassword('');
+    setSuccessMsg(formatErrorMessage(res.message, 'Password reset email sent.'));
+    setEmail(resetEmail.trim().toLowerCase());
     setMode('login');
   };
 
@@ -243,7 +211,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             </div>
           </div>
           <span className="rounded-full bg-white/20 px-2.5 py-1 text-[11px] font-bold text-white">
-            Secure Sign In
+            Supabase Auth
           </span>
         </div>
 
@@ -252,17 +220,19 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           <div className="leading-relaxed">
             {mode === 'login' && (
               <>
-                Sign in with your <span className="font-bold">User ID, Mobile Number, or Email</span> to access your account.
+                Sign in with your <span className="font-bold">Email &amp; Password</span> to access properties, utility meters, and invoices.
               </>
             )}
             {mode === 'signup' && (
               <>
-                Create an <span className="font-bold">Admin</span> or <span className="font-bold">Viewer</span> account to manage properties, meters, and invoices.
+                Create an <span className="font-bold">Admin</span> or{' '}
+                <span className="font-bold">Viewer</span> account. Admin accounts require the{' '}
+                <span className="font-bold">Master Admin PIN</span> from settings.
               </>
             )}
             {mode === 'reset' && (
               <>
-                Reset your account password using your registered <span className="font-bold">User ID, Mobile Number, or Email</span>.
+                Enter your registered <span className="font-bold">Email Address</span> to receive a Supabase password reset link.
               </>
             )}
           </div>
@@ -271,6 +241,24 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
       {/* Curved White Lower Sheet */}
       <main className="flex-1 bg-white rounded-t-[28px] -mt-5 px-5 pt-7 pb-8 space-y-5">
+        {!isSupabaseConfigured && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 flex items-start gap-2.5"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold">Supabase Environment Setup Required</div>
+              <p className="leading-relaxed">
+                Set <span className="font-mono font-semibold">VITE_SUPABASE_URL</span> and{' '}
+                <span className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</span> in your{' '}
+                <span className="font-mono">.env</span> or Vercel environment variables, then run{' '}
+                <span className="font-mono">supabase/schema.sql</span>.
+              </p>
+            </div>
+          </div>
+        )}
+
         {lockNotice && (
           <div
             role="status"
@@ -306,60 +294,41 @@ export const LoginGate: React.FC<LoginGateProps> = ({
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800 space-y-2.5"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800 flex items-start gap-2"
           >
-            <div className="flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{safeUiText(error)}</span>
-            </div>
-            {needsSessionRefresh && (
-              <button
-                type="button"
-                disabled={isRefreshingSession}
-                onClick={() => void handleRefreshSession()}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-700 px-3 py-2 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-60 cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${isRefreshingSession ? 'animate-spin' : ''}`}
-                />
-                <span>
-                  {isRefreshingSession
-                    ? 'Refreshing Session...'
-                    : 'Refresh App Session & Reconnect'}
-                </span>
-              </button>
-            )}
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span className="leading-relaxed">{safeUiText(error)}</span>
           </div>
         )}
 
-        {/* MODE 1: UNIFIED LOGIN */}
+        {/* MODE 1: EMAIL / PASSWORD LOGIN */}
         {mode === 'login' && (
           <>
             <div>
               <h2 className="text-base font-bold text-[#0f172a]">Welcome Back</h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Enter your credentials to continue
+                Sign in with your Supabase Email &amp; Password
               </p>
             </div>
 
             <form onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-4">
               <div>
                 <label
-                  htmlFor="login-identifier"
+                  htmlFor="login-email"
                   className="block text-xs font-semibold text-gray-700 mb-1.5"
                 >
-                  User ID / Mobile Number / Email
+                  Email Address
                 </label>
                 <input
-                  id="login-identifier"
-                  type="text"
-                  autoComplete="username"
-                  value={identifier}
+                  id="login-email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
                   onChange={(e) => {
-                    setIdentifier(e.target.value);
+                    setEmail(e.target.value);
                     if (error) setError(null);
                   }}
-                  placeholder="Enter User ID, 10-digit mobile, or email"
+                  placeholder="owner@example.com"
                   className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm text-[#0f172a] placeholder:text-gray-400 focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
                   required
                 />
@@ -370,7 +339,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                   htmlFor="login-password"
                   className="block text-xs font-semibold text-gray-700 mb-1.5"
                 >
-                  Password / PIN
+                  Password
                 </label>
                 <div className="relative">
                   <input
@@ -382,7 +351,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                       setPassword(e.target.value);
                       if (error) setError(null);
                     }}
-                    placeholder="Enter password or PIN"
+                    placeholder="Enter your password"
                     className="w-full rounded-xl border border-gray-200 bg-gray-50/50 pl-3.5 pr-11 py-2.5 text-sm font-mono text-[#0f172a] placeholder:font-sans placeholder:text-gray-400 focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
                     required
                   />
@@ -403,7 +372,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !isSupabaseConfigured}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-4 py-3.5 text-sm font-semibold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[48px] transition-colors shadow-xs"
               >
                 <Lock className="w-4 h-4" />
@@ -423,7 +392,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
                 <button
                   type="button"
-                  disabled={isBiometricPending}
+                  disabled={isBiometricPending || !isSupabaseConfigured}
                   onClick={() => void handleBiometricSignIn()}
                   className="w-full inline-flex items-center justify-center gap-2.5 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm font-semibold text-[#3E8E41] hover:bg-emerald-100 disabled:opacity-60 cursor-pointer min-h-[48px] transition-colors"
                 >
@@ -444,7 +413,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 className="inline-flex items-center gap-1.5 text-[#3E8E41] hover:underline py-2 cursor-pointer"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                <span>Sign Up</span>
+                <span>Create Account</span>
               </button>
               <button
                 type="button"
@@ -458,7 +427,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           </>
         )}
 
-        {/* MODE 2: SIGN UP (ADMIN & VIEWER ONLY) */}
+        {/* MODE 2: SIGN UP */}
         {mode === 'signup' && (
           <>
             <div className="flex items-center gap-2.5">
@@ -473,44 +442,29 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               <div>
                 <h2 className="text-base font-bold text-[#0f172a]">Create Account</h2>
                 <p className="text-xs text-gray-500">
-                  Register as Admin or Viewer
+                  Register with Supabase Email &amp; Password
                 </p>
               </div>
             </div>
 
             <form onSubmit={(e) => void handleSignupSubmit(e)} className="space-y-3.5">
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    User ID
-                  </label>
-                  <input
-                    type="text"
-                    value={signupUserId}
-                    onChange={(e) => setSignupUserId(e.target.value)}
-                    placeholder="e.g., karthik01"
-                    className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[44px]"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Full Name
-                  </label>
-                  <input
-                    type="text"
-                    value={signupFullName}
-                    onChange={(e) => setSignupFullName(e.target.value)}
-                    placeholder="Your name"
-                    className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[44px]"
-                    required
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Full Name *
+                </label>
+                <input
+                  type="text"
+                  value={signupFullName}
+                  onChange={(e) => setSignupFullName(e.target.value)}
+                  placeholder="Your name"
+                  className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[44px]"
+                  required
+                />
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Email Address
+                  Email Address *
                 </label>
                 <input
                   type="email"
@@ -524,21 +478,20 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Mobile Number
+                  WhatsApp / Mobile Number
                 </label>
                 <input
                   type="tel"
                   value={signupMobile}
                   onChange={(e) => setSignupMobile(e.target.value)}
-                  placeholder="10-digit mobile number"
+                  placeholder="+919845011223"
                   className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[44px]"
-                  required
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                  Access Type
+                  Access Role
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -569,18 +522,18 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               {signupAccessType === 'admin' && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 space-y-1.5">
                   <label className="block text-xs font-bold text-amber-900">
-                    12-Char Master Admin PIN (Required for Admin)
+                    Master Admin PIN (Verified against settings)
                   </label>
                   <input
                     type="text"
-                    maxLength={12}
+                    maxLength={16}
                     value={signupMasterPin}
                     onChange={(e) =>
                       setSignupMasterPin(
                         e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
                       )
                     }
-                    placeholder="Enter 12-char alphanumeric PIN"
+                    placeholder="Enter Master Admin PIN"
                     className="w-full rounded-xl border border-amber-300 bg-white px-3 py-2 text-sm font-mono uppercase tracking-wider text-[#0f172a] focus:border-[#489E44] focus:outline-none min-h-[44px]"
                     required
                   />
@@ -589,14 +542,14 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Password / PIN
+                  Password (min 6 characters) *
                 </label>
                 <div className="relative">
                   <input
                     type={showSignupPassword ? 'text' : 'password'}
                     value={signupPassword}
                     onChange={(e) => setSignupPassword(e.target.value)}
-                    placeholder="Minimum 4 characters"
+                    placeholder="Minimum 6 characters"
                     className="w-full rounded-xl border border-gray-200 bg-gray-50/50 pl-3.5 pr-11 py-2.5 text-sm font-mono text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[44px]"
                     required
                   />
@@ -616,7 +569,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !isSupabaseConfigured}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-4 py-3.5 text-sm font-semibold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[48px]"
               >
                 <UserPlus className="w-4 h-4" />
@@ -641,7 +594,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               <div>
                 <h2 className="text-base font-bold text-[#0f172a]">Reset Password</h2>
                 <p className="text-xs text-gray-500">
-                  Update password using your User ID, Mobile Number, or Email
+                  Receive a Supabase password reset email
                 </p>
               </div>
             </div>
@@ -649,53 +602,25 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             <form onSubmit={(e) => void handleResetSubmit(e)} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                  Registered User ID, Mobile Number, or Email
+                  Registered Email Address
                 </label>
                 <input
-                  type="text"
-                  value={resetIdentifier}
-                  onChange={(e) => setResetIdentifier(e.target.value)}
-                  placeholder="Enter User ID, 10-digit mobile, or email"
+                  type="email"
+                  value={resetEmail}
+                  onChange={(e) => setResetEmail(e.target.value)}
+                  placeholder="owner@example.com"
                   className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                  New Password / PIN
-                </label>
-                <input
-                  type="password"
-                  value={resetNewPassword}
-                  onChange={(e) => setResetNewPassword(e.target.value)}
-                  placeholder="Minimum 4 characters"
-                  className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm font-mono text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                  Confirm New Password / PIN
-                </label>
-                <input
-                  type="password"
-                  value={resetConfirmPassword}
-                  onChange={(e) => setResetConfirmPassword(e.target.value)}
-                  placeholder="Re-enter new password"
-                  className="w-full rounded-xl border border-gray-200 bg-gray-50/50 px-3.5 py-2.5 text-sm font-mono text-[#0f172a] focus:border-[#489E44] focus:bg-white focus:outline-none min-h-[46px]"
                   required
                 />
               </div>
 
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !isSupabaseConfigured}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-4 py-3.5 text-sm font-semibold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[48px]"
               >
-                <KeyRound className="w-4 h-4" />
-                <span>{isSubmitting ? 'Updating...' : 'Reset Password'}</span>
+                <Mail className="w-4 h-4" />
+                <span>{isSubmitting ? 'Sending Reset Link...' : 'Send Reset Link'}</span>
               </button>
             </form>
           </>

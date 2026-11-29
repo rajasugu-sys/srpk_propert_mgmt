@@ -435,3 +435,68 @@ export function getInvoiceDueTiming(
   }
   return { isOverdue: false, isDueSoon: false, label: `Due ${dueDate}`, dueDate };
 }
+
+export function toSqlBillingMonth(yyyyMm: string): string {
+  const clean = String(yyyyMm || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  if (/^\d{4}-\d{2}$/.test(clean)) return `${clean}-01`;
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+}
+
+export function fromSqlBillingMonth(sqlDate: string | null | undefined): string {
+  const clean = String(sqlDate || '').trim();
+  const match = /^(\d{4}-\d{2})/.exec(clean);
+  if (match) return match[1];
+  return getCurrentCycleMonthKey();
+}
+
+export function formatWhatsAppInvoiceMessage(
+  inv: InvoiceRecord,
+  senderSignature = 'SRKP Rental Management'
+): string {
+  const breakdown = getInvoiceBreakdown(inv);
+  const monthLabel = formatFullMonthYearLabel(inv.billing_month);
+  const invoiceNo = inv.invoice_number || inv.id;
+
+  const lines = [
+    `*${inv.property_name} — ${inv.unit_name}*`,
+    `*Monthly Rental & Utility Invoice (${monthLabel})*`,
+    `Invoice No: ${invoiceNo}`,
+    `Tenant: *${inv.tenant_name}*`,
+    `--------------------------------`,
+    `• Monthly Rent: ${formatINR(breakdown.rent)}`,
+    `• Water Sub-Meter (${inv.water_net_units}u × ₹${inv.water_rate}): ${formatINR(breakdown.water)}`,
+    `• Cleaning / Fixed Maint: ${formatINR(breakdown.cleaning)}`,
+    `• Building Maint Share: ${formatINR(inv.building_maintenance_share)}`,
+    ...(inv.carried_forward_balance > 0
+      ? [`• Previous Arrears: ${formatINR(inv.carried_forward_balance)}`]
+      : []),
+    `• Unit EB (${breakdown.ebCollectionMode}): ${formatINR(breakdown.eb)}`,
+    `--------------------------------`,
+    `*Total Payable to Owner: ${formatINR(inv.total_payable_to_owner)}*`,
+    `Status: *${inv.payment_status}*`,
+    ...(inv.amount_paid > 0
+      ? [
+          `Amount Paid: ${formatINR(inv.amount_paid)}`,
+          `Balance Due: *${formatINR(inv.balance_due)}*`,
+        ]
+      : []),
+    ``,
+    `Regards,`,
+    senderSignature,
+  ];
+
+  return lines.join('\n');
+}
+
+export function buildWhatsAppInvoiceShareUrl(
+  inv: InvoiceRecord,
+  senderSignature = 'SRKP Rental Management'
+): string {
+  const digits = normalizeWhatsAppDigits(inv.whatsapp_phone || '');
+  const message = formatWhatsAppInvoiceMessage(inv, senderSignature);
+  const base = digits ? `https://wa.me/${digits}` : 'https://wa.me/';
+  return `${base}?text=${encodeURIComponent(message)}`;
+}
+

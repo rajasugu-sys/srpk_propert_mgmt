@@ -26,6 +26,9 @@ export interface Unit {
   eb_rr_number: string;
   water_rr_number: string;
   water_rr_number2?: string;
+  base_rent?: number;
+  security_deposit?: number;
+  address?: string;
   status: UnitStatus;
   current_tenant_id: string | null;
   last_water_reading_1: number;
@@ -53,16 +56,17 @@ export interface TenantRecord {
   unit_id: string;
   full_name: string;
   whatsapp_phone: string;
+  email?: string;
   move_in_date: string;
-  tenure_months: number; // Default 11 or 12 months
-  lease_end_date: string; // YYYY-MM-DD auto-calculated from move_in_date + tenure_months
+  tenure_months: number;
+  lease_end_date: string; // YYYY-MM-DD
   move_out_date: string | null;
   lease_type: LeaseType;
-  monthly_rent: number; // 0 if Lease
-  security_deposit: number; // 0 if Lease
+  monthly_rent: number; // agreed_rent
+  security_deposit: number; // deposit_paid
   lease_deposit: number; // 0 if Rental
-  monthly_maintenance_charge: number; // Fixed Monthly Cleaning Fee (Rental & Lease)
-  water_charge: number; // Decimal rate per unit
+  monthly_maintenance_charge: number;
+  water_charge: number;
   initial_water_reading_1: number;
   initial_water_reading_2: number;
   is_active: boolean;
@@ -78,12 +82,13 @@ export interface AdditionalChargeItem {
   charge_amount: number;
 }
 
-// Strict Rule: ONE Building Maintenance Bill per House/Property per Month
+// Strict Rule: ONE Building Maintenance Bill per Property per Month
 export interface HouseMaintenanceBill {
   id: string;
   property_id: string;
-  billing_month: string; // YYYY-MM (UNIQUE(property_id, billing_month))
+  billing_month: string; // YYYY-MM (stored in Postgres as YYYY-MM-01)
   common_eb_amount: number;
+  eb_receipt_url?: string;
   additional_charges: AdditionalChargeItem[];
   total_house_maintenance: number;
   updated_at: string;
@@ -93,8 +98,12 @@ export interface UtilityReading {
   id: string;
   property_id: string;
   unit_id: string;
-  billing_month: string; // YYYY-MM
+  tenant_id?: string | null;
+  billing_month: string; // YYYY-MM (stored in Postgres as YYYY-MM-01)
+  eb_prev_reading?: number;
+  eb_curr_reading?: number;
   eb_bill_amount: number;
+  eb_screenshot_url?: string;
   eb_paid_to_owner: boolean;
   prev_reading_1: number;
   curr_reading_1: number;
@@ -103,16 +112,18 @@ export interface UtilityReading {
   net_consumption: number;
   water_rate: number;
   water_bill_amount: number;
+  water_screenshot_url?: string;
   captured_at: string;
 }
 
 export interface InvoiceRecord {
   id: string;
+  invoice_number?: string;
   property_id: string;
   property_name: string;
   unit_id: string;
   tenant_id: string;
-  billing_month: string; // YYYY-MM (UNIQUE(unit_id, tenant_id, billing_month))
+  billing_month: string; // YYYY-MM (stored in Postgres as YYYY-MM-01)
   unit_name: string;
   unit_type: string;
   floor: string;
@@ -120,10 +131,10 @@ export interface InvoiceRecord {
   whatsapp_phone: string;
   lease_type: LeaseType;
   rent_amount: number;
-  tenant_cleaning_fee: number; // Fixed monthly cleaning fee agreed with tenant
-  building_maintenance_total: number; // Whole house variable building maintenance bill
-  building_unit_count: number; // Total units in the house used for equal division
-  building_maintenance_share: number; // Equal per-unit share = total / unit_count
+  tenant_cleaning_fee: number;
+  building_maintenance_total: number;
+  building_unit_count: number;
+  building_maintenance_share: number;
   building_maintenance_items: Array<{ name: string; amount: number }>;
   eb_amount: number;
   eb_paid_to_owner: boolean;
@@ -136,13 +147,13 @@ export interface InvoiceRecord {
   water_net_units: number;
   water_rate: number;
   water_amount: number;
-  carried_forward_balance: number; // Arrears carried from prior Partially Paid & Closed invoice
+  carried_forward_balance: number;
   total_bill_value: number;
   total_payable_to_owner: number;
   amount_paid: number;
   balance_due: number;
   payment_status: PaymentStatus;
-  is_locked: boolean; // True when 'Partially Paid & Closed' or 'Paid & Closed'
+  is_locked: boolean;
   keb_account_id?: string;
   water_reference?: string;
   motor_bill_amount?: number;
@@ -156,19 +167,6 @@ export interface InvoiceRecord {
 export type AccessType = 'admin' | 'viewer';
 export type AccountAccessStatus = 'active' | 'revoked';
 export type UserRole = 'Admin' | 'Viewer';
-
-export interface AppUserAccount {
-  user_id: string;
-  full_name: string;
-  email: string;
-  mobile_number: string;
-  access_type: AccessType;
-  access_status: AccountAccessStatus;
-  password_salt?: string;
-  password_hash?: string;
-  created_at: string;
-  updated_at: string;
-}
 
 export interface AuthSession {
   userId: string;
@@ -184,47 +182,17 @@ export interface AuthSession {
   authenticatedAt: string;
 }
 
-export interface RoleAccountCredential {
-  username: string;
-  pin: string;
-}
-
-export interface RoleCredentialsConfig {
-  Owner1: RoleAccountCredential;
-  Owner2: RoleAccountCredential;
-}
-
 export type AutoLockTimerMode = 'immediate' | '5m' | '15m' | '30m';
 
 export interface AppSettings {
   merchant_name: string;
   owner_whatsapp_phone: string;
   last_synced_at: string | null;
-  auth_credentials?: RoleCredentialsConfig;
   auto_lock_timer?: AutoLockTimerMode;
   master_admin_pin?: string;
 }
 
 export type SyncStatus = 'Synced' | 'Syncing...' | 'Offline/Error';
-
-export interface TabSyncStatus {
-  tab: string;
-  ok: boolean;
-  httpStatus?: number;
-  rows?: number;
-  created?: boolean;
-  error?: string;
-}
-
-export interface SyncDiagnostics {
-  connected: boolean;
-  authMode: 'service_account' | 'iam_impersonation' | 'none';
-  httpStatus?: number;
-  tokenStatus?: string;
-  message: string;
-  testedAt: string;
-  tabStatuses: TabSyncStatus[];
-}
 
 export type ExpenseCategory =
   | 'Plumbing / Repairs'
@@ -239,33 +207,11 @@ export interface ExpenseRecord {
   date: string; // YYYY-MM-DD
   month: string; // YYYY-MM
   house_id: string; // property_id or 'OTHER'
-  house_name: string; // property_name or 'General / Other'
+  house_name: string;
   category: ExpenseCategory;
   description: string;
   amount: number;
   created_by: string;
-}
-
-export type RequestCategory = 'Plumbing' | 'Electrical' | 'Painting' | 'Other';
-export type RequestStatus = 'Open' | 'In Progress' | 'Resolved';
-
-export interface MaintenanceRequest {
-  id: string;
-  property_id: string;
-  property_name: string;
-  unit_id: string;
-  unit_name: string;
-  tenant_id: string;
-  tenant_name: string;
-  category: RequestCategory;
-  title: string;
-  description: string;
-  status: RequestStatus;
-  reported_by: string;
-  created_at: string;
-  updated_at: string;
-  resolved_at: string | null;
-  resolution_note?: string;
 }
 
 export interface EstateDataset {
@@ -276,8 +222,6 @@ export interface EstateDataset {
   utilityReadings: UtilityReading[];
   invoices: InvoiceRecord[];
   expenses: ExpenseRecord[];
-  requests?: MaintenanceRequest[];
-  users?: AppUserAccount[];
   settings: AppSettings;
 }
 

@@ -1,7 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ExternalLink,
   FileText,
   Fingerprint,
   Home,
@@ -25,42 +23,40 @@ import { UtilityMeterCapture } from './components/UtilityMeterCapture';
 import {
   clearHiddenAtTimestamp,
   evaluateSessionLockStatus,
-  getAuthFetchHeaders,
   isValidAutoLockMode,
   loadAutoLockTimerMode,
   loadPersistedAuthSession,
+  mapSupabaseUserToSession,
   recordHiddenAtTimestamp,
   recordLastActivityTimestamp,
   saveAutoLockTimerMode,
   savePersistedAuthSession,
+  signOutSupabaseAccount,
 } from './config/authConfig';
 import {
   DEFAULT_APP_SETTINGS,
   INITIAL_ESTATE_DATASET,
   INITIAL_EXPENSES,
 } from './data/initialEstateData';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   isBiometricEnrolledForUser,
   isPlatformBiometricSupported,
   registerPlatformBiometric,
 } from './services/biometricAuth';
 import {
-  fetchSheetsConfigStatus,
-  pullAllFromGoogleSheet,
-  pushAllTablesToGoogleSheet,
-  REQUIRED_SHEET_TABS,
-  SPREADSHEET_ID,
-  SPREADSHEET_URL,
-  SyncTable,
-  syncTableToGoogleSheet,
-  testConnectionAndSyncNow,
-} from './services/googleSheetsSync';
-import {
-  enablePhonePushNotifications,
-  fetchPushSubscriptionStatus,
-  getExistingPushSubscription,
-  sendTestPhonePush,
-} from './services/webPushClient';
+  deleteExpenseFromSupabase,
+  deletePropertyFromSupabase,
+  fetchEstateDataFromSupabase,
+  insertInvoiceToSupabase,
+  saveAppSettingsToSupabase,
+  upsertExpensesToSupabase,
+  upsertInvoiceToSupabase,
+  upsertMaintenanceBillToSupabase,
+  upsertPropertyToSupabase,
+  upsertTenantToSupabase,
+  upsertUtilityReadingsToSupabase,
+} from './services/supabaseData';
 import {
   AppSettings,
   AppView,
@@ -70,11 +66,10 @@ import {
   EstateDataset,
   ExpenseCategory,
   ExpenseRecord,
-  HouseMaintenanceBill,
   InvoiceRecord,
+  HouseMaintenanceBill,
   PaymentStatus,
   PropertyHouse,
-  SyncDiagnostics,
   SyncStatus,
   TenantAgreementFile,
   TenantRecord,
@@ -85,7 +80,6 @@ import {
   buildDefaultWaterReference,
   calculateLeaseEndDate,
   getCurrentCycleMonthKey,
-  getTenureRemainingInfo,
   isInvoiceLockedStatus,
   isInvoiceProtectedFromAutoSync,
   resolveEbCollectionMode,
@@ -162,6 +156,7 @@ function migrateTenantRecord(raw: Record<string, unknown>): TenantRecord {
     unit_id: safeUiText(raw.unit_id, ''),
     full_name: safeUiText(raw.full_name, ''),
     whatsapp_phone: safeUiText(raw.whatsapp_phone, ''),
+    email: raw.email ? safeUiText(raw.email, '') : '',
     move_in_date: moveIn,
     tenure_months: tenure,
     lease_end_date: endDate,
@@ -262,6 +257,9 @@ function migrateInvoiceRecord(rawInv: Record<string, unknown>): InvoiceRecord {
   return {
     ...(rawInv as unknown as InvoiceRecord),
     id: safeUiText(rawInv.id, ''),
+    invoice_number: rawInv.invoice_number
+      ? safeUiText(rawInv.invoice_number, '')
+      : safeUiText(rawInv.id, ''),
     property_id: safeUiText(rawInv.property_id, ''),
     property_name: safeUiText(rawInv.property_name, ''),
     unit_id: safeUiText(rawInv.unit_id, ''),
@@ -364,7 +362,6 @@ function migrateDataset(raw: EstateDataset): EstateDataset {
           migrateExpenseRecord(exp as unknown as Record<string, unknown>)
         )
       : INITIAL_EXPENSES,
-    users: Array.isArray(raw.users) ? raw.users : [],
     settings: mergedSettings,
   };
 }
@@ -552,133 +549,6 @@ function recalculateOpenInvoices(
   return { nextInvoices, updatedInvoices };
 }
 
-function parsePulledTables(
-  tables: Record<SyncTable, Record<string, unknown>[]>,
-  existingTenants: TenantRecord[]
-): {
-  properties: PropertyHouse[];
-  units: Unit[];
-  tenants: TenantRecord[];
-  houseMaintenanceBills: HouseMaintenanceBill[];
-  utilityReadings: UtilityReading[];
-  invoices: InvoiceRecord[];
-  expenses: ExpenseRecord[];
-} {
-  const properties: PropertyHouse[] = (tables.Properties || []).map((r) => ({
-    property_id: safeUiText(r.property_id || r.recordId, ''),
-    property_name: safeUiText(r.property_name, ''),
-    address: safeUiText(r.address, ''),
-    total_floors: toNum(r.total_floors, 1),
-    common_eb_rr_number: safeUiText(r.common_eb_rr_number, ''),
-    utility_provider: r.utility_provider === 'TNEB' ? 'TNEB' : 'BESCOM',
-  }));
-
-  const units: Unit[] = (tables.Units || []).map((r) => ({
-    unit_id: safeUiText(r.unit_id || r.recordId, ''),
-    property_id: safeUiText(r.property_id, ''),
-    unit_name: safeUiText(r.unit_name, ''),
-    unit_type: safeUiText(r.unit_type, ''),
-    floor: safeUiText(r.floor, 'Ground Floor'),
-    eb_rr_number: safeUiText(r.eb_rr_number, ''),
-    water_rr_number: safeUiText(r.water_rr_number, ''),
-    water_rr_number2: r.water_rr_number2
-      ? safeUiText(r.water_rr_number2, '') || undefined
-      : undefined,
-    status: r.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
-    current_tenant_id: r.current_tenant_id
-      ? safeUiText(r.current_tenant_id, '') || null
-      : null,
-    last_water_reading_1: toNum(r.last_water_reading_1, 0),
-    last_water_reading_2: toNum(r.last_water_reading_2, 0),
-  }));
-
-  const existingTenantsById = new Map<string, TenantRecord>(
-    existingTenants.map((t) => [t.id, t])
-  );
-
-  const tenants: TenantRecord[] = (tables.Tenants || []).map((raw) => {
-    const migrated = migrateTenantRecord(raw);
-    const prevTenant = existingTenantsById.get(migrated.id);
-    if (
-      prevTenant?.agreement_file?.data_url &&
-      migrated.agreement_file &&
-      !migrated.agreement_file.data_url &&
-      prevTenant.agreement_file.name === migrated.agreement_file.name
-    ) {
-      migrated.agreement_file = {
-        ...migrated.agreement_file,
-        data_url: prevTenant.agreement_file.data_url,
-      };
-    }
-    return migrated;
-  });
-
-  const houseMaintenanceBills: HouseMaintenanceBill[] = (
-    tables.BuildingMaintenance || []
-  ).map((r) => {
-    let charges = Array.isArray(r.additional_charges) ? r.additional_charges : [];
-    if (typeof r.additional_charges === 'string' && r.additional_charges.startsWith('[')) {
-      try {
-        charges = JSON.parse(r.additional_charges);
-      } catch {
-        charges = [];
-      }
-    }
-    const normalizedCharges = (Array.isArray(charges) ? charges : []).map((c, idx) => {
-      const rec = (c && typeof c === 'object' ? c : {}) as Record<string, unknown>;
-      return {
-        id: safeUiText(rec.id, `hc-${idx}`),
-        charge_name: safeUiText(rec.charge_name, 'Charge'),
-        charge_amount: toNum(rec.charge_amount, 0),
-      };
-    });
-    return {
-      id: safeUiText(r.id || r.recordId, ''),
-      property_id: safeUiText(r.property_id, ''),
-      billing_month: safeUiText(r.billing_month, ''),
-      common_eb_amount: toNum(r.common_eb_amount, 0),
-      additional_charges: normalizedCharges,
-      total_house_maintenance: toNum(r.total_house_maintenance, 0),
-      updated_at: safeUiText(r.updated_at, new Date().toISOString()),
-    };
-  });
-
-  const utilityReadings: UtilityReading[] = (tables.UtilityReadings || []).map((r) => ({
-    id: safeUiText(r.id || r.recordId, ''),
-    property_id: safeUiText(r.property_id, ''),
-    unit_id: safeUiText(r.unit_id, ''),
-    billing_month: safeUiText(r.billing_month, ''),
-    eb_bill_amount: toNum(r.eb_bill_amount, 0),
-    eb_paid_to_owner: toBool(r.eb_paid_to_owner, true),
-    prev_reading_1: toNum(r.prev_reading_1, 0),
-    curr_reading_1: toNum(r.curr_reading_1, 0),
-    prev_reading_2: toNum(r.prev_reading_2, 0),
-    curr_reading_2: toNum(r.curr_reading_2, 0),
-    net_consumption: toNum(r.net_consumption, 0),
-    water_rate: toNum(r.water_rate, 45),
-    water_bill_amount: toNum(r.water_bill_amount, 0),
-    captured_at: safeUiText(r.captured_at, new Date().toISOString()),
-  }));
-
-  const invoices: InvoiceRecord[] = (tables.Invoices || []).map((raw) =>
-    migrateInvoiceRecord(raw)
-  );
-
-  const expenses: ExpenseRecord[] = (tables.Expenses || []).map((raw) =>
-    migrateExpenseRecord(raw)
-  );
-
-  return {
-    properties,
-    units,
-    tenants,
-    houseMaintenanceBills,
-    utilityReadings,
-    invoices,
-    expenses,
-  };
-}
-
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(loadPersistedAuthSession);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
@@ -703,117 +573,85 @@ export default function App() {
   const [onboardUnitId, setOnboardUnitId] = useState<string | null>(null);
   const [moveOutUnitId, setMoveOutUnitId] = useState<string | null>(null);
 
-  // Silent Google Sheets Service Account Sync State (zero credentials exposed in UI)
-  const [secretConfigured, setSecretConfigured] = useState<boolean>(false);
-  const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
-  const [isTestingConnection, setIsTestingConnection] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>('Synced');
-  const [isPulling, setIsPulling] = useState(false);
-  const [isPushingAll, setIsPushingAll] = useState(false);
+  // Supabase Cloud Sync State
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
+    isSupabaseConfigured ? 'Synced' : 'Offline/Error'
+  );
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [pullFeedback, setPullFeedback] = useState<string | null>(null);
-  const [showSeedEmptySheetModal, setShowSeedEmptySheetModal] = useState(false);
 
-  // Settings, Install Hub, Browser/Web Push Notifications
+  // Settings & PWA Install Modal
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
-  const [notificationPermission, setNotificationPermission] = useState<
-    NotificationPermission | 'unsupported'
-  >(() =>
-    typeof window !== 'undefined' && 'Notification' in window
-      ? Notification.permission
-      : 'unsupported'
-  );
-  const [pushBusy, setPushBusy] = useState(false);
-  const [pushSubscribed, setPushSubscribed] = useState(false);
-  const [pushDeviceCount, setPushDeviceCount] = useState(0);
-  const [pushFeedback, setPushFeedback] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
 
-  const hydratedFromServer = useRef(false);
-  const skipNextServerPut = useRef(false);
+  const initialFetchDoneForUserRef = useRef<string | null>(null);
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
-  // 1. Pull directly from Google Sheet via silent Service Account authentication
-  const handlePullFromSheets = useCallback(
-    async (options?: { silentOnFailureOrEmpty?: boolean }) => {
-      const silent = Boolean(options?.silentOnFailureOrEmpty);
+  const handleRefreshFromSupabase = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (!isSupabaseConfigured) {
+        setSyncStatus('Offline/Error');
+        if (!silent) {
+          setPullFeedback(
+            'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
+          );
+        }
+        return;
+      }
 
-      setIsPulling(true);
+      setIsRefreshing(true);
       if (!silent) {
         setPullFeedback(null);
       }
       setSyncStatus('Syncing...');
 
-      const res = await pullAllFromGoogleSheet();
-      const errMsg = formatErrorMessage(
-        res.error,
-        'Could not pull from Google Sheet. Check Sync Diagnostics in Settings.'
-      );
-      if (res.diagnostics) {
-        setSyncDiagnostics({
-          ...res.diagnostics,
-          message: formatErrorMessage(res.diagnostics.message, errMsg),
-        });
-      } else {
-        setSyncDiagnostics({
-          connected: res.ok,
-          authMode: res.mode,
-          httpStatus: res.httpStatus ?? (res.ok ? 200 : 403),
-          tokenStatus: res.ok ? 'Active' : 'Auth Required',
-          message: res.ok ? 'Synced from Google Sheet.' : errMsg,
-          testedAt: new Date().toISOString(),
-          tabStatuses: res.tabStatuses,
-        });
-      }
-
-      if (!res.ok || !res.data || res.existingTabsCount === 0) {
-        setSyncStatus('Offline/Error');
-        if (!silent) {
-          setPullFeedback(errMsg);
-        }
-        setIsPulling(false);
-        return res;
-      }
-
-      // Avoid wiping local data if tabs exist in Google Sheet with 0 data rows
-      if (res.totalRowCount === 0) {
+      try {
+        const pulled = await fetchEstateDataFromSupabase();
+        setDataset((prev) => ({
+          ...prev,
+          properties: pulled.properties,
+          units: pulled.units,
+          tenants: pulled.tenants,
+          houseMaintenanceBills: pulled.houseMaintenanceBills,
+          utilityReadings: pulled.utilityReadings,
+          invoices: pulled.invoices,
+          expenses: pulled.expenses,
+          settings: {
+            ...prev.settings,
+            ...pulled.settings,
+            auto_lock_timer: prev.settings.auto_lock_timer,
+            last_synced_at: new Date().toISOString(),
+          },
+        }));
         setSyncStatus('Synced');
         if (!silent) {
-          setShowSeedEmptySheetModal(true);
           setPullFeedback(
-            `Connected to Google Sheet (${SPREADSHEET_ID}), all ${res.existingTabsCount} tabs currently have 0 rows. Local data preserved.`
+            `Synced from Supabase: ${pulled.properties.length} properties, ${pulled.units.length} units, ${pulled.tenants.length} tenants, ${pulled.invoices.length} invoices.`
           );
         }
-        setIsPulling(false);
-        return res;
+      } catch (err) {
+        setSyncStatus('Offline/Error');
+        setPullFeedback(
+          formatErrorMessage(
+            err,
+            'Could not sync data from Supabase. Check your schema and network.'
+          )
+        );
+      } finally {
+        setIsRefreshing(false);
       }
-
-      const pulled = parsePulledTables(res.data, datasetRef.current.tenants);
-
-      // Completely replace stale local data with live Google Sheet rows
-      setDataset((prev) => ({
-        ...pulled,
-        settings: {
-          ...prev.settings,
-          last_synced_at: new Date().toISOString(),
-        },
-      }));
-
-      setSyncStatus('Synced');
-      setPullFeedback(
-        `Synced from Google Sheet: ${pulled.properties.length} properties, ${pulled.units.length} units, ${pulled.tenants.length} tenants, ${pulled.invoices.length} invoices.`
-      );
-      setIsPulling(false);
-      return res;
     },
     []
   );
 
-  const lockApp = useCallback((noticeMessage: unknown) => {
+  const lockApp = useCallback((noticeMessage: unknown, alsoSignOutSupabase = false) => {
     savePersistedAuthSession(null);
+    if (alsoSignOutSupabase) {
+      initialFetchDoneForUserRef.current = null;
+      void signOutSupabaseAccount();
+    }
     setSession(null);
     setShowSettingsModal(false);
     setShowInstallModal(false);
@@ -823,42 +661,52 @@ export default function App() {
     setLockNotice(formatErrorMessage(noticeMessage, 'Session locked.'));
   }, []);
 
-  // 2. Hydrate from server-side /api/estate, fetch Sheets status, then Auto-Pull when authenticated
-  const fetchServerDataset = useCallback(
-    async (authToken?: string) => {
-      if (!authToken) return;
-      try {
-        const res = await fetch('/api/estate', {
-          headers: getAuthFetchHeaders(authToken),
-        });
-        if (res.status === 401 || res.status === 403) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: unknown };
-          lockApp(
-            formatErrorMessage(
-              errBody.error !== undefined ? errBody.error : errBody,
-              'Session expired or access revoked.'
-            )
-          );
-          return;
-        }
-        const payload = res.ok ? await res.json() : null;
-        if (
-          payload?.exists &&
-          Array.isArray(payload.data?.properties) &&
-          Array.isArray(payload.data?.units)
-        ) {
-          skipNextServerPut.current = true;
-          setDataset(migrateDataset(payload.data as EstateDataset));
-        }
-      } catch {
-        // keep local dataset
-      } finally {
-        hydratedFromServer.current = true;
+  // Listen to Supabase Auth state changes (PASSWORD_RECOVERY, SIGNED_OUT, token refresh)
+  useEffect(() => {
+    if (!supabase) return;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, sbSession) => {
+      if (event === 'SIGNED_OUT') {
+        initialFetchDoneForUserRef.current = null;
+        savePersistedAuthSession(null);
+        setSession(null);
+        return;
       }
-    },
-    [lockApp]
-  );
 
+      if (event === 'PASSWORD_RECOVERY' && sbSession?.user) {
+        const nextSession = mapSupabaseUserToSession(
+          sbSession.user,
+          sbSession.access_token,
+          'password'
+        );
+        savePersistedAuthSession(nextSession);
+        setSession(nextSession);
+        setLockNotice(null);
+        setActiveView('profile');
+        setPullFeedback('Password recovery verified — update your password below.');
+        return;
+      }
+
+      if (sbSession?.user && sbSession.access_token) {
+        setSession((prev) => {
+          if (!prev || prev.userId !== sbSession.user.id) return prev;
+          const updated: AuthSession = {
+            ...prev,
+            authToken: sbSession.access_token,
+          };
+          savePersistedAuthSession(updated);
+          return updated;
+        });
+      }
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  // Initial device checks + deep-link query params
   useEffect(() => {
     try {
       localStorage.removeItem('srpk_service_account_json');
@@ -866,9 +714,6 @@ export default function App() {
       // ignore storage cleanup errors
     }
     void isPlatformBiometricSupported().then(setBiometricSupported);
-    void getExistingPushSubscription().then((sub) => {
-      if (sub) setPushSubscribed(true);
-    });
 
     const params = new URLSearchParams(window.location.search);
     const viewParam = params.get('view');
@@ -876,49 +721,24 @@ export default function App() {
       setActiveView(viewParam);
       window.history.replaceState({}, '', window.location.pathname);
     }
-
-    const handleSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; url?: string } | undefined;
-      if (data?.type === 'SRKP_PUSH_NAVIGATE' && data.url) {
-        try {
-          const parsed = new URL(data.url, window.location.origin);
-          const v = parsed.searchParams.get('view');
-          if (v === 'invoices' || v === 'tenants') {
-            setActiveView(v);
-          }
-        } catch {
-          // ignore malformed url
-        }
-      }
-    };
-
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', handleSwMessage);
-    }
-    return () => {
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
-      }
-    };
   }, []);
 
+  // Fetch initial estate data from Supabase whenever a user signs in
   useEffect(() => {
-    if (!session) return;
-    void (async () => {
-      await fetchServerDataset(session.authToken);
-      if (session.accessType === 'admin' || session.accessType === 'viewer') {
-        const status = await fetchSheetsConfigStatus();
-        setSecretConfigured(status.secretConfigured);
-        await handlePullFromSheets({ silentOnFailureOrEmpty: true });
-      }
-      if (session.accessType === 'admin' && session.authToken) {
-        const pushStatus = await fetchPushSubscriptionStatus(session.authToken);
-        if (pushStatus.ok) {
-          setPushDeviceCount(pushStatus.subscriptionCount);
-        }
-      }
-    })();
-  }, [session, fetchServerDataset, handlePullFromSheets]);
+    if (!session || !isSupabaseConfigured) return;
+    if (initialFetchDoneForUserRef.current === session.userId) return;
+    initialFetchDoneForUserRef.current = session.userId;
+    void handleRefreshFromSupabase({ silent: true });
+  }, [session, handleRefreshFromSupabase]);
+
+  // Keep localStorage cache synchronized with state
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(dataset));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [dataset]);
 
   const handleAuthenticated = async (nextSession: AuthSession) => {
     setLockNotice(null);
@@ -949,7 +769,7 @@ export default function App() {
     }));
   }, []);
 
-  // Automatic Session Timeout (15s check) + Background/Re-Launch Lock (visibilitychange & focus)
+  // Automatic Session Timeout (15s check) + Background/Re-Launch Lock
   useEffect(() => {
     if (!session) return;
 
@@ -1036,201 +856,50 @@ export default function App() {
     }
   };
 
-  // 3. Persist changes to localStorage AND server /api/estate (Admin writes only)
-  useEffect(() => {
+  // Helper to run Supabase mutations cleanly with SyncStatus & readable errors
+  const persistSupabaseMutation = async (
+    task: () => Promise<void>,
+    fallbackError: string
+  ): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
+    setSyncStatus('Syncing...');
     try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(dataset));
-    } catch {
-      // ignore storage quota errors
+      await task();
+      setSyncStatus('Synced');
+      setDataset((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, last_synced_at: new Date().toISOString() },
+      }));
+      return true;
+    } catch (err) {
+      setSyncStatus('Offline/Error');
+      setPullFeedback(formatErrorMessage(err, fallbackError));
+      return false;
     }
+  };
 
-    if (!hydratedFromServer.current) return;
-    if (skipNextServerPut.current) {
-      skipNextServerPut.current = false;
-      return;
-    }
-    if (session?.accessType !== 'admin' || !session.authToken) return;
-
-    fetch('/api/estate', {
-      method: 'PUT',
-      headers: getAuthFetchHeaders(session.authToken, {
-        'Content-Type': 'application/json',
-      }),
-      body: JSON.stringify(dataset),
-    }).catch(() => {
-      // keep local copy if server unreachable
-    });
-  }, [dataset, session?.accessType, session?.authToken]);
-
-  // 4. Self-Hosted W3C Web Push Notifications
-  const handleEnablePhonePush = async () => {
-    if (!session?.authToken || session.accessType !== 'admin') return;
-    setPushBusy(true);
-    setPushFeedback(null);
-    const res = await enablePhonePushNotifications(session.authToken);
-    setNotificationPermission(res.permission);
-    if (res.ok) {
-      setPushSubscribed(true);
-      if (typeof res.subscriptionCount === 'number') {
-        setPushDeviceCount(res.subscriptionCount);
+  // Seed Sample Properties, Units, Tenants & Expenses into Supabase on explicit button click
+  const handleSeedSampleData = () => {
+    void persistSupabaseMutation(async () => {
+      for (const unit of INITIAL_ESTATE_DATASET.units) {
+        const house = INITIAL_ESTATE_DATASET.properties.find(
+          (p) => p.property_id === unit.property_id
+        );
+        await upsertPropertyToSupabase(unit, house);
       }
-    }
-    setPushFeedback({
-      ok: res.ok,
-      message: formatErrorMessage(
-        res.message,
-        res.ok
-          ? 'Phone Push Notifications enabled on this device!'
-          : 'Failed enabling push notifications.'
-      ),
-    });
-    setPushBusy(false);
+      for (const tenant of INITIAL_ESTATE_DATASET.tenants) {
+        await upsertTenantToSupabase(tenant);
+      }
+      if (INITIAL_ESTATE_DATASET.expenses.length > 0) {
+        await upsertExpensesToSupabase(
+          INITIAL_ESTATE_DATASET.expenses,
+          INITIAL_ESTATE_DATASET.units
+        );
+      }
+      await handleRefreshFromSupabase({ silent: true });
+      setPullFeedback('Sample properties, units, and tenants loaded into Supabase.');
+    }, 'Failed seeding sample properties into Supabase.');
   };
-
-  const handleSendTestPush = async () => {
-    if (!session?.authToken || session.accessType !== 'admin') return;
-    setPushBusy(true);
-    setPushFeedback(null);
-    const res = await sendTestPhonePush(session.authToken);
-    setPushFeedback({
-      ok: res.ok,
-      message: formatErrorMessage(
-        res.message,
-        res.ok
-          ? 'Test push notification sent.'
-          : 'Failed sending test push notification.'
-      ),
-    });
-    setPushBusy(false);
-  };
-
-  // 5. Server-Managed Service Account Test, Push & Live Auto-Sync
-  const handleTestConnectionAndSync = async () => {
-    setIsTestingConnection(true);
-    setSyncStatus('Syncing...');
-    setPullFeedback(null);
-
-    const result = await testConnectionAndSyncNow(datasetRef.current);
-    const safeDiagMessage = formatErrorMessage(
-      result.diagnostics?.message,
-      'Google Sheets sync check completed.'
-    );
-    setSyncDiagnostics({
-      ...result.diagnostics,
-      message: safeDiagMessage,
-    });
-
-    if (result.action === 'pulled' && result.pulledData) {
-      const pulled = parsePulledTables(result.pulledData, datasetRef.current.tenants);
-      setDataset((prev) => ({
-        ...pulled,
-        settings: {
-          ...prev.settings,
-          last_synced_at: new Date().toISOString(),
-        },
-      }));
-      setSyncStatus('Synced');
-      setPullFeedback(safeDiagMessage);
-    } else if (result.action === 'initialized_sheet') {
-      setSyncStatus('Synced');
-      setDataset((prev) => ({
-        ...prev,
-        settings: {
-          ...prev.settings,
-          last_synced_at: new Date().toISOString(),
-        },
-      }));
-      setPullFeedback(safeDiagMessage);
-    } else {
-      setSyncStatus('Offline/Error');
-      setPullFeedback(safeDiagMessage);
-    }
-
-    setIsTestingConnection(false);
-  };
-
-  const handlePushAllToSheets = async () => {
-    if (session?.accessType !== 'admin') return;
-    setIsPushingAll(true);
-    setSyncStatus('Syncing...');
-
-    const res = await pushAllTablesToGoogleSheet(datasetRef.current);
-    const pushErrMsg = formatErrorMessage(
-      res.error,
-      'Failed to push all tables to Google Sheet.'
-    );
-    if (res.diagnostics) {
-      setSyncDiagnostics({
-        ...res.diagnostics,
-        message: formatErrorMessage(res.diagnostics.message, pushErrMsg),
-      });
-    } else {
-      setSyncDiagnostics({
-        connected: res.ok,
-        authMode: res.ok ? 'service_account' : 'none',
-        httpStatus: res.httpStatus || (res.ok ? 200 : 403),
-        tokenStatus: res.ok ? 'Active' : 'Auth Required',
-        message: res.ok
-          ? `Pushed all ${REQUIRED_SHEET_TABS.length} tables to Google Sheet (${SPREADSHEET_ID}).`
-          : pushErrMsg,
-        testedAt: new Date().toISOString(),
-        tabStatuses: res.tabStatuses,
-      });
-    }
-
-    if (res.ok) {
-      setSyncStatus('Synced');
-      setDataset((prev) => ({
-        ...prev,
-        settings: { ...prev.settings, last_synced_at: new Date().toISOString() },
-      }));
-      setPullFeedback(
-        `Synced all ${REQUIRED_SHEET_TABS.length} tables to Google Sheet (${SPREADSHEET_ID})${
-          res.createdTabs.length > 0
-            ? ` and auto-created: ${res.createdTabs.join(', ')}`
-            : ''
-        }.`
-      );
-    } else {
-      setSyncStatus('Offline/Error');
-      setPullFeedback(pushErrMsg);
-    }
-    setIsPushingAll(false);
-  };
-
-  // Direct Sheets API v4 Live Table Auto-Push Helper
-  const syncTableDirect = useCallback(async (table: SyncTable, rows: unknown[]) => {
-    if (session?.accessType !== 'admin') return;
-    setSyncStatus('Syncing...');
-    const res = await syncTableToGoogleSheet(table, rows);
-    if (res.ok) {
-      setSyncStatus('Synced');
-      setDataset((prev) => ({
-        ...prev,
-        settings: { ...prev.settings, last_synced_at: new Date().toISOString() },
-      }));
-    } else {
-      const syncErrMsg = formatErrorMessage(
-        res.error,
-        `Failed to auto-sync ${table} to Google Sheet.`
-      );
-      setSyncStatus('Offline/Error');
-      setSyncDiagnostics({
-        connected: false,
-        authMode: res.authMode || 'none',
-        httpStatus: res.httpStatus || 403,
-        tokenStatus: res.tokenStatus || 'Auth Required',
-        message: syncErrMsg,
-        testedAt: new Date().toISOString(),
-        tabStatuses: REQUIRED_SHEET_TABS.map((t) => ({
-          tab: t,
-          ok: t !== table,
-          httpStatus: t === table ? res.httpStatus : undefined,
-        })),
-      });
-      setPullFeedback(syncErrMsg);
-    }
-  }, [session?.accessType]);
 
   // OLTP Mutation Handlers — Properties (Houses)
   const handleSaveProperty = (property: PropertyHouse, isNew: boolean) => {
@@ -1247,29 +916,44 @@ export default function App() {
     );
 
     setDataset({ ...tempState, invoices: nextInvoices });
-    void (async () => {
-      await syncTableDirect('Properties', nextProperties);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    const childUnits = prevState.units.filter(
+      (u) => u.property_id === property.property_id
+    );
+    void persistSupabaseMutation(async () => {
+      for (const u of childUnits) {
+        await upsertPropertyToSupabase(u, property);
       }
-    })();
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
+      }
+    }, 'Failed saving property updates to Supabase.');
   };
 
   const handleDeleteProperty = (propertyId: string) => {
-    const nextProperties = datasetRef.current.properties.filter(
+    const prevState = datasetRef.current;
+    const nextProperties = prevState.properties.filter(
       (p) => p.property_id !== propertyId
     );
+    const removedUnits = prevState.units.filter(
+      (u) => u.property_id === propertyId
+    );
+    const nextUnits = prevState.units.filter((u) => u.property_id !== propertyId);
     setDataset((prev) => ({
       ...prev,
       properties: nextProperties,
+      units: nextUnits,
     }));
     if (selectedPropertyId === propertyId) {
       setSelectedPropertyId('ALL');
     }
-    void syncTableDirect('Properties', nextProperties);
+    void persistSupabaseMutation(async () => {
+      for (const u of removedUnits) {
+        await deletePropertyFromSupabase(u.unit_id);
+      }
+    }, 'Failed deleting property units from Supabase.');
   };
 
-  // OLTP Mutation Handlers — Child Units (Auto-recalculates open invoices if unit count changes)
+  // OLTP Mutation Handlers — Child Units
   const handleSaveUnit = (unit: Unit, isNew: boolean) => {
     const prevState = datasetRef.current;
     const nextUnits = isNew
@@ -1282,13 +966,15 @@ export default function App() {
     );
 
     setDataset({ ...tempState, invoices: nextInvoices });
-
-    void (async () => {
-      await syncTableDirect('Units', nextUnits);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    const parentHouse = prevState.properties.find(
+      (p) => p.property_id === unit.property_id
+    );
+    void persistSupabaseMutation(async () => {
+      await upsertPropertyToSupabase(unit, parentHouse);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
       }
-    })();
+    }, 'Failed saving unit to Supabase.');
   };
 
   const handleDeleteUnit = (unitId: string) => {
@@ -1302,13 +988,12 @@ export default function App() {
     );
 
     setDataset({ ...tempState, invoices: nextInvoices });
-
-    void (async () => {
-      await syncTableDirect('Units', nextUnits);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    void persistSupabaseMutation(async () => {
+      await deletePropertyFromSupabase(unitId);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
       }
-    })();
+    }, 'Failed deleting unit from Supabase.');
   };
 
   // OLTP Mutation Handlers — Tenant Onboarding, Profile Edits & Move-Out
@@ -1328,13 +1013,16 @@ export default function App() {
       units: nextUnits,
     }));
 
-    void (async () => {
-      await syncTableDirect('Tenants', nextTenants);
-      await syncTableDirect('Units', nextUnits);
+    const parentHouse = prevState.properties.find(
+      (p) => p.property_id === payload.unitUpdate.property_id
+    );
+    void persistSupabaseMutation(async () => {
+      await upsertPropertyToSupabase(payload.unitUpdate, parentHouse);
+      await upsertTenantToSupabase(payload.tenant);
       setPullFeedback(
         `${payload.tenant.full_name} onboarded to unit ${payload.unitUpdate.unit_name}.`
       );
-    })();
+    }, 'Failed onboarding tenant in Supabase.');
   };
 
   const handleUpdateTenant = (updatedTenant: TenantRecord) => {
@@ -1344,15 +1032,13 @@ export default function App() {
       t.id === updatedTenant.id ? updatedTenant : t
     );
 
-    // Sync current & upcoming UtilityReadings water_rate when tenant tariff changes,
-    // strictly skipping any billing_month that already has a paid/locked/past invoice.
     const protectedMonthKeys = new Set(
       prevState.invoices
         .filter((inv) => isInvoiceProtectedFromAutoSync(inv, currentCycleMonth))
         .map((inv) => `${inv.unit_id}::${inv.billing_month}`)
     );
 
-    let readingsChanged = false;
+    const changedReadings: UtilityReading[] = [];
     const nextReadings = prevState.utilityReadings.map((r) => {
       if (r.unit_id !== updatedTenant.unit_id) return r;
       if (r.billing_month < currentCycleMonth) return r;
@@ -1364,12 +1050,13 @@ export default function App() {
       ) {
         return r;
       }
-      readingsChanged = true;
-      return {
+      const nextReading = {
         ...r,
         water_rate: updatedTenant.water_charge,
         water_bill_amount: nextWaterAmount,
       };
+      changedReadings.push(nextReading);
+      return nextReading;
     });
 
     const tempState = {
@@ -1385,19 +1072,19 @@ export default function App() {
     setDataset({ ...tempState, invoices: nextInvoices });
     if (updatedInvoices.length > 0) {
       setPullFeedback(
-        `Updated ${updatedTenant.full_name} and auto-synced ${updatedInvoices.length} unpaid/upcoming bill(s) (paid & past bills preserved).`
+        `Updated ${updatedTenant.full_name} and auto-synced ${updatedInvoices.length} unpaid/upcoming bill(s).`
       );
     }
 
-    void (async () => {
-      await syncTableDirect('Tenants', nextTenants);
-      if (readingsChanged) {
-        await syncTableDirect('UtilityReadings', nextReadings);
+    void persistSupabaseMutation(async () => {
+      await upsertTenantToSupabase(updatedTenant);
+      if (changedReadings.length > 0) {
+        await upsertUtilityReadingsToSupabase(changedReadings, nextTenants);
       }
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
       }
-    })();
+    }, 'Failed updating tenant in Supabase.');
   };
 
   const handleCompleteMoveOut = (payload: {
@@ -1409,21 +1096,25 @@ export default function App() {
   }) => {
     const prevState = datasetRef.current;
     const targetTenant = prevState.tenants.find((t) => t.id === payload.tenantId);
+    const updatedTenant: TenantRecord | null = targetTenant
+      ? {
+          ...targetTenant,
+          is_active: false,
+          move_out_date: payload.move_out_date,
+          deductions: payload.deductions,
+          final_refundable_amount: payload.final_refundable_amount,
+        }
+      : null;
+
     const nextTenants = prevState.tenants.map((t) =>
-      t.id === payload.tenantId
-        ? {
-            ...t,
-            is_active: false,
-            move_out_date: payload.move_out_date,
-            deductions: payload.deductions,
-            final_refundable_amount: payload.final_refundable_amount,
-          }
-        : t
+      t.id === payload.tenantId && updatedTenant ? updatedTenant : t
     );
+    const targetUnit = prevState.units.find((u) => u.unit_id === payload.unitId);
+    const updatedUnit: Unit | null = targetUnit
+      ? { ...targetUnit, status: 'VACANT', current_tenant_id: null }
+      : null;
     const nextUnits = prevState.units.map((u) =>
-      u.unit_id === payload.unitId
-        ? { ...u, status: 'VACANT' as const, current_tenant_id: null }
-        : u
+      u.unit_id === payload.unitId && updatedUnit ? updatedUnit : u
     );
 
     setDataset((prev) => ({
@@ -1432,16 +1123,24 @@ export default function App() {
       units: nextUnits,
     }));
 
-    void (async () => {
-      await syncTableDirect('Tenants', nextTenants);
-      await syncTableDirect('Units', nextUnits);
+    const parentHouse = updatedUnit
+      ? prevState.properties.find((p) => p.property_id === updatedUnit.property_id)
+      : undefined;
+
+    void persistSupabaseMutation(async () => {
+      if (updatedTenant) {
+        await upsertTenantToSupabase(updatedTenant);
+      }
+      if (updatedUnit) {
+        await upsertPropertyToSupabase(updatedUnit, parentHouse);
+      }
       setPullFeedback(
         `${targetTenant?.full_name || 'Tenant'} moved out and unit marked VACANT.`
       );
-    })();
+    }, 'Failed saving move-out settlement to Supabase.');
   };
 
-  // OLTP Mutation Handlers — Building Maintenance
+  // OLTP Mutation Handlers — Building Maintenance (1 bill per property per month)
   const handleSaveHouseMaintenanceBill = (
     bill: HouseMaintenanceBill,
     isEdit: boolean
@@ -1461,16 +1160,23 @@ export default function App() {
     setDataset({ ...tempState, invoices: nextInvoices });
     if (updatedInvoices.length > 0) {
       setPullFeedback(
-        `Maintenance saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s) (paid & past bills frozen).`
+        `Maintenance saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s).`
       );
     }
 
-    void (async () => {
-      await syncTableDirect('BuildingMaintenance', nextBills);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    const targetPropRowId =
+      prevState.units.find((u) => u.property_id === bill.property_id)?.unit_id || '';
+    void persistSupabaseMutation(async () => {
+      if (!targetPropRowId) {
+        throw new Error(
+          'Add at least one unit under this property before saving maintenance to Supabase.'
+        );
       }
-    })();
+      await upsertMaintenanceBillToSupabase(bill, targetPropRowId);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
+      }
+    }, 'Failed saving maintenance bill to Supabase.');
   };
 
   // OLTP Mutation Handlers — Utility Meter Readings & EB
@@ -1504,17 +1210,16 @@ export default function App() {
     setDataset({ ...tempState, invoices: nextInvoices });
     if (updatedInvoices.length > 0) {
       setPullFeedback(
-        `Meter reading saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s) (paid & past bills frozen).`
+        `Meter reading saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s).`
       );
     }
 
-    void (async () => {
-      await syncTableDirect('UtilityReadings', nextReadings);
-      await syncTableDirect('Units', nextUnits);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    void persistSupabaseMutation(async () => {
+      await upsertUtilityReadingsToSupabase([reading], prevState.tenants);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
       }
-    })();
+    }, 'Failed saving utility reading to Supabase.');
   };
 
   const handleSaveUtilityReadingsBatch = (readings: UtilityReading[]) => {
@@ -1554,27 +1259,43 @@ export default function App() {
     setDataset({ ...tempState, invoices: nextInvoices });
     if (updatedInvoices.length > 0) {
       setPullFeedback(
-        `Meter readings saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s) (paid & past bills frozen).`
+        `Meter readings saved and auto-synced to ${updatedInvoices.length} unpaid/upcoming bill(s).`
       );
     }
 
-    void (async () => {
-      await syncTableDirect('UtilityReadings', nextReadings);
-      await syncTableDirect('Units', nextUnits);
-      if (updatedInvoices.length > 0) {
-        await syncTableDirect('Invoices', nextInvoices);
+    void persistSupabaseMutation(async () => {
+      await upsertUtilityReadingsToSupabase(readings, prevState.tenants);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
       }
-    })();
+    }, 'Failed saving utility readings batch to Supabase.');
   };
 
-  // OLTP Mutation Handlers — Invoices
+  // OLTP Mutation Handlers — Invoices (with Supabase duplicate guard & rollback)
   const handleCreateInvoice = (invoice: InvoiceRecord) => {
     const nextInvoices = [invoice, ...datasetRef.current.invoices];
     setDataset((prev) => ({
       ...prev,
       invoices: nextInvoices,
     }));
-    void syncTableDirect('Invoices', nextInvoices);
+
+    void (async () => {
+      if (!isSupabaseConfigured) return;
+      setSyncStatus('Syncing...');
+      try {
+        await insertInvoiceToSupabase(invoice);
+        setSyncStatus('Synced');
+      } catch (err) {
+        setSyncStatus('Offline/Error');
+        setDataset((prev) => ({
+          ...prev,
+          invoices: prev.invoices.filter((i) => i.id !== invoice.id),
+        }));
+        setPullFeedback(
+          formatErrorMessage(err, 'Failed creating invoice in Supabase.')
+        );
+      }
+    })();
   };
 
   const handleUpdateInvoice = (updatedInvoice: InvoiceRecord) => {
@@ -1583,7 +1304,7 @@ export default function App() {
       inv.id === updatedInvoice.id ? updatedInvoice : inv
     );
     const tempState = { ...prevState, invoices: nextInvoicesRaw };
-    const { nextInvoices } = recalculateOpenInvoices(
+    const { nextInvoices, updatedInvoices } = recalculateOpenInvoices(
       tempState,
       (inv) =>
         inv.tenant_id === updatedInvoice.tenant_id &&
@@ -1591,20 +1312,29 @@ export default function App() {
     );
 
     setDataset({ ...tempState, invoices: nextInvoices });
-    void syncTableDirect('Invoices', nextInvoices);
+    void persistSupabaseMutation(async () => {
+      await upsertInvoiceToSupabase(updatedInvoice);
+      for (const inv of updatedInvoices) {
+        await upsertInvoiceToSupabase(inv);
+      }
+    }, 'Failed updating invoice status in Supabase.');
   };
 
   // OLTP Mutation Handlers — Expenses
   const handleAddExpensesBatch = (newExpenses: ExpenseRecord[]) => {
+    const prevUnits = datasetRef.current.units;
     const nextExpenses = [...newExpenses, ...(datasetRef.current.expenses || [])];
     setDataset((prev) => ({
       ...prev,
       expenses: nextExpenses,
     }));
-    void syncTableDirect('Expenses', nextExpenses);
+    void persistSupabaseMutation(async () => {
+      await upsertExpensesToSupabase(newExpenses, prevUnits);
+    }, 'Failed saving expenses to Supabase.');
   };
 
   const handleUpdateExpense = (updated: ExpenseRecord) => {
+    const prevUnits = datasetRef.current.units;
     const nextExpenses = (datasetRef.current.expenses || []).map((exp) =>
       exp.id === updated.id ? updated : exp
     );
@@ -1612,7 +1342,9 @@ export default function App() {
       ...prev,
       expenses: nextExpenses,
     }));
-    void syncTableDirect('Expenses', nextExpenses);
+    void persistSupabaseMutation(async () => {
+      await upsertExpensesToSupabase([updated], prevUnits);
+    }, 'Failed updating expense in Supabase.');
   };
 
   const handleDeleteExpense = (expenseId: string) => {
@@ -1623,7 +1355,9 @@ export default function App() {
       ...prev,
       expenses: nextExpenses,
     }));
-    void syncTableDirect('Expenses', nextExpenses);
+    void persistSupabaseMutation(async () => {
+      await deleteExpenseFromSupabase(expenseId);
+    }, 'Failed deleting expense from Supabase.');
   };
 
   const handleSaveSettings = (nextSettings: AppSettings) => {
@@ -1635,15 +1369,9 @@ export default function App() {
       ...prev,
       settings: nextSettings,
     }));
-  };
-
-  const handleResetBaseline = () => {
-    setDataset((prev) => ({
-      ...INITIAL_ESTATE_DATASET,
-      settings: prev.settings,
-    }));
-    setSelectedPropertyId('ALL');
-    setPullFeedback('Restored initial Property -> Units estate baseline.');
+    void persistSupabaseMutation(async () => {
+      await saveAppSettingsToSupabase(nextSettings);
+    }, 'Failed saving settings to Supabase.');
   };
 
   const pendingInvoiceCount = useMemo(
@@ -1669,7 +1397,7 @@ export default function App() {
   const isReadOnly = session.accessType === 'viewer';
   const senderSignature = session.fullName
     ? `${session.fullName}, House Owner`
-    : 'SRKP Rental Management';
+    : dataset.settings.merchant_name || 'SRKP Rental Management';
 
   return (
     <div className="min-h-screen w-full max-w-md mx-auto bg-gray-50 shadow-xl relative overflow-x-hidden text-[#0f172a] print:max-w-none print:bg-white print:shadow-none print:overflow-visible">
@@ -1718,25 +1446,14 @@ export default function App() {
       {pullFeedback && !showSettingsModal && (
         <div className="mx-3 mt-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#3E8E41] print:hidden">
           <span className="min-w-0 flex-1 break-words">{safeUiText(pullFeedback)}</span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <a
-              href={SPREADSHEET_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
-            >
-              <span>Sheet</span>
-              <ExternalLink className="w-2.5 h-2.5" />
-            </a>
-            <button
-              type="button"
-              onClick={() => setPullFeedback(null)}
-              className="p-1 rounded-lg hover:bg-emerald-100 cursor-pointer"
-              aria-label="Dismiss sync notification"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setPullFeedback(null)}
+            className="p-1 rounded-lg hover:bg-emerald-100 cursor-pointer shrink-0"
+            aria-label="Dismiss sync notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -1754,13 +1471,6 @@ export default function App() {
             billingMonth={billingMonth}
             selectedPropertyId={selectedPropertyId}
             ownerWhatsappPhone={dataset.settings.owner_whatsapp_phone}
-            notificationPermission={notificationPermission}
-            pushBusy={pushBusy}
-            pushSubscribed={pushSubscribed}
-            pushDeviceCount={pushDeviceCount}
-            pushFeedback={pushFeedback}
-            onEnablePhonePush={() => void handleEnablePhonePush()}
-            onSendTestPush={() => void handleSendTestPush()}
             onChangeSelectedPropertyId={setSelectedPropertyId}
             onOpenProperties={() => setActiveView('properties')}
             onOpenUnits={() => setActiveView('units')}
@@ -1784,8 +1494,8 @@ export default function App() {
               if (!isReadOnly) setShowSettingsModal(true);
             }}
             onOpenProfile={() => setActiveView('profile')}
-            onPullFromSheets={() => void handlePullFromSheets()}
-            isPulling={isPulling}
+            onRefreshData={() => void handleRefreshFromSupabase()}
+            isRefreshing={isRefreshing}
             onQuickLock={() => lockApp('App locked.')}
             onOpenOnboardUnit={(unitId) => {
               if (isReadOnly) return;
@@ -1893,6 +1603,7 @@ export default function App() {
             onCreateInvoice={handleCreateInvoice}
             onUpdateInvoice={handleUpdateInvoice}
             isReadOnly={isReadOnly}
+            senderSignature={senderSignature}
           />
         )}
 
@@ -1951,7 +1662,7 @@ export default function App() {
           <ProfileView
             session={session}
             onBack={() => setActiveView('dashboard')}
-            onLogout={() => lockApp('App locked.')}
+            onLogout={() => lockApp('Signed out of Supabase.', true)}
           />
         )}
       </main>
@@ -2029,77 +1740,16 @@ export default function App() {
           session={session}
           settings={dataset.settings}
           autoLockTimer={autoLockTimer}
-          secretConfigured={secretConfigured}
           syncStatus={syncStatus}
-          diagnostics={syncDiagnostics}
-          isTestingConnection={isTestingConnection}
-          isPulling={isPulling}
-          isPushingAll={isPushingAll}
+          isPulling={isRefreshing}
           pullFeedback={pullFeedback}
-          notificationPermission={notificationPermission}
-          pushBusy={pushBusy}
-          pushSubscribed={pushSubscribed}
-          pushDeviceCount={pushDeviceCount}
-          pushFeedback={pushFeedback}
-          onEnablePhonePush={() => void handleEnablePhonePush()}
-          onSendTestPush={() => void handleSendTestPush()}
           onClose={() => setShowSettingsModal(false)}
           onSaveSettings={handleSaveSettings}
           onChangeAutoLockTimer={handleChangeAutoLockTimer}
-          onTestConnectionAndSync={() => void handleTestConnectionAndSync()}
-          onPullFromSheets={() => void handlePullFromSheets()}
-          onPushAllToSheets={() => void handlePushAllToSheets()}
+          onRefreshFromSupabase={() => void handleRefreshFromSupabase()}
           onOpenInstallModal={() => setShowInstallModal(true)}
-          onResetBaseline={handleResetBaseline}
+          onSeedSampleData={handleSeedSampleData}
         />
-      )}
-
-      {/* Explicit Confirmation Modal Before Seeding an Empty Google Sheet */}
-      {showSeedEmptySheetModal && !isReadOnly && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/55 backdrop-blur-xs p-3 print:hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="seed-empty-sheet-title"
-        >
-          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl border border-gray-200 bg-white p-5 shadow-2xl space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h3 id="seed-empty-sheet-title" className="text-base font-bold text-[#0f172a]">
-                  Initialize Google Sheet with Local Estate Data?
-                </h3>
-                <p className="text-xs text-gray-600 mt-1 leading-relaxed break-words">
-                  All {REQUIRED_SHEET_TABS.length} tabs ({REQUIRED_SHEET_TABS.join(', ')}) are ready in Google Sheet{' '}
-                  <span className="font-mono font-semibold break-all">{SPREADSHEET_ID}</span> and
-                  currently have 0 data rows. Would you like to write your current local
-                  estate records into the spreadsheet now?
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowSeedEmptySheetModal(false)}
-                className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
-              >
-                Keep Sheet Empty
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSeedEmptySheetModal(false);
-                  void handlePushAllToSheets();
-                }}
-                className="rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer"
-              >
-                Upload Estate Data to Sheet
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       <InstallAppModal

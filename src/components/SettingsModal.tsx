@@ -1,23 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity,
-  AlertTriangle,
-  ArrowDownToLine,
-  ArrowUpToLine,
-  BellRing,
   Check,
   CheckCircle2,
   Clock,
   Copy,
-  ExternalLink,
+  Database,
   Eye,
   EyeOff,
-  FileSpreadsheet,
   KeyRound,
   RefreshCw,
-  RotateCcw,
   Save,
-  Send,
   Settings,
   Smartphone,
   X,
@@ -30,16 +22,11 @@ import {
   saveAutoLockTimerMode,
   updateMasterAdminPin,
 } from '../config/authConfig';
-import {
-  REQUIRED_SHEET_TABS,
-  SPREADSHEET_ID,
-  SPREADSHEET_URL,
-} from '../services/googleSheetsSync';
+import { isSupabaseConfigured } from '../lib/supabase';
 import type {
   AppSettings,
   AuthSession,
   AutoLockTimerMode,
-  SyncDiagnostics,
   SyncStatus,
 } from '../types/estate';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
@@ -50,28 +37,15 @@ interface SettingsModalProps {
   session: AuthSession;
   settings: AppSettings;
   autoLockTimer?: AutoLockTimerMode;
-  secretConfigured: boolean;
   syncStatus?: SyncStatus;
-  diagnostics: SyncDiagnostics | null;
-  isTestingConnection: boolean;
   isPulling: boolean;
-  isPushingAll: boolean;
   pullFeedback: string | null;
-  notificationPermission?: NotificationPermission | 'unsupported';
-  pushBusy?: boolean;
-  pushSubscribed?: boolean;
-  pushDeviceCount?: number;
-  pushFeedback?: { ok: boolean; message: string } | null;
-  onEnablePhonePush?: () => void;
-  onSendTestPush?: () => void;
   onClose: () => void;
   onSaveSettings: (next: AppSettings) => void;
   onChangeAutoLockTimer?: (mode: AutoLockTimerMode) => void;
-  onTestConnectionAndSync: () => void;
-  onPullFromSheets: () => void;
-  onPushAllToSheets: () => void;
+  onRefreshFromSupabase: () => void;
   onOpenInstallModal: () => void;
-  onResetBaseline: () => void;
+  onSeedSampleData?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -79,28 +53,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   session,
   settings,
   autoLockTimer: propAutoLockTimer,
-  secretConfigured,
-  syncStatus,
-  diagnostics,
-  isTestingConnection,
+  syncStatus = 'Synced',
   isPulling,
-  isPushingAll,
   pullFeedback,
-  notificationPermission = 'default',
-  pushBusy = false,
-  pushSubscribed = false,
-  pushDeviceCount = 0,
-  pushFeedback = null,
-  onEnablePhonePush,
-  onSendTestPush,
   onClose,
   onSaveSettings,
   onChangeAutoLockTimer,
-  onTestConnectionAndSync,
-  onPullFromSheets,
-  onPushAllToSheets,
+  onRefreshFromSupabase,
   onOpenInstallModal,
-  onResetBaseline,
+  onSeedSampleData,
 }) => {
   const [merchantName, setMerchantName] = useState(settings.merchant_name);
   const [ownerPhone, setOwnerPhone] = useState(settings.owner_whatsapp_phone || '+91');
@@ -108,7 +69,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     propAutoLockTimer || settings.auto_lock_timer || loadAutoLockTimerMode()
   );
 
-  // Admin-Only 12-Char Master Admin PIN State
+  // Admin-Only Master Admin PIN (stored in Supabase `settings` key = 'master_admin_pin')
   const [masterPin, setMasterPin] = useState(settings.master_admin_pin || '');
   const [customMasterPinInput, setCustomMasterPinInput] = useState('');
   const [showMasterPin, setShowMasterPin] = useState(false);
@@ -118,7 +79,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
-  const [confirmPushAll, setConfirmPushAll] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -129,30 +89,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
     setMasterPin(settings.master_admin_pin || '');
     setCustomMasterPinInput(settings.master_admin_pin || '');
-    setConfirmPushAll(false);
     setSavedNotice(null);
     setAccessError(null);
     setMasterPinStatus(null);
 
-    if (session.accessType === 'admin' && session.authToken) {
-      void fetchMasterAdminPin(session.authToken).then((res) => {
-        if (res.ok) {
+    if (session.accessType === 'admin' && isSupabaseConfigured) {
+      void fetchMasterAdminPin().then((res) => {
+        if (res.ok && res.masterAdminPin) {
           setMasterPin(res.masterAdminPin);
           setCustomMasterPinInput(res.masterAdminPin);
         }
       });
     }
-  }, [settings, isOpen, propAutoLockTimer, session.accessType, session.authToken]);
+  }, [settings, isOpen, propAutoLockTimer, session.accessType]);
 
-  // Strict Admin-Only Guard
   if (!isOpen || session.accessType !== 'admin') return null;
 
-  const isConnected = Boolean(
-    diagnostics?.connected || (secretConfigured && settings.last_synced_at)
-  );
   const lastSyncedLabel = settings.last_synced_at
     ? new Date(settings.last_synced_at).toLocaleString()
-    : 'Never synced';
+    : 'Not refreshed yet';
 
   const handleCopyMasterPin = async () => {
     if (!masterPin) return;
@@ -166,56 +121,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleGenerateMasterPin = async () => {
-    if (!session.authToken) return;
     setMasterPinBusy(true);
     setMasterPinStatus(null);
     setAccessError(null);
-    const res = await updateMasterAdminPin(session.authToken, { mode: 'generate' });
+    const res = await updateMasterAdminPin({ mode: 'generate' });
     setMasterPinBusy(false);
-    if (!res.ok) {
+    if (res.ok === false) {
       setAccessError(
-        formatErrorMessage(
-          'error' in res ? res.error : res,
-          'Could not rotate Master Admin PIN.'
-        )
+        formatErrorMessage(res.error, 'Could not update Master Admin PIN.')
       );
       return;
     }
     setMasterPin(res.masterAdminPin);
     setCustomMasterPinInput(res.masterAdminPin);
-    setMasterPinStatus('New 12-character Master Admin PIN generated & synced to Sheets.');
+    setMasterPinStatus(
+      'New Master Admin PIN generated & saved to Supabase settings (key = master_admin_pin).'
+    );
     onSaveSettings({ ...settings, master_admin_pin: res.masterAdminPin });
   };
 
   const handleSaveCustomMasterPin = async () => {
-    if (!session.authToken) return;
     const clean = customMasterPinInput.trim().toUpperCase();
-    if (!/^[A-Za-z0-9]{12}$/.test(clean)) {
+    if (!/^[A-Za-z0-9]{6,16}$/.test(clean)) {
       setAccessError(
-        'Master Admin PIN must be exactly 12 alphanumeric characters (A-Z, 0-9).'
+        'Master Admin PIN must be 6–16 alphanumeric characters (A-Z, 0-9).'
       );
       return;
     }
     setMasterPinBusy(true);
     setMasterPinStatus(null);
     setAccessError(null);
-    const res = await updateMasterAdminPin(session.authToken, {
+    const res = await updateMasterAdminPin({
       mode: 'custom',
       customPin: clean,
     });
     setMasterPinBusy(false);
-    if (!res.ok) {
+    if (res.ok === false) {
       setAccessError(
-        formatErrorMessage(
-          'error' in res ? res.error : res,
-          'Could not save Master Admin PIN.'
-        )
+        formatErrorMessage(res.error, 'Could not save Master Admin PIN.')
       );
       return;
     }
     setMasterPin(res.masterAdminPin);
     setCustomMasterPinInput(res.masterAdminPin);
-    setMasterPinStatus('Master Admin PIN updated & synced to Sheets.');
+    setMasterPinStatus(
+      'Master Admin PIN updated in Supabase settings (key = master_admin_pin).'
+    );
     onSaveSettings({ ...settings, master_admin_pin: res.masterAdminPin });
   };
 
@@ -237,7 +188,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       auto_lock_timer: autoLockTimer,
       master_admin_pin: masterPin || settings.master_admin_pin,
     });
-    setSavedNotice('Settings saved.');
+    setSavedNotice('Settings saved to Supabase.');
     setTimeout(() => setSavedNotice(null), 3000);
   };
 
@@ -249,7 +200,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       aria-labelledby="settings-modal-title"
     >
       <div className="w-[95vw] max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-gray-200 bg-white shadow-2xl overflow-hidden">
-        {/* Emerald Green Modal Header */}
+        {/* Header */}
         <div className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 sm:px-6 py-4 flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white">
@@ -260,10 +211,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 id="settings-modal-title"
                 className="text-base sm:text-lg font-bold text-white leading-tight"
               >
-                Admin Settings &amp; System Config
+                Admin Settings &amp; Supabase Config
               </h2>
               <p className="text-xs text-emerald-50/90 mt-0.5">
-                Auto-Lock, Owner details, Master Admin PIN, Google Sheets &amp; App Link
+                Supabase PostgreSQL, Master Admin PIN, Owner details &amp; Auto-Lock
               </p>
             </div>
           </div>
@@ -278,231 +229,95 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="p-4 sm:p-6 space-y-5 bg-white">
-          {/* 1. Google Sheets Sync Settings */}
-          <section className="rounded-2xl border border-gray-200 bg-white p-4 space-y-3.5 shadow-2xs">
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="flex items-center gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-[#489E44] shrink-0" />
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f172a]">
-                    Google Sheets Sync Settings
-                  </h3>
-                </div>
-                <div className="text-xs font-mono text-gray-600 break-all">
-                  Sheet ID: {SPREADSHEET_ID}
-                </div>
+          {/* 1. Supabase Database & Storage Status */}
+          <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Database className="w-4 h-4 text-[#489E44] shrink-0" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f172a]">
+                  Supabase PostgreSQL &amp; Storage
+                </h3>
               </div>
-
-              <a
-                href={SPREADSHEET_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-[#3E8E41] hover:bg-emerald-100 shrink-0"
+              <span
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                  !isSupabaseConfigured || syncStatus === 'Offline/Error'
+                    ? 'bg-rose-100 text-rose-800'
+                    : syncStatus === 'Syncing...'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-emerald-100 text-[#3E8E41]'
+                }`}
               >
-                <span>Open Live Google Sheet</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+                {isSupabaseConfigured && syncStatus !== 'Offline/Error' ? (
+                  <CheckCircle2 className="w-3 h-3" />
+                ) : (
+                  <XCircle className="w-3 h-3" />
+                )}
+                <span>
+                  {!isSupabaseConfigured
+                    ? 'Env Missing'
+                    : syncStatus === 'Syncing...'
+                      ? 'Syncing...'
+                      : syncStatus === 'Offline/Error'
+                        ? 'Error'
+                        : 'Connected'}
+                </span>
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {REQUIRED_SHEET_TABS.map((tab) => (
+              {[
+                'properties',
+                'tenants',
+                'maintenance_bills',
+                'utility_readings',
+                'invoices',
+                'settings',
+                'bill-screenshots',
+              ].map((item) => (
                 <span
-                  key={tab}
-                  className="rounded-md border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] font-mono text-gray-700"
+                  key={item}
+                  className="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-[11px] font-mono text-gray-700"
                 >
-                  {tab}
+                  {item}
                 </span>
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 py-2 border-y border-gray-100">
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold ${
-                    syncStatus === 'Syncing...'
-                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                      : isConnected
-                        ? 'bg-emerald-50 text-[#3E8E41] border border-emerald-200'
-                        : 'bg-gray-100 text-gray-700 border border-gray-200'
-                  }`}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] font-mono text-gray-500">
+                Last Loaded: {lastSyncedLabel}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isPulling || !isSupabaseConfigured}
+                  onClick={onRefreshFromSupabase}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px]"
                 >
-                  {syncStatus === 'Syncing...' ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                  ) : isConnected ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-[#489E44]" />
-                  ) : (
-                    <XCircle className="w-3.5 h-3.5 text-gray-500" />
-                  )}
-                  <span>
-                    {syncStatus === 'Syncing...'
-                      ? 'Syncing...'
-                      : isConnected
-                        ? 'Connected'
-                        : 'Disconnected'}
-                  </span>
-                </span>
-              </div>
-              <div className="text-[11px] font-mono text-gray-500">
-                Last Synced: {lastSyncedLabel}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={isTestingConnection}
-                onClick={onTestConnectionAndSync}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[40px]"
-              >
-                <Activity
-                  className={`w-3.5 h-3.5 text-[#489E44] ${
-                    isTestingConnection ? 'animate-pulse' : ''
-                  }`}
-                />
-                <span>{isTestingConnection ? 'Testing...' : 'Test Connection'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onPullFromSheets}
-                disabled={isPulling}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-[#3E8E41] hover:bg-emerald-100 disabled:opacity-60 cursor-pointer min-h-[40px]"
-              >
-                <ArrowDownToLine
-                  className={`w-3.5 h-3.5 ${isPulling ? 'animate-bounce' : ''}`}
-                />
-                <span>{isPulling ? 'Pulling...' : 'Pull from Sheet'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isPushingAll}
-                onClick={() => setConfirmPushAll(true)}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[40px]"
-              >
-                <ArrowUpToLine className="w-3.5 h-3.5" />
-                <span>{isPushingAll ? 'Pushing...' : 'Push All Tables'}</span>
-              </button>
-            </div>
-
-            {confirmPushAll && (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-start gap-2 text-xs text-amber-900">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <span>
-                    Overwrite all {REQUIRED_SHEET_TABS.length} tabs in Google Sheet{' '}
-                    <span className="font-mono font-bold break-all">{SPREADSHEET_ID}</span>{' '}
-                    with current local data?
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
+                  <RefreshCw className={`w-3.5 h-3.5 ${isPulling ? 'animate-spin' : ''}`} />
+                  <span>{isPulling ? 'Refreshing...' : 'Refresh from Supabase'}</span>
+                </button>
+                {onSeedSampleData && (
                   <button
                     type="button"
-                    onClick={() => setConfirmPushAll(false)}
-                    className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                    disabled={isPulling || !isSupabaseConfigured}
+                    onClick={onSeedSampleData}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] hover:bg-gray-50 disabled:opacity-50 cursor-pointer min-h-[38px]"
                   >
-                    Cancel
+                    <span>Load Sample Properties</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmPushAll(false);
-                      onPushAllToSheets();
-                    }}
-                    className="rounded-lg bg-[#489E44] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
-                  >
-                    Confirm Overwrite
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Sync Verification Details */}
-            <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold text-[#0f172a] flex items-center gap-1.5">
-                  <Activity className="w-3.5 h-3.5 text-[#489E44]" />
-                  <span>Sync Verification</span>
-                </div>
-                {diagnostics ? (
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-mono font-bold ${
-                      diagnostics.connected
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-rose-100 text-rose-800'
-                    }`}
-                  >
-                    HTTP {safeUiText(diagnostics.httpStatus, '—')}
-                  </span>
-                ) : (
-                  <span className="text-[11px] text-gray-500 font-medium">
-                    Click Test Connection to verify
-                  </span>
                 )}
               </div>
-
-              {diagnostics ? (
-                <>
-                  <div
-                    className={`rounded-lg border px-3 py-2 text-xs leading-relaxed ${
-                      diagnostics.connected
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                        : 'border-rose-200 bg-rose-50 text-rose-900'
-                    }`}
-                  >
-                    <div className="font-semibold break-words">
-                      {safeUiText(diagnostics.message)}
-                    </div>
-                    <div className="text-[10px] font-mono opacity-80 mt-0.5">
-                      Checked: {new Date(diagnostics.testedAt).toLocaleTimeString()}
-                    </div>
-                  </div>
-
-                  {diagnostics.tabStatuses.length > 0 && (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                      {diagnostics.tabStatuses.map((ts) => (
-                        <div
-                          key={ts.tab}
-                          className={`flex items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] bg-white ${
-                            ts.ok ? 'border-emerald-200' : 'border-rose-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1 min-w-0">
-                            {ts.ok ? (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
-                            ) : (
-                              <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                            )}
-                            <span className="font-mono font-semibold text-[#0f172a] truncate">
-                              {ts.tab}
-                            </span>
-                          </div>
-                          <span className="font-mono text-[10px] text-gray-500 shrink-0">
-                            {typeof ts.rows === 'number'
-                              ? `${ts.rows}r`
-                              : safeUiText(ts.httpStatus, 'err')}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <p className="text-[11px] text-gray-500">
-                  Click <strong>Test Connection</strong> to verify live access, auto-create any
-                  missing tabs, and sync your spreadsheet rows.
-                </p>
-              )}
             </div>
           </section>
 
-          {/* 2. Master Admin PIN Management (Admins Only) */}
+          {/* 2. Master Admin PIN Management (settings table key = 'master_admin_pin') */}
           <section className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-amber-700" />
                 <h3 className="text-xs font-bold text-[#0f172a]">
-                  Master Admin PIN (12-Char Alphanumeric)
+                  Master Admin PIN (settings.master_admin_pin)
                 </h3>
               </div>
               <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
@@ -511,13 +326,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <p className="text-[11px] text-gray-600 leading-relaxed">
-              Required when new users sign up with <strong>Admin</strong> access. Viewers never see this PIN.
+              Verified against the Supabase <span className="font-mono font-semibold">settings</span>{' '}
+              table (<span className="font-mono">key = &apos;master_admin_pin&apos;</span>) when creating Admin accounts.
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex-1 min-w-[180px] flex items-center justify-between rounded-xl border border-amber-300 bg-white px-3 py-2">
                 <span className="font-mono text-sm font-bold tracking-widest text-[#0f172a]">
-                  {showMasterPin ? masterPin || '••••••••••••' : '••••••••••••'}
+                  {showMasterPin ? masterPin || 'Not Set' : '••••••••••••'}
                 </span>
                 <div className="flex items-center gap-1">
                   <button
@@ -549,7 +365,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <button
                 type="button"
-                disabled={masterPinBusy}
+                disabled={masterPinBusy || !isSupabaseConfigured}
                 onClick={() => void handleGenerateMasterPin()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[40px]"
               >
@@ -561,19 +377,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
-                maxLength={12}
+                maxLength={16}
                 value={customMasterPinInput}
                 onChange={(e) =>
                   setCustomMasterPinInput(
                     e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
                   )
                 }
-                placeholder="Set custom 12-char alphanumeric PIN"
+                placeholder="Set 6-16 char alphanumeric PIN"
                 className="flex-1 min-w-[200px] rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs font-mono uppercase tracking-wider text-[#0f172a] min-h-[40px]"
               />
               <button
                 type="button"
-                disabled={masterPinBusy}
+                disabled={masterPinBusy || !isSupabaseConfigured}
                 onClick={() => void handleSaveCustomMasterPin()}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer min-h-[40px]"
               >
@@ -589,9 +405,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </section>
 
-          {/* 3. Auto-Lock Timer & Owner Details Form */}
+          {/* 3. Owner Details & Auto-Lock Form */}
           <form onSubmit={handleSave} className="space-y-4">
-            {/* Owner & Estate Details */}
             <section className="rounded-2xl border border-gray-200 bg-white p-4 space-y-3">
               <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f172a]">
                 Owner &amp; Estate Details
@@ -628,9 +443,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-[#489E44]" />
-                  <h3 className="text-xs font-bold text-[#0f172a]">
-                    Auto-Lock Timer
-                  </h3>
+                  <h3 className="text-xs font-bold text-[#0f172a]">Auto-Lock Timer</h3>
                 </div>
                 <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-[#3E8E41]">
                   {autoLockTimer === 'immediate'
@@ -643,11 +456,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
 
-              <p className="text-[11px] text-gray-500 leading-relaxed">
-                Automatically locks the app when idle or after leaving the app in the background.
-              </p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Auto-Lock Timer">
+              <div
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+                role="radiogroup"
+                aria-label="Auto-Lock Timer"
+              >
                 {AUTO_LOCK_OPTIONS.map((option) => {
                   const selected = autoLockTimer === option.value;
                   return (
@@ -709,7 +522,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <div className="flex justify-end pt-1">
               <button
                 type="submit"
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[42px]"
@@ -717,90 +530,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Save className="w-3.5 h-3.5" />
                 <span>Save Settings</span>
               </button>
-
-              <button
-                type="button"
-                onClick={onResetBaseline}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 cursor-pointer min-h-[40px]"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset Demo Data</span>
-              </button>
             </div>
           </form>
 
-          {/* 4. Phone Push Notifications (Self-Hosted W3C Web Push) */}
-          <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <BellRing className="w-4 h-4 text-[#489E44]" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f172a]">
-                  Phone Push Notifications (Web Push)
-                </h3>
-              </div>
-              <span
-                className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
-                  pushSubscribed || pushDeviceCount > 0
-                    ? 'bg-emerald-100 text-[#3E8E41]'
-                    : notificationPermission === 'denied'
-                      ? 'bg-rose-100 text-rose-800'
-                      : 'bg-gray-100 text-gray-700'
-                }`}
-              >
-                {pushDeviceCount > 0
-                  ? `${pushDeviceCount} Device${pushDeviceCount === 1 ? '' : 's'} Subscribed`
-                  : notificationPermission === 'denied'
-                    ? 'Blocked in Browser'
-                    : 'Not Subscribed'}
-              </span>
-            </div>
-
-            <p className="text-[11px] text-gray-600 leading-relaxed">
-              Receive real background alerts on mobile and desktop every <strong>1st of the month (9:00 AM IST)</strong> for monthly bill generation and 4-month lease expiry countdowns — even when the app is closed.
-            </p>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={pushBusy || notificationPermission === 'unsupported'}
-                onClick={onEnablePhonePush}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[40px]"
-              >
-                <BellRing className="w-3.5 h-3.5" />
-                <span>
-                  {pushBusy
-                    ? 'Configuring...'
-                    : pushSubscribed
-                      ? 'Refresh Phone Push Notifications'
-                      : 'Enable Phone Push Notifications'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                disabled={pushBusy || notificationPermission === 'unsupported'}
-                onClick={onSendTestPush}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3.5 py-2 text-xs font-bold text-[#0f172a] hover:bg-emerald-50 disabled:opacity-50 cursor-pointer min-h-[40px]"
-              >
-                <Send className="w-3.5 h-3.5 text-[#489E44]" />
-                <span>Send Test Push Notification</span>
-              </button>
-            </div>
-
-            {pushFeedback && (
-              <div
-                className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
-                  pushFeedback.ok
-                    ? 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
-                    : 'border-rose-200 bg-rose-50 text-rose-800'
-                }`}
-              >
-                {safeUiText(pushFeedback.message)}
-              </div>
-            )}
-          </section>
-
-          {/* 5. Install Mobile App & Share Link */}
+          {/* 4. Install Mobile App & Share Link */}
           <section className="rounded-2xl border border-gray-200 bg-gray-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#489E44]">

@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Droplets,
+  ExternalLink,
   Gauge,
   Loader2,
   Zap,
@@ -19,6 +20,7 @@ import {
   formatINR,
   getFloorSortRank,
 } from '../utils/billingEngine';
+import { uploadBillScreenshot } from '../lib/supabase';
 import {
   EbOcrResult,
   extractBillOrMeterWithGemini,
@@ -44,11 +46,15 @@ interface UtilityMeterCaptureProps {
 }
 
 interface UnitMeterDraft {
+  ebPrevReading: string;
+  ebCurrReading: string;
   ebBillAmount: string;
+  ebScreenshotUrl: string;
   prevReading1: string;
   currReading1: string;
   prevReading2: string;
   currReading2: string;
+  waterScreenshotUrl: string;
   isDirty: boolean;
   ebOcrNote: string | null;
   waterOcrNote: string | null;
@@ -66,11 +72,15 @@ function buildInitialDraftForUnit(
 
   if (existing) {
     return {
+      ebPrevReading: String(existing.eb_prev_reading ?? 0),
+      ebCurrReading: String(existing.eb_curr_reading ?? 0),
       ebBillAmount: String(existing.eb_bill_amount),
+      ebScreenshotUrl: existing.eb_screenshot_url || '',
       prevReading1: String(existing.prev_reading_1),
       currReading1: String(existing.curr_reading_1),
       prevReading2: String(existing.prev_reading_2),
       currReading2: String(existing.curr_reading_2),
+      waterScreenshotUrl: existing.water_screenshot_url || '',
       isDirty: false,
       ebOcrNote: null,
       waterOcrNote: null,
@@ -86,13 +96,18 @@ function buildInitialDraftForUnit(
     priorReadings[0]?.curr_reading_1 ?? unit.last_water_reading_1 ?? 0;
   const prev2 =
     priorReadings[0]?.curr_reading_2 ?? unit.last_water_reading_2 ?? 0;
+  const ebPrev = priorReadings[0]?.eb_curr_reading ?? 0;
 
   return {
+    ebPrevReading: String(ebPrev),
+    ebCurrReading: String(ebPrev),
     ebBillAmount: '0',
+    ebScreenshotUrl: '',
     prevReading1: String(prev1),
     currReading1: String(prev1),
     prevReading2: String(prev2),
     currReading2: String(prev2),
+    waterScreenshotUrl: '',
     isDirty: false,
     ebOcrNote: null,
     waterOcrNote: null,
@@ -243,28 +258,47 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     updateDraft(unit, { errorMsg: null, ebOcrNote: null }, false);
 
     try {
-      const res = (await extractBillOrMeterWithGemini(file, 'eb_bill')) as EbOcrResult;
-      if (typeof res.bill_amount === 'number' && !Number.isNaN(res.bill_amount)) {
-        updateDraft(unit, {
-          ebBillAmount: String(res.bill_amount),
-          ebOcrNote: `Gemini OCR: ${formatINR(res.bill_amount)} (${res.confidence} confidence)${
-            res.rr_number ? ` · RR: ${res.rr_number}` : ''
-          }`,
-          errorMsg: null,
-        });
+      const [uploadRes, ocrRes] = await Promise.allSettled([
+        uploadBillScreenshot(file, `unit-eb/${billingMonth}/${unit.unit_id}`),
+        extractBillOrMeterWithGemini(file, 'eb_bill') as Promise<EbOcrResult>,
+      ]);
+
+      const patch: Partial<UnitMeterDraft> = {};
+      let uploadNote = '';
+
+      if (uploadRes.status === 'fulfilled') {
+        patch.ebScreenshotUrl = uploadRes.value;
+        uploadNote = 'Screenshot uploaded';
+      }
+
+      if (ocrRes.status === 'fulfilled') {
+        const res = ocrRes.value;
+        if (typeof res.bill_amount === 'number' && !Number.isNaN(res.bill_amount)) {
+          patch.ebBillAmount = String(res.bill_amount);
+          patch.ebOcrNote = `${uploadNote ? `${uploadNote} · ` : ''}Gemini OCR: ${formatINR(
+            res.bill_amount
+          )} (${res.confidence} confidence)${res.rr_number ? ` · RR: ${res.rr_number}` : ''}`;
+        } else {
+          patch.ebOcrNote = uploadNote
+            ? `${uploadNote}. Enter EB amount manually if OCR missed it.`
+            : null;
+          if (!uploadNote) {
+            patch.errorMsg = 'Could not detect EB bill amount from image.';
+          }
+        }
       } else {
-        updateDraft(
-          unit,
-          { errorMsg: 'Could not detect EB bill amount from image.' },
-          false
+        if (uploadNote) {
+          patch.ebOcrNote = `${uploadNote}.`;
+        }
+        patch.errorMsg = formatErrorMessage(
+          ocrRes.reason,
+          uploadRes.status === 'rejected'
+            ? formatErrorMessage(uploadRes.reason, 'EB upload & OCR failed.')
+            : 'EB OCR failed.'
         );
       }
-    } catch (err) {
-      updateDraft(
-        unit,
-        { errorMsg: formatErrorMessage(err, 'EB OCR failed.') },
-        false
-      );
+
+      updateDraft(unit, patch, Boolean(patch.ebBillAmount || patch.ebScreenshotUrl));
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
@@ -283,34 +317,54 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     updateDraft(unit, { errorMsg: null, waterOcrNote: null }, false);
 
     try {
-      const res = (await extractBillOrMeterWithGemini(
-        file,
-        'water_meter'
-      )) as WaterMeterOcrResult;
-      if (typeof res.meter_reading === 'number' && !Number.isNaN(res.meter_reading)) {
-        updateDraft(unit, {
-          ...(meterIndex === 1
-            ? { currReading1: String(res.meter_reading) }
-            : { currReading2: String(res.meter_reading) }),
-          waterOcrNote: `Meter #${meterIndex} OCR: ${res.meter_reading} (${res.confidence} confidence)`,
-          errorMsg: null,
-        });
+      const [uploadRes, ocrRes] = await Promise.allSettled([
+        uploadBillScreenshot(file, `water-meter/${billingMonth}/${unit.unit_id}-m${meterIndex}`),
+        extractBillOrMeterWithGemini(file, 'water_meter') as Promise<WaterMeterOcrResult>,
+      ]);
+
+      const patch: Partial<UnitMeterDraft> = {};
+      let uploadNote = '';
+
+      if (uploadRes.status === 'fulfilled') {
+        patch.waterScreenshotUrl = uploadRes.value;
+        uploadNote = 'Photo uploaded';
+      }
+
+      if (ocrRes.status === 'fulfilled') {
+        const res = ocrRes.value;
+        if (typeof res.meter_reading === 'number' && !Number.isNaN(res.meter_reading)) {
+          if (meterIndex === 1) {
+            patch.currReading1 = String(res.meter_reading);
+          } else {
+            patch.currReading2 = String(res.meter_reading);
+          }
+          patch.waterOcrNote = `${uploadNote ? `${uploadNote} · ` : ''}Meter #${meterIndex} OCR: ${
+            res.meter_reading
+          } (${res.confidence} confidence)`;
+        } else {
+          patch.waterOcrNote = uploadNote
+            ? `${uploadNote}. Enter meter reading manually if OCR missed it.`
+            : null;
+          if (!uploadNote) {
+            patch.errorMsg = `Could not extract numeric reading for Water Meter #${meterIndex}.`;
+          }
+        }
       } else {
-        updateDraft(
-          unit,
-          {
-            errorMsg: `Could not extract numeric reading for Water Meter #${meterIndex}.`,
-          },
-          false
+        if (uploadNote) {
+          patch.waterOcrNote = `${uploadNote}.`;
+        }
+        patch.errorMsg = formatErrorMessage(
+          ocrRes.reason,
+          uploadRes.status === 'rejected'
+            ? formatErrorMessage(uploadRes.reason, 'Water photo upload & OCR failed.')
+            : 'Water meter OCR failed.'
         );
       }
-    } catch (err) {
+
       updateDraft(
         unit,
-        {
-          errorMsg: formatErrorMessage(err, 'Water meter OCR failed.'),
-        },
-        false
+        patch,
+        Boolean(patch.currReading1 || patch.currReading2 || patch.waterScreenshotUrl)
       );
     } finally {
       setOcrBusyKey(null);
@@ -398,8 +452,12 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
         property_id: unit.property_id,
         unit_id: unit.unit_id,
+        tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
         billing_month: billingMonth,
+        eb_prev_reading: Math.max(0, Number(draft.ebPrevReading) || 0),
+        eb_curr_reading: Math.max(0, Number(draft.ebCurrReading) || 0),
         eb_bill_amount: Math.max(0, Number(draft.ebBillAmount) || 0),
+        eb_screenshot_url: draft.ebScreenshotUrl || existing?.eb_screenshot_url || '',
         eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
         prev_reading_1: prev1Num,
         curr_reading_1: curr1Num,
@@ -408,6 +466,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         net_consumption: netConsumption,
         water_rate: waterRate,
         water_bill_amount: waterBillAmount,
+        water_screenshot_url:
+          draft.waterScreenshotUrl || existing?.water_screenshot_url || '',
         captured_at: new Date().toISOString(),
       });
     }
@@ -723,10 +783,58 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       )}
                     </div>
 
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
+                          EB Prev Reading
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          inputMode="numeric"
+                          disabled={isReadOnly}
+                          value={draft.ebPrevReading}
+                          onChange={(e) =>
+                            updateDraft(unit, { ebPrevReading: e.target.value })
+                          }
+                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-sm font-mono tabular-nums text-gray-700 min-h-[40px] disabled:bg-gray-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
+                          EB Curr Reading
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          inputMode="numeric"
+                          disabled={isReadOnly}
+                          value={draft.ebCurrReading}
+                          onChange={(e) =>
+                            updateDraft(unit, { ebCurrReading: e.target.value })
+                          }
+                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-sm font-mono tabular-nums font-bold text-[#0f172a] min-h-[40px] disabled:bg-gray-100 disabled:text-gray-600"
+                        />
+                      </div>
+                    </div>
+
                     <div>
-                      <label className="block text-[11px] font-semibold text-gray-600 mb-1">
-                        Unit EB Bill Amount (INR)
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="block text-[11px] font-semibold text-gray-600">
+                          Unit EB Bill Amount (INR)
+                        </label>
+                        {(draft.ebScreenshotUrl || existing?.eb_screenshot_url) && (
+                          <a
+                            href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
+                          >
+                            <span>View EB Bill</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        )}
+                      </div>
                       <input
                         type="number"
                         min={0}
@@ -888,9 +996,22 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       <span className="font-mono text-gray-700 tabular-nums">
                         {netConsumption} units × ₹{waterRate}
                       </span>
-                      <span className="font-mono font-bold text-[#3E8E41] tabular-nums">
-                        {formatINR(waterBillAmount)}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {(draft.waterScreenshotUrl || existing?.water_screenshot_url) && (
+                          <a
+                            href={draft.waterScreenshotUrl || existing?.water_screenshot_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
+                          >
+                            <span>Photo</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        )}
+                        <span className="font-mono font-bold text-[#3E8E41] tabular-nums">
+                          {formatINR(waterBillAmount)}
+                        </span>
+                      </div>
                     </div>
 
                     {draft.waterOcrNote && (

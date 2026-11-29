@@ -99,32 +99,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwdFeedback(null);
-    if (newPwd.trim().length < 4) {
-      setPwdFeedback({ type: 'err', text: 'New password must be at least 4 characters.' });
+    if (newPwd.trim().length < 6) {
+      setPwdFeedback({
+        type: 'err',
+        text: 'New password must be at least 6 characters.',
+      });
       return;
     }
     if (newPwd.trim() !== confirmPwd.trim()) {
-      setPwdFeedback({ type: 'err', text: 'New password and confirmation do not match.' });
-      return;
-    }
-    if (!session.authToken) {
-      setPwdFeedback({ type: 'err', text: 'Session expired. Sign in again.' });
+      setPwdFeedback({
+        type: 'err',
+        text: 'New password and confirmation do not match.',
+      });
       return;
     }
     setIsUpdatingPwd(true);
     const res = await changeAccountPassword(
-      session.authToken,
-      currentPwd.trim(),
-      newPwd.trim()
+      newPwd.trim(),
+      session.email || undefined,
+      currentPwd.trim() || undefined
     );
     setIsUpdatingPwd(false);
-    if (!res.ok) {
+    if (res.ok === false) {
       setPwdFeedback({
         type: 'err',
-        text: formatErrorMessage(
-          'error' in res ? res.error : res,
-          'Failed changing password.'
-        ),
+        text: formatErrorMessage(res.error, 'Failed changing password.'),
       });
       return;
     }

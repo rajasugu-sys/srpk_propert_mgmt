@@ -1,6 +1,6 @@
 {
   "name": "SRPK Enterprise Estate",
-  "description": "Multi-property residential estate management for 12 units across Bengaluru and Chennai with BESCOM/TNEB meter capture, image invoicing, tenant lifecycle workflows, and 2-way Google Sheets sync.",
+  "description": "Multi-property residential estate management across Bengaluru and Chennai with BESCOM/TNEB meter capture, image invoicing, tenant lifecycle workflows, and Supabase PostgreSQL, Auth & Storage.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

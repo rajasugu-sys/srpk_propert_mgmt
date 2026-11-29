@@ -1,8 +1,6 @@
-import type {
-  AccessType,
-  AuthSession,
-  AutoLockTimerMode,
-} from '../types/estate';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
+import { isSupabaseConfigured, requireSupabaseClient } from '../lib/supabase';
+import type { AccessType, AuthSession, AutoLockTimerMode } from '../types/estate';
 import { formatErrorMessage } from '../utils/errorFormat';
 
 export const AUTH_SESSION_STORAGE_KEY = 'srpk_auth_session_v1';
@@ -56,9 +54,7 @@ export function isValidAutoLockMode(val: unknown): val is AutoLockTimerMode {
 }
 
 export function getAutoLockOptionMeta(mode: AutoLockTimerMode): AutoLockOptionMeta {
-  return (
-    AUTO_LOCK_OPTIONS.find((opt) => opt.value === mode) || AUTO_LOCK_OPTIONS[2]
-  );
+  return AUTO_LOCK_OPTIONS.find((opt) => opt.value === mode) || AUTO_LOCK_OPTIONS[2];
 }
 
 export function loadAutoLockTimerMode(): AutoLockTimerMode {
@@ -175,9 +171,7 @@ export function evaluateSessionLockStatus(
 export function loadPersistedAuthSession(): AuthSession | null {
   if (typeof window === 'undefined') return null;
   try {
-    // Ensure no permanent localStorage logged-in flag ever remains
     localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-
     const raw = sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY);
     if (!raw) return null;
 
@@ -193,9 +187,7 @@ export function loadPersistedAuthSession(): AuthSession | null {
     if (
       (parsed.accessType === 'admin' || parsed.accessType === 'viewer') &&
       typeof parsed.userId === 'string' &&
-      parsed.userId.trim() &&
-      typeof parsed.authToken === 'string' &&
-      parsed.authToken.trim()
+      parsed.userId.trim()
     ) {
       clearHiddenAtTimestamp();
       recordLastActivityTimestamp();
@@ -208,7 +200,7 @@ export function loadPersistedAuthSession(): AuthSession | null {
         accessStatus: parsed.accessStatus === 'revoked' ? 'revoked' : 'active',
         authToken: parsed.authToken,
         role: parsed.accessType === 'admin' ? 'Admin' : 'Viewer',
-        username: parsed.userId,
+        username: parsed.username || parsed.userId,
         loginMethod: parsed.loginMethod === 'biometric' ? 'biometric' : 'password',
         authenticatedAt: parsed.authenticatedAt || new Date().toISOString(),
       };
@@ -237,337 +229,455 @@ export function savePersistedAuthSession(session: AuthSession | null): void {
   }
 }
 
-export function getAuthFetchHeaders(
-  authToken?: string,
-  extra: Record<string, string> = {}
-): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  if (authToken) {
-    headers.Authorization = `Bearer ${authToken}`;
-  }
-  return headers;
+export function mapSupabaseUserToSession(
+  user: SupabaseUser,
+  accessToken?: string,
+  loginMethod: 'password' | 'biometric' = 'password'
+): AuthSession {
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const rawRole = String(meta.access_type || user.app_metadata?.access_type || 'admin')
+    .trim()
+    .toLowerCase();
+  const accessType: AccessType = rawRole === 'viewer' ? 'viewer' : 'admin';
+  const email = (user.email || '').trim().toLowerCase();
+  const fullName =
+    String(meta.full_name || '').trim() ||
+    (email ? email.split('@')[0] : 'Owner');
+  const mobileNumber = String(meta.mobile_number || '').trim();
+
+  return {
+    userId: user.id,
+    fullName,
+    email,
+    mobileNumber,
+    accessType,
+    accessStatus: 'active',
+    authToken: accessToken,
+    role: accessType === 'admin' ? 'Admin' : 'Viewer',
+    username: email || user.id,
+    loginMethod,
+    authenticatedAt: new Date().toISOString(),
+  };
 }
 
-export type AuthRequestFailure = {
-  ok: false;
-  error: string;
-  needsSessionRefresh?: boolean;
-};
+export async function verifyMasterAdminPinInSupabase(
+  pinInput: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const cleanPin = pinInput.trim().toUpperCase();
+  if (!cleanPin) {
+    return { ok: false, error: 'Enter the Master Admin PIN from Supabase settings.' };
+  }
 
-export async function clearServiceWorkerCachesAndReconnect(): Promise<void> {
   try {
-    if ('serviceWorker' in navigator) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map((r) => r.unregister()));
-    }
-    if ('caches' in window) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    }
-  } catch {
-    // ignore cleanup failures
-  }
-  const url = new URL(window.location.href);
-  url.searchParams.set('reconnect', String(Date.now()));
-  window.location.replace(url.toString());
-}
+    const client = requireSupabaseClient();
 
-export async function probePreviewSessionHealth(): Promise<
-  'ok' | 'auth_redirect' | 'unreachable'
-> {
-  try {
-    const res = await fetch('/healthz', {
-      method: 'GET',
-      cache: 'no-store',
-      credentials: 'same-origin',
-      redirect: 'manual',
-    });
-    if (res.type === 'opaqueredirect' || res.status === 0) {
-      return 'auth_redirect';
-    }
-    if (res.status === 401 || res.status === 403) {
-      return 'auth_redirect';
-    }
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        return 'auth_redirect';
-      }
-      return 'ok';
-    }
-    return 'unreachable';
-  } catch {
-    return 'unreachable';
-  }
-}
-
-async function postAuthJson<TResponse extends { ok?: boolean; error?: unknown }>(
-  url: string,
-  payload: Record<string, unknown>,
-  fallbackError: string,
-  extraHeaders: Record<string, string> = {}
-): Promise<{ ok: true; data: TResponse; status: number } | AuthRequestFailure> {
-  const executeFetch = async () =>
-    fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...extraHeaders,
-      },
-      body: JSON.stringify(payload),
+    const rpcRes = await client.rpc('verify_master_admin_pin', {
+      pin_input: cleanPin,
     });
 
-  let res: Response;
-  try {
-    res = await executeFetch();
-  } catch {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return {
-        ok: false,
-        error: 'You appear to be offline. Please check your Wi-Fi or mobile data and try again.',
-      };
-    }
-
-    const health = await probePreviewSessionHealth();
-    if (health === 'auth_redirect') {
-      return {
-        ok: false,
-        needsSessionRefresh: true,
-        error:
-          'Your browser session for this app link expired. Tap "Refresh App Session" below to reconnect.',
-      };
-    }
-
-    if (health === 'ok') {
-      try {
-        res = await executeFetch();
-      } catch {
-        return {
-          ok: false,
-          needsSessionRefresh: true,
-          error:
-            'Connection to authentication server was interrupted. Tap "Refresh App Session" or try again.',
-        };
+    if (!rpcRes.error) {
+      if (rpcRes.data === true) {
+        return { ok: true };
       }
-    } else {
       return {
         ok: false,
-        needsSessionRefresh: true,
-        error:
-          'Could not reach authentication server. Your app link session may have expired — tap "Refresh App Session" below.',
+        error: 'Invalid Master Admin PIN. Check settings (key = master_admin_pin).',
       };
     }
-  }
 
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  let rawText = '';
-  try {
-    rawText = await res.text();
-  } catch {
-    return { ok: false, error: fallbackError };
-  }
+    // Fallback if verify_master_admin_pin RPC was not created yet
+    const { data, error } = await client
+      .from('settings')
+      .select('value')
+      .eq('key', 'master_admin_pin')
+      .maybeSingle();
 
-  let parsed: TResponse | null = null;
-  if (rawText) {
-    try {
-      parsed = JSON.parse(rawText) as TResponse;
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (!parsed) {
-    if (
-      res.redirected ||
-      contentType.includes('text/html') ||
-      res.status === 401 ||
-      res.status === 403
-    ) {
+    if (error) {
       return {
         ok: false,
-        needsSessionRefresh: true,
-        error:
-          'Your browser session for this app link expired. Tap "Refresh App Session" below to reconnect.',
+        error: formatErrorMessage(
+          error,
+          'Could not verify Admin PIN against Supabase settings table.'
+        ),
       };
     }
+
+    const expectedPin = String(data?.value || '').trim().toUpperCase();
+    if (!expectedPin) {
+      return {
+        ok: false,
+        error:
+          'No master_admin_pin row found in Supabase settings table. Run supabase/schema.sql first.',
+      };
+    }
+
+    if (cleanPin !== expectedPin) {
+      return {
+        ok: false,
+        error: 'Invalid Master Admin PIN. Check settings (key = master_admin_pin).',
+      };
+    }
+
+    return { ok: true };
+  } catch (err) {
     return {
       ok: false,
-      needsSessionRefresh: true,
-      error: `Authentication server returned an unexpected response (HTTP ${res.status}). Tap "Refresh App Session" below.`,
+      error: formatErrorMessage(err, 'Failed verifying Master Admin PIN.'),
     };
   }
-
-  if (!res.ok || !parsed.ok) {
-    return {
-      ok: false,
-      error: formatErrorMessage(
-        parsed.error !== undefined ? parsed.error : parsed,
-        fallbackError
-      ),
-    };
-  }
-
-  return { ok: true, data: parsed, status: res.status };
 }
 
 export async function loginWithCredentials(
-  identifier: string,
-  password: string
-): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
-  const result = await postAuthJson<{
-    ok?: boolean;
-    session?: AuthSession;
-    error?: string;
-  }>('/api/auth/login', { identifier, password }, 'Sign-in failed.');
-
-  if (!result.ok) return result;
-  if (!result.data.session) {
-    return { ok: false, error: 'Sign-in failed.' };
+  emailInput: string,
+  passwordInput: string
+): Promise<
+  | { ok: true; session: AuthSession }
+  | { ok: false; error: string }
+> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.',
+    };
   }
-  return { ok: true, session: result.data.session };
+
+  const email = emailInput.trim().toLowerCase();
+  const password = passwordInput;
+  if (!email || !email.includes('@')) {
+    return { ok: false, error: 'Enter a valid email address.' };
+  }
+  if (!password) {
+    return { ok: false, error: 'Enter your password.' };
+  }
+
+  try {
+    const client = requireSupabaseClient();
+    const { data, error } = await client.auth.signInWithPassword({
+      email,
+      password,
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        error: formatErrorMessage(error, 'Invalid email or password.'),
+      };
+    }
+
+    if (!data.user) {
+      return { ok: false, error: 'Authentication returned no user profile.' };
+    }
+
+    const session = mapSupabaseUserToSession(
+      data.user,
+      data.session?.access_token,
+      'password'
+    );
+    return { ok: true, session };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Unable to sign in with Supabase.'),
+    };
+  }
 }
 
 export async function signUpAccount(payload: {
-  userId: string;
   fullName: string;
   email: string;
   mobileNumber: string;
   accessType: AccessType;
   password: string;
   masterAdminPin?: string;
-}): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
-  const result = await postAuthJson<{
-    ok?: boolean;
-    session?: AuthSession;
-    error?: string;
-  }>('/api/auth/signup', payload, 'Sign-up failed.');
-
-  if (!result.ok) return result;
-  if (!result.data.session) {
-    return { ok: false, error: 'Sign-up failed.' };
+}): Promise<
+  | { ok: true; session?: AuthSession; requiresEmailConfirmation?: boolean; message?: string }
+  | { ok: false; error: string }
+> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+    };
   }
-  return { ok: true, session: result.data.session };
+
+  const fullName = payload.fullName.trim();
+  const email = payload.email.trim().toLowerCase();
+  const mobileNumber = payload.mobileNumber.trim();
+  const password = payload.password;
+
+  if (!fullName || !email || !email.includes('@')) {
+    return { ok: false, error: 'Full Name and a valid Email Address are required.' };
+  }
+  if (password.length < 6) {
+    return { ok: false, error: 'Password must be at least 6 characters for Supabase Auth.' };
+  }
+
+  if (payload.accessType === 'admin') {
+    const pinCheck = await verifyMasterAdminPinInSupabase(payload.masterAdminPin || '');
+    if (!pinCheck.ok) {
+      return { ok: false, error: pinCheck.error };
+    }
+  }
+
+  try {
+    const client = requireSupabaseClient();
+    const { data, error } = await client.auth.signUp({
+      email,
+      password,
+      options: {
+        emailRedirectTo:
+          typeof window !== 'undefined' ? window.location.origin : undefined,
+        data: {
+          full_name: fullName,
+          mobile_number: mobileNumber,
+          access_type: payload.accessType,
+        },
+      },
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        error: formatErrorMessage(error, 'Account creation failed.'),
+      };
+    }
+
+    if (data.user && data.session) {
+      return {
+        ok: true,
+        session: mapSupabaseUserToSession(
+          data.user,
+          data.session.access_token,
+          'password'
+        ),
+      };
+    }
+
+    return {
+      ok: true,
+      requiresEmailConfirmation: true,
+      message:
+        'Account created! Check your email inbox to confirm your email address, then sign in.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Could not complete registration.'),
+    };
+  }
 }
 
-export async function resetPasswordWithIdentifier(payload: {
-  identifier: string;
-  newPassword: string;
-}): Promise<{ ok: true; message: string } | AuthRequestFailure> {
-  const result = await postAuthJson<{
-    ok?: boolean;
-    message?: string;
-    error?: string;
-  }>('/api/auth/reset-password', payload, 'Password reset failed.');
+export async function sendPasswordResetEmail(
+  emailInput: string
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+    };
+  }
 
-  if (!result.ok) return result;
-  return {
-    ok: true,
-    message: formatErrorMessage(
-      result.data.message,
-      'Password updated. You can sign in now.'
-    ),
-  };
+  const email = emailInput.trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    return { ok: false, error: 'Enter your registered email address.' };
+  }
+
+  try {
+    const client = requireSupabaseClient();
+    const { error } = await client.auth.resetPasswordForEmail(email, {
+      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+    });
+    if (error) {
+      return {
+        ok: false,
+        error: formatErrorMessage(error, 'Could not send password reset email.'),
+      };
+    }
+    return {
+      ok: true,
+      message: `Password reset link sent to ${email}. Check your inbox and open the link to set a new password.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Password reset request failed.'),
+    };
+  }
 }
 
 export async function changeAccountPassword(
-  authToken: string,
-  currentPassword: string,
-  newPassword: string
-): Promise<{ ok: true; message: string } | AuthRequestFailure> {
-  const result = await postAuthJson<{
-    ok?: boolean;
-    message?: string;
-    error?: string;
-  }>(
-    '/api/auth/change-password',
-    { currentPassword, newPassword },
-    'Failed changing password.',
-    getAuthFetchHeaders(authToken)
-  );
-
-  if (!result.ok) return result;
-  return {
-    ok: true,
-    message: formatErrorMessage(
-      result.data.message,
-      'Password changed successfully.'
-    ),
-  };
-}
-
-export async function resolveBiometricLogin(
-  identifier: string
-): Promise<{ ok: true; session: AuthSession } | AuthRequestFailure> {
-  const result = await postAuthJson<{
-    ok?: boolean;
-    session?: AuthSession;
-    error?: string;
-  }>('/api/auth/biometric-resolve', { identifier }, 'Biometric sign-in failed.');
-
-  if (!result.ok) return result;
-  if (!result.data.session) {
-    return { ok: false, error: 'Biometric sign-in failed.' };
-  }
-  return { ok: true, session: result.data.session };
-}
-
-
-export async function fetchMasterAdminPin(
-  authToken: string
-): Promise<{ ok: true; masterAdminPin: string } | { ok: false; error: string }> {
-  try {
-    const res = await fetch('/api/auth/master-pin', {
-      headers: getAuthFetchHeaders(authToken),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      masterAdminPin?: string;
-      error?: unknown;
+  newPassword: string,
+  currentEmail?: string,
+  currentPassword?: string
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  if (newPassword.trim().length < 6) {
+    return {
+      ok: false,
+      error: 'New password must be at least 6 characters.',
     };
-    if (!res.ok || !data.ok || !data.masterAdminPin) {
+  }
+
+  try {
+    const client = requireSupabaseClient();
+    if (currentEmail && currentPassword) {
+      const verify = await client.auth.signInWithPassword({
+        email: currentEmail,
+        password: currentPassword,
+      });
+      if (verify.error) {
+        return {
+          ok: false,
+          error: 'Current password is incorrect.',
+        };
+      }
+    }
+
+    const { error } = await client.auth.updateUser({
+      password: newPassword.trim(),
+    });
+    if (error) {
       return {
         ok: false,
-        error: formatErrorMessage(
-          data.error !== undefined ? data.error : data,
-          'Unable to load Master Admin PIN.'
-        ),
+        error: formatErrorMessage(error, 'Failed updating password.'),
       };
     }
-    return { ok: true, masterAdminPin: String(data.masterAdminPin) };
+    return {
+      ok: true,
+      message: 'Password updated successfully.',
+    };
   } catch (err) {
-    return { ok: false, error: formatErrorMessage(err, 'Unable to reach server.') };
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Could not update password.'),
+    };
   }
 }
 
-export async function updateMasterAdminPin(
-  authToken: string,
-  payload: { mode: 'generate' | 'custom'; customPin?: string }
-): Promise<{ ok: true; masterAdminPin: string } | { ok: false; error: string }> {
+export async function fetchMasterAdminPin(): Promise<
+  { ok: true; masterAdminPin: string } | { ok: false; error: string }
+> {
   try {
-    const res = await fetch('/api/auth/master-pin', {
-      method: 'POST',
-      headers: getAuthFetchHeaders(authToken, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      masterAdminPin?: string;
-      error?: unknown;
-    };
-    if (!res.ok || !data.ok || !data.masterAdminPin) {
+    const client = requireSupabaseClient();
+    const { data, error } = await client
+      .from('settings')
+      .select('value')
+      .eq('key', 'master_admin_pin')
+      .maybeSingle();
+
+    if (error) {
       return {
         ok: false,
-        error: formatErrorMessage(
-          data.error !== undefined ? data.error : data,
-          'Unable to update Master Admin PIN.'
-        ),
+        error: formatErrorMessage(error, 'Could not read Master Admin PIN from settings.'),
       };
     }
-    return { ok: true, masterAdminPin: String(data.masterAdminPin) };
+
+    return {
+      ok: true,
+      masterAdminPin: String(data?.value || '').trim().toUpperCase(),
+    };
   } catch (err) {
-    return { ok: false, error: formatErrorMessage(err, 'Unable to reach server.') };
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Failed loading Master Admin PIN.'),
+    };
+  }
+}
+
+function generateRandomAdminPin(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < 12; i += 1) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+export async function updateMasterAdminPin(options: {
+  mode: 'generate' | 'custom';
+  customPin?: string;
+}): Promise<{ ok: true; masterAdminPin: string } | { ok: false; error: string }> {
+  const nextPin =
+    options.mode === 'generate'
+      ? generateRandomAdminPin()
+      : (options.customPin || '').trim().toUpperCase();
+
+  if (!/^[A-Z0-9]{6,16}$/.test(nextPin)) {
+    return {
+      ok: false,
+      error: 'Master Admin PIN must be 6–16 alphanumeric characters (A-Z, 0-9).',
+    };
+  }
+
+  try {
+    const client = requireSupabaseClient();
+    const { error } = await client.from('settings').upsert(
+      {
+        key: 'master_admin_pin',
+        value: nextPin,
+      },
+      { onConflict: 'key' }
+    );
+
+    if (error) {
+      return {
+        ok: false,
+        error: formatErrorMessage(error, 'Failed saving Master Admin PIN to settings.'),
+      };
+    }
+
+    return { ok: true, masterAdminPin: nextPin };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Could not update Master Admin PIN.'),
+    };
+  }
+}
+
+export async function resolveBiometricSession(): Promise<
+  { ok: true; session: AuthSession } | { ok: false; error: string }
+> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const client = requireSupabaseClient();
+    const { data, error } = await client.auth.getSession();
+    if (error || !data.session?.user) {
+      return {
+        ok: false,
+        error:
+          'Active Supabase login session has expired. Please sign in once with your Email and Password.',
+      };
+    }
+    return {
+      ok: true,
+      session: mapSupabaseUserToSession(
+        data.session.user,
+        data.session.access_token,
+        'biometric'
+      ),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatErrorMessage(err, 'Biometric session verification failed.'),
+    };
+  }
+}
+
+export async function signOutSupabaseAccount(): Promise<void> {
+  savePersistedAuthSession(null);
+  if (!isSupabaseConfigured) return;
+  try {
+    const client = requireSupabaseClient();
+    await client.auth.signOut();
+  } catch {
+    // ignore signout errors
   }
 }

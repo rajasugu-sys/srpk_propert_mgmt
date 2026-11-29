@@ -13,12 +13,12 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         filename: 'pwa-sw.js',
         useCredentials: true,
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'sw.js'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
           name: 'SRKP Rental Tool',
           short_name: 'SRKP Rental',
-          description: 'Manage 12 residential units across Bengaluru and Chennai with utility meter capture, image invoicing, and Google Sheets sync.',
+          description: 'Manage residential units across Bengaluru and Chennai with utility meter capture, image invoicing, and Supabase cloud sync.',
           theme_color: '#0f172a',
           background_color: '#f8f9ff',
           display: 'standalone',
@@ -47,13 +47,12 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          importScripts: ['/sw.js'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           navigateFallback: null,
-          navigateFallbackDenylist: [/^\/api\//, /^\/assets\//, /^\/healthz$/, /\/[^/?]+\.[^/]+$/],
+          navigateFallbackDenylist: [/^\/assets\//, /^\/healthz$/, /\/[^/?]+\.[^/]+$/],
           globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
           runtimeCaching: [
             {
@@ -113,6 +112,8 @@ export default defineConfig(() => {
       },
     },
     server: {
+      port: 3000,
+      host: '0.0.0.0',
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

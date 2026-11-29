@@ -5,7 +5,6 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  FileSpreadsheet,
   MessageSquare,
   Plus,
   Share2,
@@ -189,7 +188,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
     setSavedBanner(
       `Saved ${newRecords.length} expense${newRecords.length === 1 ? '' : 's'} totaling ${formatINR(
         newRecords.reduce((s, r) => s + r.amount, 0)
-      )} for ${houseName} and queued Google Sheets sync.`
+      )} for ${houseName} to Supabase.`
     );
   };
 
@@ -471,8 +470,8 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
               type="submit"
               className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] hover:bg-[#3E8E41] px-4 py-3 text-xs font-bold text-white shadow-sm transition-colors cursor-pointer min-h-[48px]"
             >
-              <FileSpreadsheet className="w-4 h-4" />
-              <span>Save &amp; Sync to Sheets</span>
+              <Check className="w-4 h-4" />
+              <span>Save Expenses</span>
             </button>
           </div>
         </form>

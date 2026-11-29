@@ -4,6 +4,7 @@ import {
   Building2,
   Camera,
   Check,
+  ExternalLink,
   Loader2,
   Plus,
   Trash2,
@@ -16,6 +17,7 @@ import {
   Unit,
 } from '../types/estate';
 import { formatBillingMonthLabel, formatINR } from '../utils/billingEngine';
+import { uploadBillScreenshot } from '../lib/supabase';
 import { EbOcrResult, extractBillOrMeterWithGemini } from '../services/ocrService';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
@@ -47,6 +49,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     initialPropertyId || properties[0]?.property_id || ''
   );
   const [commonEbAmount, setCommonEbAmount] = useState<string>('0');
+  const [ebReceiptUrl, setEbReceiptUrl] = useState<string>('');
   const [additionalCharges, setAdditionalCharges] = useState<AdditionalChargeItem[]>([]);
   const [newChargeName, setNewChargeName] = useState('');
   const [newChargeAmount, setNewChargeAmount] = useState('');
@@ -83,9 +86,11 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   useEffect(() => {
     if (existingBill) {
       setCommonEbAmount(String(existingBill.common_eb_amount));
+      setEbReceiptUrl(existingBill.eb_receipt_url || '');
       setAdditionalCharges(existingBill.additional_charges);
     } else {
       setCommonEbAmount('0');
+      setEbReceiptUrl('');
       setAdditionalCharges([]);
     }
     setOcrMessage(null);
@@ -123,19 +128,41 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     setOcrMessage(null);
 
     try {
-      const result = (await extractBillOrMeterWithGemini(file, 'common_eb')) as EbOcrResult;
-      if (typeof result.bill_amount === 'number' && !Number.isNaN(result.bill_amount)) {
-        setCommonEbAmount(String(result.bill_amount));
-        setOcrMessage(
-          `Gemini OCR extracted ${formatINR(result.bill_amount)} (${result.confidence} confidence)${
-            result.rr_number ? ` · RR: ${result.rr_number}` : ''
-          }`
-        );
+      const [uploadRes, ocrRes] = await Promise.allSettled([
+        uploadBillScreenshot(file, `common-eb/${billingMonth}/${selectedPropertyId}`),
+        extractBillOrMeterWithGemini(file, 'common_eb') as Promise<EbOcrResult>,
+      ]);
+
+      let statusNote = '';
+      if (uploadRes.status === 'fulfilled') {
+        setEbReceiptUrl(uploadRes.value);
+        statusNote = 'Receipt uploaded to Supabase Storage';
       } else {
-        setOcrError('Could not detect a payable amount from the uploaded Common EB bill.');
+        setOcrError(
+          formatErrorMessage(uploadRes.reason, 'Failed uploading receipt to Supabase Storage.')
+        );
       }
-    } catch (err) {
-      setOcrError(formatErrorMessage(err, 'OCR extraction failed.'));
+
+      if (ocrRes.status === 'fulfilled') {
+        const result = ocrRes.value;
+        if (typeof result.bill_amount === 'number' && !Number.isNaN(result.bill_amount)) {
+          setCommonEbAmount(String(result.bill_amount));
+          setOcrMessage(
+            `${statusNote ? `${statusNote} · ` : ''}Gemini OCR extracted ${formatINR(result.bill_amount)} (${result.confidence} confidence)${
+              result.rr_number ? ` · RR: ${result.rr_number}` : ''
+            }`
+          );
+        } else if (statusNote) {
+          setOcrMessage(`${statusNote}. Enter amount manually if OCR missed it.`);
+        } else {
+          setOcrError('Could not detect a payable amount from the uploaded Common EB bill.');
+        }
+      } else {
+        if (statusNote) {
+          setOcrMessage(`${statusNote}.`);
+        }
+        setOcrError(formatErrorMessage(ocrRes.reason, 'OCR extraction failed.'));
+      }
     } finally {
       setIsScanningOcr(false);
       e.target.value = '';
@@ -168,6 +195,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
       property_id: selectedPropertyId,
       billing_month: billingMonth,
       common_eb_amount: Number(commonEbAmount) || 0,
+      eb_receipt_url: ebReceiptUrl || existingBill?.eb_receipt_url || '',
       additional_charges: additionalCharges,
       total_house_maintenance: totalHouseMaintenance,
       updated_at: new Date().toISOString(),
@@ -305,6 +333,22 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             {ocrMessage && (
               <div className="text-xs font-semibold text-[#3E8E41]">
                 {safeUiText(ocrMessage)}
+              </div>
+            )}
+            {ebReceiptUrl && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[11px]">
+                <span className="font-semibold text-[#3E8E41] truncate">
+                  Common EB Receipt Uploaded
+                </span>
+                <a
+                  href={ebReceiptUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-[#0f172a] hover:text-[#489E44] shrink-0"
+                >
+                  <span>View Receipt</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
               </div>
             )}
             {ocrError && (

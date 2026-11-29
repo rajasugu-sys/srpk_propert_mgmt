@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
-  BellRing,
   Building2,
   Calendar,
   FileDown,
@@ -15,7 +14,6 @@ import {
   Plus,
   Receipt,
   RefreshCw,
-  Send,
   Settings,
   User,
   Users,
@@ -55,13 +53,6 @@ interface MasterDashboardProps {
   billingMonth: string;
   selectedPropertyId: string;
   ownerWhatsappPhone: string;
-  notificationPermission: NotificationPermission | 'unsupported';
-  pushBusy?: boolean;
-  pushSubscribed?: boolean;
-  pushDeviceCount?: number;
-  pushFeedback?: { ok: boolean; message: string } | null;
-  onEnablePhonePush: () => void;
-  onSendTestPush: () => void;
   onChangeSelectedPropertyId: (propertyId: string) => void;
   onOpenProperties: () => void;
   onOpenUnits: () => void;
@@ -74,8 +65,8 @@ interface MasterDashboardProps {
   onOpenAnnouncements: () => void;
   onOpenSettings: () => void;
   onOpenProfile: () => void;
-  onPullFromSheets?: () => void;
-  isPulling?: boolean;
+  onRefreshData?: () => void;
+  isRefreshing?: boolean;
   onQuickLock: () => void;
   onOpenOnboardUnit: (unitId?: string) => void;
   onOpenMoveOutUnit: (unitId: string) => void;
@@ -119,13 +110,6 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   billingMonth,
   selectedPropertyId,
   ownerWhatsappPhone,
-  notificationPermission,
-  pushBusy = false,
-  pushSubscribed = false,
-  pushDeviceCount = 0,
-  pushFeedback = null,
-  onEnablePhonePush,
-  onSendTestPush,
   onChangeSelectedPropertyId,
   onOpenProperties,
   onOpenUnits,
@@ -138,8 +122,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   onOpenAnnouncements,
   onOpenSettings,
   onOpenProfile,
-  onPullFromSheets,
-  isPulling = false,
+  onRefreshData,
+  isRefreshing = false,
   onQuickLock,
   onOpenOnboardUnit,
   onOpenMoveOutUnit,
@@ -433,16 +417,16 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 <Settings className="w-4 h-4" />
               </button>
             ) : (
-              onPullFromSheets && (
+              onRefreshData && (
                 <button
                   type="button"
-                  onClick={onPullFromSheets}
-                  disabled={isPulling}
+                  onClick={onRefreshData}
+                  disabled={isRefreshing}
                   className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 disabled:opacity-60 transition-colors cursor-pointer"
-                  title="Pull / Refresh Data from Google Sheet"
-                  aria-label="Pull / Refresh Data"
+                  title="Refresh data from Supabase"
+                  aria-label="Refresh Data"
                 >
-                  <RefreshCw className={`w-4 h-4 ${isPulling ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
                 </button>
               )
             )}
@@ -531,58 +515,6 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
           })}
         </div>
 
-        {/* Owner W3C Web Push Quick Strip in Home Header */}
-        {!isReadOnly && notificationPermission !== 'unsupported' && (
-          <div className="mt-4 rounded-2xl border border-white/25 bg-white/12 px-3 py-2.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white">
-                <BellRing className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
-                <span>
-                  {pushDeviceCount > 0 || pushSubscribed
-                    ? `Phone Push Active (${Math.max(1, pushDeviceCount)} device${pushDeviceCount === 1 ? '' : 's'})`
-                    : '1st-of-Month Phone Push Reminders'}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={pushBusy}
-                  onClick={onEnablePhonePush}
-                  className="inline-flex items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#3E8E41] hover:bg-emerald-50 disabled:opacity-60 cursor-pointer shadow-2xs"
-                >
-                  <BellRing className="w-3 h-3" />
-                  <span>
-                    {pushBusy
-                      ? 'Working...'
-                      : pushSubscribed
-                        ? 'Re-sync Push'
-                        : 'Enable Phone Push Notifications'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={pushBusy}
-                  onClick={onSendTestPush}
-                  className="inline-flex items-center gap-1 rounded-xl border border-white/40 bg-white/15 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-white/25 disabled:opacity-60 cursor-pointer"
-                >
-                  <Send className="w-3 h-3" />
-                  <span>Send Test Push Notification</span>
-                </button>
-              </div>
-            </div>
-            {pushFeedback && (
-              <div
-                className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold ${
-                  pushFeedback.ok
-                    ? 'bg-white/95 text-[#3E8E41]'
-                    : 'bg-rose-950/75 text-rose-100'
-                }`}
-              >
-                {safeUiText(pushFeedback.message)}
-              </div>
-            )}
-          </div>
-        )}
       </header>
 
       {/* 2. Curved White Lower Sheet */}
@@ -856,46 +788,6 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-
-            {!isReadOnly && notificationPermission !== 'unsupported' && (
-              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-3 space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={pushBusy}
-                    onClick={onEnablePhonePush}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[38px]"
-                  >
-                    <BellRing className="w-3.5 h-3.5" />
-                    <span>
-                      {pushBusy
-                        ? 'Configuring...'
-                        : 'Enable Phone Push Notifications'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pushBusy}
-                    onClick={onSendTestPush}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 disabled:opacity-60 cursor-pointer min-h-[38px]"
-                  >
-                    <Send className="w-3.5 h-3.5 text-[#489E44]" />
-                    <span>Send Test Push Notification</span>
-                  </button>
-                </div>
-                {pushFeedback && (
-                  <div
-                    className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold ${
-                      pushFeedback.ok
-                        ? 'border-emerald-200 bg-white text-[#3E8E41]'
-                        : 'border-rose-200 bg-rose-50 text-rose-800'
-                    }`}
-                  >
-                    {safeUiText(pushFeedback.message)}
-                  </div>
-                )}
-              </div>
-            )}
 
             {expiringTenants.length === 0 ? (
               <div className="rounded-2xl bg-gray-50 p-6 text-center text-xs text-gray-500">

@@ -10,6 +10,7 @@ import {
   Share2,
   Trash2,
 } from 'lucide-react';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   AuthSession,
   ExpenseCategory,
@@ -24,6 +25,7 @@ import {
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
 import { safeUiText } from '../utils/errorFormat';
+import { MobileShellHeader } from './MobileShellHeader';
 
 interface AddExpensesViewProps {
   session: AuthSession;
@@ -77,6 +79,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
   isReadOnly = false,
   senderSignature = 'SRKP Rental Management',
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [selectedHouseId, setSelectedHouseId] = useState<string>(
     properties[0]?.property_id || 'OTHER'
   );
@@ -240,30 +243,44 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
 
   return (
     <div>
-      {/* Emerald Green Top Header */}
-      <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-8">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-            aria-label="Back to Expenses"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-base font-bold tracking-tight text-white truncate">
-              Add Expenses
-            </h1>
-            <p className="text-[11px] text-emerald-50/90 truncate mt-0.5">
-              Record new expenses for houses
-            </p>
+      {isDesktopLayout ? (
+        <MobileShellHeader
+          title="Add Expenses"
+          subtitle="Record operating expenses and preview live WhatsApp P&L"
+          onBack={onBack}
+        />
+      ) : (
+        <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-8">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onBack}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+              aria-label="Back to Expenses"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-base font-bold tracking-tight text-white truncate">
+                Add Expenses
+              </h1>
+              <p className="text-[11px] text-emerald-50/90 truncate mt-0.5">
+                Record new expenses for houses
+              </p>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
+      )}
 
-      {/* Curved White Lower Sheet */}
-      <div className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-110px)] space-y-5">
+      {/* Main Sheet / Desktop 2-Column Workspace */}
+      <div
+        className={
+          isDesktopLayout
+            ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+            : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-110px)] space-y-5'
+        }
+      >
+        <div className={isDesktopLayout ? 'lg:col-span-7' : ''}>
         {isReadOnly ? (
           <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-3 text-xs text-amber-900">
             <div className="font-bold">Read-Only Access</div>
@@ -280,7 +297,14 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
           </div>
         ) : (
         /* Multi-Item Expense Entry Form */
-        <form onSubmit={handleSaveBatch} className="space-y-4">
+        <form
+          onSubmit={handleSaveBatch}
+          className={
+            isDesktopLayout
+              ? 'rounded-2xl border border-slate-200 bg-white p-5 space-y-4'
+              : 'space-y-4'
+          }
+        >
           <div className="rounded-2xl border border-gray-100 bg-gray-50/80 p-3.5 space-y-3">
             <div>
               <label className="block text-xs font-bold text-[#0f172a] mb-1">
@@ -476,9 +500,14 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
           </div>
         </form>
         )}
+        </div>
 
         {/* WhatsApp P&L Summary Report Generator Card */}
-        <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+        <section
+          className={`rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3 ${
+            isDesktopLayout ? 'lg:col-span-5 lg:sticky lg:top-20 bg-white' : ''
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-[#0f172a]">

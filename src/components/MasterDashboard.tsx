@@ -4,6 +4,7 @@ import {
   Bell,
   Building2,
   Calendar,
+  Droplets,
   FileDown,
   FileText,
   Gauge,
@@ -14,13 +15,16 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  Search,
   Settings,
   User,
   Users,
   Wallet,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
+import { useLayoutMode, ViewModeSwitch } from '../context/LayoutModeContext';
 import {
   AuthSession,
   HouseMaintenanceBill,
@@ -36,6 +40,7 @@ import {
   formatCompactINR,
   formatINR,
   formatTenureReminderWhatsApp,
+  getFloorSortRank,
   getTenureRemainingInfo,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
@@ -130,7 +135,12 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   isReadOnly = false,
   senderSignature = 'SRKP Rental Management',
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [tenantFilter, setTenantFilter] = useState<TenantFilterMode>('active');
+  const [desktopUnitFilter, setDesktopUnitFilter] = useState<
+    'ALL' | 'OCCUPIED' | 'VACANT' | 'EXPIRING'
+  >('ALL');
+  const [desktopSearch, setDesktopSearch] = useState('');
   const [showAlertsModal, setShowAlertsModal] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
@@ -201,11 +211,24 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       (s, inv) => s + inv.total_payable_to_owner,
       0
     );
-    const pendingInvoicesCount = invoices.filter(
-      (inv) =>
-        inv.billing_month === billingMonth &&
-        (inv.payment_status === 'Unpaid' || inv.payment_status === 'Partially Paid')
-    ).length;
+    const collectedAmount = monthInvoices.reduce(
+      (s, inv) => s + (inv.amount_paid || 0),
+      0
+    );
+    const pendingInvoices = invoices.filter((inv) => {
+      if (inv.billing_month !== billingMonth) return false;
+      if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
+        return false;
+      }
+      return (
+        inv.payment_status === 'Unpaid' || inv.payment_status === 'Partially Paid'
+      );
+    });
+    const pendingInvoicesCount = pendingInvoices.length;
+    const pendingDuesAmount = pendingInvoices.reduce(
+      (s, inv) => s + Math.max(0, inv.balance_due ?? inv.total_payable_to_owner - (inv.amount_paid || 0)),
+      0
+    );
 
     // Fallback projected monthly rent when no invoices generated yet for the month
     const projectedMonthlyRent = activeTenants.reduce(
@@ -217,10 +240,59 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
     return {
       kpiIncome,
+      collectedAmount,
       pendingInvoicesCount,
+      pendingDuesAmount,
       monthInvoicesCount: monthInvoices.length,
     };
   }, [invoices, billingMonth, selectedPropertyId, activeTenants]);
+
+  const occupancyStats = useMemo(() => {
+    const total = scopedUnits.length;
+    const occupied = scopedUnits.filter((u) => u.status === 'OCCUPIED').length;
+    const vacant = total - occupied;
+    const pct = total > 0 ? Math.round((occupied / total) * 100) : 0;
+    return { total, occupied, vacant, pct };
+  }, [scopedUnits]);
+
+  const desktopPropertyCards = useMemo(() => {
+    const q = desktopSearch.trim().toLowerCase();
+    const expiringIds = new Set(expiringTenants.map((item) => item.tenant.id));
+
+    return [...scopedUnits]
+      .sort((a, b) => {
+        if (a.property_id !== b.property_id) {
+          return a.property_id.localeCompare(b.property_id);
+        }
+        const rankDiff = getFloorSortRank(a.floor) - getFloorSortRank(b.floor);
+        if (rankDiff !== 0) return rankDiff;
+        return a.unit_name.localeCompare(b.unit_name);
+      })
+      .map((unit) => {
+        const property = properties.find((p) => p.property_id === unit.property_id);
+        const tenant = unit.current_tenant_id
+          ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) ||
+            null
+          : null;
+        const isExpiring = tenant ? expiringIds.has(tenant.id) : false;
+        return { unit, property, tenant, isExpiring };
+      })
+      .filter(({ unit, property, tenant, isExpiring }) => {
+        if (desktopUnitFilter === 'OCCUPIED' && unit.status !== 'OCCUPIED') return false;
+        if (desktopUnitFilter === 'VACANT' && unit.status !== 'VACANT') return false;
+        if (desktopUnitFilter === 'EXPIRING' && !isExpiring) return false;
+        if (!q) return true;
+        return (
+          unit.unit_name.toLowerCase().includes(q) ||
+          unit.floor.toLowerCase().includes(q) ||
+          unit.eb_rr_number.toLowerCase().includes(q) ||
+          unit.water_rr_number.toLowerCase().includes(q) ||
+          (unit.water_rr_number2 || '').toLowerCase().includes(q) ||
+          (property?.property_name || '').toLowerCase().includes(q) ||
+          (tenant?.full_name || '').toLowerCase().includes(q)
+        );
+      });
+  }, [scopedUnits, properties, tenants, expiringTenants, desktopUnitFilter, desktopSearch]);
 
   const displayedTenants = useMemo(() => {
     const base =
@@ -358,90 +430,507 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
   return (
     <div className="min-h-full">
-      {/* 1. Emerald Green Hero Header (#489E44 -> #3E8E41) */}
-      <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-9">
-        {/* Top Bar: Logo + Date + Greeting & Role Pill | Bell + User Avatar */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-[#3E8E41] font-extrabold text-xs shadow-xs">
-              SR
+      {isDesktopLayout ? (
+        <div className="space-y-6">
+          {/* Desktop Top Summary Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
+                Master Portfolio Overview
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {todayFormatted} · Billing Cycle: {formatBillingMonthLabel(billingMonth)}
+              </p>
             </div>
-            <div className="min-w-0">
-              <div className="text-[11px] font-medium text-emerald-50/90 truncate">
-                {todayFormatted}
-              </div>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="text-base font-bold tracking-tight text-white truncate">
-                  Hi, {session.fullName || session.username}
-                </span>
-                <span className="rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-extrabold text-[#0f172a] leading-none shrink-0">
-                  {session.accessType === 'admin' ? 'Admin' : 'Viewer'}
-                </span>
-              </div>
-            </div>
-          </div>
 
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowAlertsModal(true)}
-              className="relative flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-              aria-label="Tenure Expiry Notifications"
-            >
-              <Bell className="w-4 h-4" />
+            <div className="flex flex-wrap items-center gap-2">
               {expiringTenants.length > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[9px] font-bold text-white shadow-xs">
-                  {expiringTenants.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onQuickLock}
-              className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-              title="Quick Lock App"
-              aria-label="Quick Lock"
-            >
-              <Lock className="w-4 h-4" />
-            </button>
-
-            {!isReadOnly ? (
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-                title="Settings & Sync"
-                aria-label="Open Settings"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-            ) : (
-              onRefreshData && (
                 <button
                   type="button"
-                  onClick={onRefreshData}
-                  disabled={isRefreshing}
-                  className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 disabled:opacity-60 transition-colors cursor-pointer"
-                  title="Refresh data from Supabase"
-                  aria-label="Refresh Data"
+                  onClick={() => setShowAlertsModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap"
                 >
-                  <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                  <span>{expiringTenants.length} Expiring Tenure(s)</span>
                 </button>
-              )
-            )}
+              )}
+
+              <button
+                type="button"
+                onClick={handleExportInvoicesPdf}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+              >
+                <FileDown className="w-3.5 h-3.5 text-[#3E8E41]" />
+                <span>Export {formatBillingMonthLabel(billingMonth)} PDF</span>
+              </button>
+
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Onboard Tenant</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {pdfNotice && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-900">
+              <span className="min-w-0">{safeUiText(pdfNotice)}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPdfNotice(null);
+                    onOpenInvoices();
+                  }}
+                  className="rounded-lg bg-amber-200/80 px-2.5 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-200 cursor-pointer"
+                >
+                  Open Invoices
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPdfNotice(null)}
+                  className="p-0.5 text-amber-700 hover:text-amber-950 cursor-pointer"
+                  aria-label="Dismiss PDF export notice"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 4-Column Top Summary Row */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <button
+              type="button"
+              onClick={onOpenUnits}
+              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500">
+                  Occupancy Ratio
+                </span>
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
+                  <Building2 className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+                  {occupancyStats.occupied}/{occupancyStats.total}
+                </span>
+                <span className="text-xs font-mono font-bold text-[#3E8E41]">
+                  {occupancyStats.pct}%
+                </span>
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                {occupancyStats.vacant} vacant unit{occupancyStats.vacant === 1 ? '' : 's'} ready
+              </div>
+            </button>
 
             <button
               type="button"
-              onClick={onOpenProfile}
-              className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white text-[#3E8E41] font-bold text-xs shadow-xs hover:bg-emerald-50 transition-colors cursor-pointer"
-              title={`Profile (${session.fullName || session.username})`}
-              aria-label="Open User Profile"
+              onClick={onOpenInvoices}
+              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
             >
-              <User className="w-4 h-4" />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500">
+                  Monthly Revenue KPI
+                </span>
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
+                  <Wallet className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="mt-2 text-2xl font-extrabold font-mono tabular-nums text-slate-900 truncate">
+                {formatINR(monthStats.kpiIncome)}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                {monthStats.monthInvoicesCount > 0
+                  ? `Collected: ${formatINR(monthStats.collectedAmount)}`
+                  : 'Projected recurring rent'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenInvoices}
+              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-amber-300 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500">
+                  Pending Dues
+                </span>
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+                  <FileText className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="mt-2 text-2xl font-extrabold font-mono tabular-nums text-amber-700 truncate">
+                {formatINR(monthStats.pendingDuesAmount)}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                {monthStats.pendingInvoicesCount} open invoice
+                {monthStats.pendingInvoicesCount === 1 ? '' : 's'} ({formatBillingMonthLabel(billingMonth)})
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                expiringTenants.length > 0 ? setShowAlertsModal(true) : onOpenTenants()
+              }
+              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500">
+                  Active Tenancies
+                </span>
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
+                  <Users className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+                  {activeTenants.length}
+                </span>
+                <span className="text-xs font-semibold text-slate-500">
+                  across {properties.length} house{properties.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <div
+                className={`mt-1 text-[11px] font-medium ${
+                  expiringTenants.length > 0 ? 'text-amber-700' : 'text-slate-500'
+                }`}
+              >
+                {expiringTenants.length > 0
+                  ? `${expiringTenants.length} expiring within 4 months`
+                  : 'All active leases nominal'}
+              </div>
             </button>
           </div>
+
+          {/* Filter Toolbar for Property Cards Grid */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                {(
+                  [
+                    { id: 'ALL', label: `All (${scopedUnits.length})` },
+                    { id: 'OCCUPIED', label: `Occupied (${occupancyStats.occupied})` },
+                    { id: 'VACANT', label: `Vacant (${occupancyStats.vacant})` },
+                    { id: 'EXPIRING', label: `Expiring (${expiringTenants.length})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setDesktopUnitFilter(f.id)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                      desktopUnitFilter === f.id
+                        ? 'bg-white text-[#3E8E41] shadow-2xs border border-slate-200/80'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                aria-label="Filter Property Cards by House"
+                value={selectedPropertyId}
+                onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 min-h-[34px]"
+              >
+                <option value="ALL">All Houses ({properties.length})</option>
+                {properties.map((p) => (
+                  <option key={p.property_id} value={p.property_id}>
+                    {p.property_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={desktopSearch}
+                onChange={(e) => setDesktopSearch(e.target.value)}
+                placeholder="Search unit, tenant, RR #..."
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs text-slate-900 min-h-[34px]"
+              />
+            </div>
+          </div>
+
+          {/* Multi-Column Grid of Property Cards */}
+          {desktopPropertyCards.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-white p-10 text-center space-y-2">
+              <Building2 className="w-8 h-8 text-slate-300 mx-auto" />
+              <div className="text-sm font-semibold text-slate-700">
+                No property units match the selected filters.
+              </div>
+              <p className="text-xs text-slate-500">
+                Adjust the house or tenancy status filter above to inspect units.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {desktopPropertyCards.map(({ unit, property, tenant, isExpiring }) => {
+                const statusBadge =
+                  unit.status === 'VACANT'
+                    ? {
+                        label: 'VACANT',
+                        cls: 'border-amber-200 bg-amber-50 text-amber-800',
+                      }
+                    : isExpiring
+                      ? {
+                          label: 'EXPIRING SOON',
+                          cls: 'border-amber-200 bg-amber-50 text-amber-800',
+                        }
+                      : {
+                          label: 'OCCUPIED',
+                          cls: 'border-emerald-200 bg-emerald-50 text-[#3E8E41]',
+                        };
+
+                return (
+                  <article
+                    key={unit.unit_id}
+                    className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between gap-3.5 hover:border-[#489E44]/40 transition-colors"
+                  >
+                    <div className="space-y-3">
+                      {/* Header Row: House / Unit / Floor + Tenancy Status */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold text-[#3E8E41] truncate">
+                            {property?.property_name || unit.property_id}
+                          </div>
+                          <h3 className="text-base font-bold text-slate-900 truncate">
+                            {unit.unit_name}{' '}
+                            <span className="text-xs font-medium text-slate-500">
+                              · {unit.unit_type}
+                            </span>
+                          </h3>
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            Floor: <strong className="text-slate-700">{unit.floor}</strong>
+                          </div>
+                        </div>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap shrink-0 ${statusBadge.cls}`}
+                        >
+                          {statusBadge.label}
+                        </span>
+                      </div>
+
+                      {/* Utility RR Numbers Grid */}
+                      <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2.5 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-500">
+                            <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                            <span>EB RR ({property?.utility_provider || 'EB'})</span>
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {unit.eb_rr_number}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-500">
+                            <Droplets className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
+                            <span>Water RR #1</span>
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {unit.water_rr_number}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-500">
+                            <Droplets className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span>Water RR #2</span>
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {unit.water_rr_number2 || '—'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Tenancy Details */}
+                      {tenant ? (
+                        <div
+                          onClick={() => setSelectedTenantId(tenant.id)}
+                          className="rounded-lg border border-slate-100 bg-white px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-50"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-bold text-xs ${getAvatarTone(
+                                tenant.full_name
+                              )}`}
+                            >
+                              {getInitials(tenant.full_name)}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {tenant.full_name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono truncate">
+                                {tenant.lease_type} · Ends {tenant.lease_end_date}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-xs font-extrabold font-mono tabular-nums text-[#3E8E41]">
+                              {tenant.lease_type === 'Rental'
+                                ? formatINR(tenant.monthly_rent)
+                                : formatINR(tenant.lease_deposit)}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {tenant.lease_type === 'Rental' ? '/month' : 'deposit'}
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-500">
+                            Base Rent:{' '}
+                            <strong className="font-mono text-slate-800">
+                              {formatINR(unit.base_rent || 0)}
+                            </strong>
+                          </span>
+                          <span className="text-[11px] font-medium text-amber-700">
+                            Available to Lease
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Card Quick Actions */}
+                    <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => onOpenMetersForUnit(unit.unit_id)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <Gauge className="w-3.5 h-3.5 text-[#489E44]" />
+                        <span>Meters</span>
+                      </button>
+
+                      {tenant ? (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTenantId(tenant.id)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                        >
+                          <Users className="w-3.5 h-3.5 text-[#489E44]" />
+                          <span>Tenant Details</span>
+                        </button>
+                      ) : (
+                        !isReadOnly && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenOnboardUnit(unit.unit_id)}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#489E44] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Onboard Tenant</span>
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </div>
+      ) : (
+        <>
+          {/* 1. Emerald Green Hero Header (#489E44 -> #3E8E41) */}
+          <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-9">
+            {/* Top Bar: Logo + Date + Greeting & Role Pill | Bell + ViewToggle + User Avatar */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-[#3E8E41] font-extrabold text-xs shadow-xs">
+                  SR
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-emerald-50/90 truncate">
+                    {todayFormatted}
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <span className="text-base font-bold tracking-tight text-white truncate">
+                      Hi, {session.fullName || session.username}
+                    </span>
+                    <span className="rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-extrabold text-[#0f172a] leading-none shrink-0">
+                      {session.accessType === 'admin' ? 'Admin' : 'Viewer'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                <ViewModeSwitch variant="emerald" compact />
+
+                <button
+                  type="button"
+                  onClick={() => setShowAlertsModal(true)}
+                  className="relative flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+                  aria-label="Tenure Expiry Notifications"
+                >
+                  <Bell className="w-4 h-4" />
+                  {expiringTenants.length > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[9px] font-bold text-white shadow-xs">
+                      {expiringTenants.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onQuickLock}
+                  className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+                  title="Quick Lock App"
+                  aria-label="Quick Lock"
+                >
+                  <Lock className="w-4 h-4" />
+                </button>
+
+                {!isReadOnly ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+                    title="Settings & Sync"
+                    aria-label="Open Settings"
+                  >
+                    <Settings className="w-4 h-4" />
+                  </button>
+                ) : (
+                  onRefreshData && (
+                    <button
+                      type="button"
+                      onClick={onRefreshData}
+                      disabled={isRefreshing}
+                      className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 disabled:opacity-60 transition-colors cursor-pointer"
+                      title="Refresh data from Supabase"
+                      aria-label="Refresh Data"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  onClick={onOpenProfile}
+                  className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white text-[#3E8E41] font-bold text-xs shadow-xs hover:bg-emerald-50 transition-colors cursor-pointer"
+                  title={`Profile (${session.fullName || session.username})`}
+                  aria-label="Open User Profile"
+                >
+                  <User className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
 
         {/* 3 Floating White Rounded KPI Cards */}
         <div className="grid grid-cols-3 gap-2.5 mt-4">
@@ -761,6 +1250,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
 
       {/* Notification Bell Modal: Tenure Expiry Alerts */}
       {showAlertsModal && (

@@ -24,6 +24,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   ExpenseCategory,
   ExpenseRecord,
@@ -112,14 +113,16 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   isReadOnly = false,
   senderSignature = 'SRKP Rental Management',
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [houseFilter, setHouseFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [viewMode, setViewMode] = useState<ExpenseViewMode>(() => {
     try {
       const saved = localStorage.getItem(EXPENSES_VIEW_MODE_KEY);
-      return saved === 'table' ? 'table' : 'card';
+      if (saved === 'table' || saved === 'card') return saved;
+      return isDesktopLayout ? 'table' : 'card';
     } catch {
-      return 'card';
+      return isDesktopLayout ? 'table' : 'card';
     }
   });
 
@@ -315,149 +318,292 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const isNegativeNet = scopedSummary.netBalance < 0;
 
   return (
-    <div>
-      {/* 1. Emerald Green Top Header */}
-      <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-9">
-        {/* Top Row: Back Arrow | Centered Title & Dynamic Month Subtitle | Share Report Button */}
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={onBack}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-            aria-label="Back to Home"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-
-          <div className="min-w-0 flex-1 text-center">
-            <h1 className="text-base font-bold tracking-tight text-white">
-              Expenses
-            </h1>
-            <div className="flex items-center justify-center gap-1 mt-0.5">
-              <span className="text-[11px] text-emerald-50/90">
-                Financial Summary ·
-              </span>
+    <div className={isDesktopLayout ? 'space-y-5' : ''}>
+      {isDesktopLayout ? (
+        <div className="space-y-4">
+          {/* Desktop Top Summary Action Row */}
+          <div className="rounded-2xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900">
+                Financial Summary &amp; Expense Ledger
+              </h2>
+              <p className="text-xs text-slate-500">
+                {formatBillingMonthLabel(billingMonth)} · Income vs Operating Expenses
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Select Financial Summary Month"
                 value={billingMonth}
                 onChange={(e) => onChangeBillingMonth(e.target.value)}
-                className="bg-white/15 border border-white/25 rounded-lg px-1.5 py-0.5 text-[11px] font-bold text-white cursor-pointer"
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-800 cursor-pointer"
               >
                 {monthOptions.map((m) => (
-                  <option key={m} value={m} className="text-slate-900">
+                  <option key={m} value={m}>
                     {formatBillingMonthLabel(m)}
                   </option>
                 ))}
               </select>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowShareModal(true)}
-            className="inline-flex items-center gap-1 rounded-xl bg-white/15 border border-white/25 px-2.5 py-2 text-[11px] font-bold text-white hover:bg-white/25 transition-colors cursor-pointer shrink-0 min-h-[40px]"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            <span>Share Report</span>
-          </button>
-        </div>
-
-        {/* 3 Stacked White Summary Cards */}
-        <div className="mt-4 space-y-2.5">
-          {/* Card 1: Total Income */}
-          <div className="rounded-2xl bg-white p-3.5 shadow-sm flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#489E44]">
-                <IndianRupee className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-gray-500">Total Income</div>
-                <div className="text-[11px] text-gray-400 truncate">
-                  {houseFilter === 'OTHER'
-                    ? 'General filter (no rental income)'
-                    : `Collected: ${formatINR(scopedSummary.totalCollected)}`}
-                </div>
-              </div>
-            </div>
-            <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums shrink-0">
-              {formatINR(scopedSummary.totalIncome)}
-            </div>
-          </div>
-
-          {/* Card 2: Total Expense */}
-          <div className="rounded-2xl bg-white p-3.5 shadow-sm flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
-                <Wallet className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-gray-500">Total Expense</div>
-                <div className="text-[11px] text-gray-400 truncate">
-                  {scopedSummary.expenseCount} recorded item
-                  {scopedSummary.expenseCount === 1 ? '' : 's'}
-                </div>
-              </div>
-            </div>
-            <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums shrink-0">
-              {formatINR(scopedSummary.totalExpense)}
-            </div>
-          </div>
-
-          {/* Card 3: Net Balance (Highlighted Green, or Red if Expense > Income) */}
-          <div
-            className={`rounded-2xl p-3.5 shadow-sm flex items-center justify-between gap-3 border ${
-              isNegativeNet
-                ? 'bg-rose-50 border-rose-200'
-                : 'bg-emerald-50 border-emerald-200'
-            }`}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                  isNegativeNet
-                    ? 'bg-rose-100 text-rose-600'
-                    : 'bg-[#489E44] text-white'
-                }`}
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
               >
-                {isNegativeNet ? (
-                  <TrendingDown className="w-5 h-5" />
-                ) : (
-                  <TrendingUp className="w-5 h-5" />
-                )}
+                <Share2 className="w-3.5 h-3.5 text-[#489E44]" />
+                <span>Share P&amp;L Report</span>
+              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  onClick={onOpenAddExpenses}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] hover:bg-[#3E8E41] px-4 py-2 text-xs font-bold text-white cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add Expense</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 3-Column Horizontal KPI Row */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#489E44]">
+                  <IndianRupee className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-500">Total Income</div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {houseFilter === 'OTHER'
+                      ? 'General filter (no rental income)'
+                      : `Collected: ${formatINR(scopedSummary.totalCollected)}`}
+                  </div>
+                </div>
               </div>
-              <div className="min-w-0">
-                <div
-                  className={`text-xs font-bold ${
-                    isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
-                  }`}
-                >
-                  Net Balance
-                </div>
-                <div
-                  className={`text-[11px] truncate ${
-                    isNegativeNet ? 'text-rose-600' : 'text-emerald-700'
-                  }`}
-                >
-                  {isNegativeNet ? 'Expenses exceed income' : 'Income minus expenses'}
-                </div>
+              <div className="text-xl font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                {formatINR(scopedSummary.totalIncome)}
               </div>
             </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-500">Total Expense</div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {scopedSummary.expenseCount} recorded item
+                    {scopedSummary.expenseCount === 1 ? '' : 's'}
+                  </div>
+                </div>
+              </div>
+              <div className="text-xl font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                {formatINR(scopedSummary.totalExpense)}
+              </div>
+            </div>
+
             <div
-              className={`text-xl font-extrabold font-mono tabular-nums shrink-0 ${
-                isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
+              className={`rounded-2xl p-4 flex items-center justify-between gap-3 border ${
+                isNegativeNet
+                  ? 'bg-rose-50 border-rose-200'
+                  : 'bg-emerald-50 border-emerald-200'
               }`}
             >
-              {isNegativeNet ? '-' : ''}
-              {formatINR(Math.abs(scopedSummary.netBalance))}
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                    isNegativeNet
+                      ? 'bg-rose-100 text-rose-600'
+                      : 'bg-[#489E44] text-white'
+                  }`}
+                >
+                  {isNegativeNet ? (
+                    <TrendingDown className="w-5 h-5" />
+                  ) : (
+                    <TrendingUp className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div
+                    className={`text-xs font-bold ${
+                      isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
+                    }`}
+                  >
+                    Net Balance
+                  </div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      isNegativeNet ? 'text-rose-600' : 'text-emerald-700'
+                    }`}
+                  >
+                    {isNegativeNet ? 'Expenses exceed income' : 'Income minus expenses'}
+                  </div>
+                </div>
+              </div>
+              <div
+                className={`text-xl font-extrabold font-mono tabular-nums shrink-0 ${
+                  isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
+                }`}
+              >
+                {isNegativeNet ? '-' : ''}
+                {formatINR(Math.abs(scopedSummary.netBalance))}
+              </div>
             </div>
           </div>
         </div>
-      </header>
+      ) : (
+        /* 1. Emerald Green Top Header */
+        <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-9">
+          {/* Top Row: Back Arrow | Centered Title & Dynamic Month Subtitle | Share Report Button */}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onBack}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+              aria-label="Back to Home"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
 
-      {/* 2. Curved White Lower Sheet */}
-      <section className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[55vh] space-y-4">
+            <div className="min-w-0 flex-1 text-center">
+              <h1 className="text-base font-bold tracking-tight text-white">
+                Expenses
+              </h1>
+              <div className="flex items-center justify-center gap-1 mt-0.5">
+                <span className="text-[11px] text-emerald-50/90">
+                  Financial Summary ·
+                </span>
+                <select
+                  aria-label="Select Financial Summary Month"
+                  value={billingMonth}
+                  onChange={(e) => onChangeBillingMonth(e.target.value)}
+                  className="bg-white/15 border border-white/25 rounded-lg px-1.5 py-0.5 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  {monthOptions.map((m) => (
+                    <option key={m} value={m} className="text-slate-900">
+                      {formatBillingMonthLabel(m)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowShareModal(true)}
+              className="inline-flex items-center gap-1 rounded-xl bg-white/15 border border-white/25 px-2.5 py-2 text-[11px] font-bold text-white hover:bg-white/25 transition-colors cursor-pointer shrink-0 min-h-[40px]"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Share Report</span>
+            </button>
+          </div>
+
+          {/* 3 Stacked White Summary Cards */}
+          <div className="mt-4 space-y-2.5">
+            {/* Card 1: Total Income */}
+            <div className="rounded-2xl bg-white p-3.5 shadow-sm flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#489E44]">
+                  <IndianRupee className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-gray-500">Total Income</div>
+                  <div className="text-[11px] text-gray-400 truncate">
+                    {houseFilter === 'OTHER'
+                      ? 'General filter (no rental income)'
+                      : `Collected: ${formatINR(scopedSummary.totalCollected)}`}
+                  </div>
+                </div>
+              </div>
+              <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums shrink-0">
+                {formatINR(scopedSummary.totalIncome)}
+              </div>
+            </div>
+
+            {/* Card 2: Total Expense */}
+            <div className="rounded-2xl bg-white p-3.5 shadow-sm flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-gray-500">Total Expense</div>
+                  <div className="text-[11px] text-gray-400 truncate">
+                    {scopedSummary.expenseCount} recorded item
+                    {scopedSummary.expenseCount === 1 ? '' : 's'}
+                  </div>
+                </div>
+              </div>
+              <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums shrink-0">
+                {formatINR(scopedSummary.totalExpense)}
+              </div>
+            </div>
+
+            {/* Card 3: Net Balance (Highlighted Green, or Red if Expense > Income) */}
+            <div
+              className={`rounded-2xl p-3.5 shadow-sm flex items-center justify-between gap-3 border ${
+                isNegativeNet
+                  ? 'bg-rose-50 border-rose-200'
+                  : 'bg-emerald-50 border-emerald-200'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                    isNegativeNet
+                      ? 'bg-rose-100 text-rose-600'
+                      : 'bg-[#489E44] text-white'
+                  }`}
+                >
+                  {isNegativeNet ? (
+                    <TrendingDown className="w-5 h-5" />
+                  ) : (
+                    <TrendingUp className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div
+                    className={`text-xs font-bold ${
+                      isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
+                    }`}
+                  >
+                    Net Balance
+                  </div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      isNegativeNet ? 'text-rose-600' : 'text-emerald-700'
+                    }`}
+                  >
+                    {isNegativeNet ? 'Expenses exceed income' : 'Income minus expenses'}
+                  </div>
+                </div>
+              </div>
+              <div
+                className={`text-xl font-extrabold font-mono tabular-nums shrink-0 ${
+                  isNegativeNet ? 'text-rose-700' : 'text-[#3E8E41]'
+                }`}
+              >
+                {isNegativeNet ? '-' : ''}
+                {formatINR(Math.abs(scopedSummary.netBalance))}
+              </div>
+            </div>
+          </div>
+        </header>
+      )}
+
+      {/* 2. Curved White Lower Sheet / Desktop Ledger Panel */}
+      <section
+        className={
+          isDesktopLayout
+            ? 'rounded-2xl border border-slate-200 bg-white p-5 space-y-4'
+            : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[55vh] space-y-4'
+        }
+      >
         {/* Primary Action Row */}
-        <div className="flex items-center justify-between gap-2">
+        {!isDesktopLayout && (
+          <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-[#0f172a]">Expense Ledger</h2>
             <p className="text-[11px] text-gray-500">
@@ -481,6 +627,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             </button>
           )}
         </div>
+        )}
 
         {/* Horizontal Scrollable House Filter Pills */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -524,8 +671,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           </button>
         </div>
 
-        {/* House-wise Breakdown Mini-Cards (3-Column Summary Row) */}
-        <div className="grid grid-cols-3 gap-2">
+        {/* House-wise Breakdown Mini-Cards */}
+        <div
+          className={
+            isDesktopLayout
+              ? 'grid grid-cols-2 md:grid-cols-4 gap-3'
+              : 'grid grid-cols-3 gap-2'
+          }
+        >
           {houseBreakdown.houseRows.map((row) => (
             <button
               key={row.houseId}
@@ -790,7 +943,13 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             </div>
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div
+            className={
+              isDesktopLayout
+                ? 'grid grid-cols-1 md:grid-cols-2 gap-3'
+                : 'space-y-2.5'
+            }
+          >
             {visibleTransactions.map((exp) => {
               const visual = getCategoryVisual(exp.category);
               const CatIcon = visual.icon;

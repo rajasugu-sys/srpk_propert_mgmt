@@ -11,6 +11,7 @@ import {
   Square,
   Users,
 } from 'lucide-react';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   InvoiceRecord,
   PropertyHouse,
@@ -75,6 +76,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
   isReadOnly = false,
   senderSignature = 'SRKP Rental Management',
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [audience, setAudience] = useState<AudienceFilter>('ALL_ACTIVE');
   const [templateId, setTemplateId] = useState<TemplateId>('rent_reminder');
   const [customBody, setCustomBody] = useState(RENT_REMINDER_TEMPLATE);
@@ -321,7 +323,14 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         }
       />
 
-      <div className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-36 min-h-[calc(100vh-120px)] space-y-4">
+      <div
+        className={
+          isDesktopLayout
+            ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+            : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-36 min-h-[calc(100vh-120px)] space-y-4'
+        }
+      >
+        <div className={isDesktopLayout ? 'lg:col-span-6 space-y-4' : 'space-y-4'}>
         {/* Audience Selector */}
         <section className="rounded-2xl border border-gray-100 bg-gray-50/70 p-4 space-y-3">
           <div className="flex items-center gap-2 text-xs font-bold text-[#0f172a]">
@@ -494,9 +503,16 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
             </div>
           )}
         </section>
+        </div>
 
         {/* Multi-Select Resident List */}
-        <section className="space-y-2.5">
+        <section
+          className={
+            isDesktopLayout
+              ? 'lg:col-span-6 rounded-2xl border border-slate-200 bg-white p-4 space-y-3'
+              : 'space-y-2.5'
+          }
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <h2 className="text-xs font-bold uppercase tracking-wider text-gray-500">
               Send to Residents ({targetTenants.length})
@@ -601,10 +617,59 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
               })}
             </div>
           )}
+
+          {isDesktopLayout && (
+            <div className="pt-3 border-t border-slate-100">
+              {isReadOnly ? (
+                <div className="w-full min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-500">
+                  Read-Only Viewer Mode — WhatsApp sending disabled
+                </div>
+              ) : allQueueSent ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#3E8E41]">
+                    <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100">
+                      <Check className="w-4 h-4 text-[#489E44]" />
+                    </span>
+                    <span>All {sentCount} Notices Sent ✓</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetStatus}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-[#0f172a] hover:bg-slate-50 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset Queue</span>
+                  </button>
+                </div>
+              ) : nextTenant ? (
+                <button
+                  type="button"
+                  onClick={handleSendNext}
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] hover:bg-[#3E8E41] px-4 py-3 text-sm font-semibold text-white shadow-xs transition-colors cursor-pointer"
+                >
+                  <MessageSquare className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    Send Next via WhatsApp ({currentStep} of {totalQueueCount}):{' '}
+                    {nextTenant.full_name}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-200 px-4 py-3 text-sm font-semibold text-slate-500 cursor-not-allowed"
+                >
+                  <MessageSquare className="w-4 h-4 shrink-0" />
+                  <span>Select Residents to Send</span>
+                </button>
+              )}
+            </div>
+          )}
         </section>
       </div>
 
-      {/* Sticky Bottom Guided Queue Bar */}
+      {/* Sticky Bottom Guided Queue Bar (Mobile only) */}
+      {!isDesktopLayout && (
       <div className="fixed bottom-16 left-0 right-0 z-30 print:hidden">
         <div className="max-w-md mx-auto bg-white/95 backdrop-blur-md border-t border-gray-200 px-4 py-2.5 shadow-sm">
           {isReadOnly ? (
@@ -652,6 +717,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
           )}
         </div>
       </div>
+      )}
     </div>
   );
 };

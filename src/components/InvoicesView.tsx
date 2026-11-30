@@ -2,6 +2,9 @@ import React, { useMemo, useRef, useState } from 'react';
 import html2canvas from 'html2canvas';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   CheckCircle2,
   Clock,
@@ -19,6 +22,7 @@ import {
   Table2,
   X,
 } from 'lucide-react';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   AppSettings,
   EbCollectionMode,
@@ -46,6 +50,17 @@ import { MobileShellHeader } from './MobileShellHeader';
 
 const INVOICES_VIEW_MODE_KEY = 'srpk_invoices_view_mode_v1';
 type InvoiceViewMode = 'card' | 'table';
+type InvoiceSortKey =
+  | 'unit'
+  | 'month'
+  | 'rent'
+  | 'water'
+  | 'cleaning'
+  | 'motor'
+  | 'others'
+  | 'total'
+  | 'eb'
+  | 'status';
 
 interface InvoicesViewProps {
   properties: PropertyHouse[];
@@ -105,11 +120,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   isReadOnly = false,
   senderSignature,
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const effectiveSignature =
     senderSignature || settings.merchant_name || 'SRKP Rental Management';
   const [floorFilter, setFloorFilter] = useState<string>('ALL');
   const [unitFilter, setUnitFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | PaymentStatus>('ALL');
+  const [sortKey, setSortKey] = useState<InvoiceSortKey>('unit');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [desktopViewMode, setDesktopViewMode] = useState<InvoiceViewMode>('table');
   const [viewMode, setViewMode] = useState<InvoiceViewMode>(() => {
     try {
       const saved = localStorage.getItem(INVOICES_VIEW_MODE_KEY);
@@ -119,12 +138,31 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     }
   });
 
+  const activeDisplayMode: InvoiceViewMode = isDesktopLayout ? desktopViewMode : viewMode;
+
   const handleChangeViewMode = (mode: InvoiceViewMode) => {
+    if (isDesktopLayout) {
+      setDesktopViewMode(mode);
+      return;
+    }
     setViewMode(mode);
     try {
       localStorage.setItem(INVOICES_VIEW_MODE_KEY, mode);
     } catch {
       // Ignore storage write issues
+    }
+  };
+
+  const handleToggleSort = (key: InvoiceSortKey) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortKey(key);
+      setSortDir(
+        key === 'total' || key === 'rent' || key === 'eb' || key === 'water'
+          ? 'desc'
+          : 'asc'
+      );
     }
   };
 
@@ -536,22 +574,63 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   };
 
   const filteredInvoices = useMemo(() => {
-    return invoices
-      .filter((inv) => {
-        if (billingMonth && inv.billing_month !== billingMonth) return false;
-        if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
-          return false;
-        }
-        if (floorFilter !== 'ALL' && inv.floor !== floorFilter) return false;
-        if (unitFilter !== 'ALL' && inv.unit_id !== unitFilter) return false;
-        if (statusFilter !== 'ALL' && inv.payment_status !== statusFilter) return false;
-        return true;
-      })
-      .sort((a, b) =>
-        `${a.property_name}-${a.unit_name}`.localeCompare(
+    const base = invoices.filter((inv) => {
+      if (billingMonth && inv.billing_month !== billingMonth) return false;
+      if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
+        return false;
+      }
+      if (floorFilter !== 'ALL' && inv.floor !== floorFilter) return false;
+      if (unitFilter !== 'ALL' && inv.unit_id !== unitFilter) return false;
+      if (statusFilter !== 'ALL' && inv.payment_status !== statusFilter) return false;
+      return true;
+    });
+
+    return [...base].sort((a, b) => {
+      const ba = getInvoiceBreakdown(a);
+      const bb = getInvoiceBreakdown(b);
+      let cmp = 0;
+      switch (sortKey) {
+        case 'month':
+          cmp = a.billing_month.localeCompare(b.billing_month);
+          break;
+        case 'rent':
+          cmp = ba.rent - bb.rent;
+          break;
+        case 'water':
+          cmp = ba.water - bb.water;
+          break;
+        case 'cleaning':
+          cmp = ba.cleaning - bb.cleaning;
+          break;
+        case 'motor':
+          cmp = ba.motor - bb.motor;
+          break;
+        case 'others':
+          cmp = ba.others - bb.others;
+          break;
+        case 'total':
+          cmp = ba.totalAmount - bb.totalAmount;
+          break;
+        case 'eb':
+          cmp = ba.eb - bb.eb;
+          break;
+        case 'status':
+          cmp = a.payment_status.localeCompare(b.payment_status);
+          break;
+        case 'unit':
+        default:
+          cmp = `${a.property_name}-${a.unit_name}-${a.tenant_name}`.localeCompare(
+            `${b.property_name}-${b.unit_name}-${b.tenant_name}`
+          );
+          break;
+      }
+      if (cmp === 0) {
+        cmp = `${a.property_name}-${a.unit_name}`.localeCompare(
           `${b.property_name}-${b.unit_name}`
-        )
-      );
+        );
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
   }, [
     invoices,
     billingMonth,
@@ -559,6 +638,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     floorFilter,
     unitFilter,
     statusFilter,
+    sortKey,
+    sortDir,
   ]);
 
   const activeModalInvoice = useMemo(
@@ -730,21 +811,41 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           }
         />
 
-        {/* Curved White Lower Sheet */}
-        <div className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-120px)] space-y-4">
+        {/* Container: Desktop flat canvas vs Mobile curved sheet */}
+        <div
+          className={
+            isDesktopLayout
+              ? 'space-y-5'
+              : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-120px)] space-y-4'
+          }
+        >
           {/* Consolidated 3 Cascading Filters + Duplicate-Safe Generator */}
-          <section className="rounded-2xl border border-gray-100 bg-gray-50/80 p-3.5 space-y-3">
-            <div className="min-w-0">
-              <h2 className="text-xs font-bold text-[#0f172a]">
-                Monthly Tenant Bill Generator
-              </h2>
-              <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">
-                Rent + Cleaning + Bldg Share + Water + EB + Carried Arrears
-              </p>
+          <section
+            className={`rounded-2xl border p-4 space-y-3 ${
+              isDesktopLayout
+                ? 'border-slate-200 bg-white'
+                : 'border-gray-100 bg-gray-50/80 p-3.5'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-xs font-bold text-[#0f172a]">
+                  Monthly Tenant Bill Generator
+                </h2>
+                <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">
+                  Rent + Cleaning + Bldg Share + Water + EB + Carried Arrears
+                </p>
+              </div>
             </div>
 
-            {/* 3 Cascading Filter Dropdowns consolidated cleanly above Generate actions */}
-            <div className="space-y-2">
+            {/* 3 Cascading Filter Dropdowns + Generate actions */}
+            <div
+              className={
+                isDesktopLayout
+                  ? 'grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center'
+                  : 'space-y-2'
+              }
+            >
               <select
                 aria-label="Filter Invoices by House"
                 value={selectedPropertyId}
@@ -753,7 +854,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   setFloorFilter('ALL');
                   setUnitFilter('ALL');
                 }}
-                className="w-full min-w-0 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] min-h-[38px]"
+                className={`w-full min-w-0 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] min-h-[38px] ${
+                  isDesktopLayout ? 'lg:col-span-3' : ''
+                }`}
               >
                 <option value="ALL">All Houses ({properties.length})</option>
                 {properties.map((p) => (
@@ -763,7 +866,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 ))}
               </select>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div
+                className={`grid grid-cols-2 gap-2 ${
+                  isDesktopLayout ? 'lg:col-span-4' : ''
+                }`}
+              >
                 <select
                   aria-label="Filter Invoices by Floor"
                   value={floorFilter}
@@ -795,36 +902,40 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              {!isReadOnly && (
+                <div
+                  className={`grid grid-cols-2 gap-2 ${
+                    isDesktopLayout ? 'lg:col-span-5' : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={handleGenerateSingle}
+                    disabled={occupiedUnits.length === 0}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {unitFilter !== 'ALL'
+                        ? `Generate (${
+                            units.find((u) => u.unit_id === unitFilter)?.unit_name || 'Unit'
+                          })`
+                        : 'Generate Unit Bill'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleGenerateAllMissing}
+                    disabled={occupiedUnits.length === 0}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
+                  >
+                    <span className="truncate">Generate All Missing</span>
+                  </button>
+                </div>
+              )}
             </div>
-
-            {!isReadOnly && (
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleGenerateSingle}
-                  disabled={occupiedUnits.length === 0}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[40px]"
-                >
-                  <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {unitFilter !== 'ALL'
-                      ? `Generate (${
-                          units.find((u) => u.unit_id === unitFilter)?.unit_name || 'Unit'
-                        })`
-                      : 'Generate Unit Bill'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleGenerateAllMissing}
-                  disabled={occupiedUnits.length === 0}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2.5 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[40px]"
-                >
-                  <span className="truncate">Generate All Missing</span>
-                </button>
-              </div>
-            )}
 
             {genWarning && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-semibold text-amber-900">
@@ -874,9 +985,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleChangeViewMode('card')}
-                  aria-pressed={viewMode === 'card'}
+                  aria-pressed={activeDisplayMode === 'card'}
                   className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
-                    viewMode === 'card'
+                    activeDisplayMode === 'card'
                       ? 'bg-white text-[#3E8E41] shadow-2xs'
                       : 'text-gray-600 hover:text-[#0f172a]'
                   }`}
@@ -887,9 +998,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleChangeViewMode('table')}
-                  aria-pressed={viewMode === 'table'}
+                  aria-pressed={activeDisplayMode === 'table'}
                   className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
-                    viewMode === 'table'
+                    activeDisplayMode === 'table'
                       ? 'bg-white text-[#3E8E41] shadow-2xs'
                       : 'text-gray-600 hover:text-[#0f172a]'
                   }`}
@@ -935,29 +1046,61 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             </div>
           </div>
 
-          {/* Invoice List: Card View or Compact Tabular View */}
+          {/* Invoice List: Card View or Sortable Tabular View */}
           {filteredInvoices.length === 0 ? (
             <div className="rounded-2xl border border-gray-100 bg-gray-50 p-8 text-center text-xs text-gray-500">
               No invoices found for the selected House, Floor/Unit, Month, and Payment Status.
             </div>
-          ) : viewMode === 'table' ? (
+          ) : activeDisplayMode === 'table' ? (
             <div className="rounded-2xl border border-gray-200 bg-white shadow-xs overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1080px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
-                      <th className="py-2.5 px-3 whitespace-nowrap">Unit / Tenant</th>
-                      <th className="py-2.5 px-3 whitespace-nowrap">Month &amp; Year</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Rent</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Water</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Maintenance</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Motor</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Others</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Total Amount</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">
-                        KEB (BESCOM) Bill
-                      </th>
-                      <th className="py-2.5 px-3 whitespace-nowrap">Paid Date / Status</th>
+                      {(
+                        [
+                          { key: 'unit', label: 'Unit / Tenant', align: 'left' },
+                          { key: 'month', label: 'Month & Year', align: 'left' },
+                          { key: 'rent', label: 'Rent', align: 'right' },
+                          { key: 'water', label: 'Water', align: 'right' },
+                          { key: 'cleaning', label: 'Maintenance', align: 'right' },
+                          { key: 'motor', label: 'Motor', align: 'right' },
+                          { key: 'others', label: 'Others', align: 'right' },
+                          { key: 'total', label: 'Total Amount', align: 'right' },
+                          { key: 'eb', label: 'KEB (BESCOM) Bill', align: 'right' },
+                          { key: 'status', label: 'Paid Date / Status', align: 'left' },
+                        ] as Array<{ key: InvoiceSortKey; label: string; align: 'left' | 'right' }>
+                      ).map((col) => {
+                        const isActiveSort = sortKey === col.key;
+                        const SortIcon = isActiveSort
+                          ? sortDir === 'asc'
+                            ? ArrowUp
+                            : ArrowDown
+                          : ArrowUpDown;
+                        return (
+                          <th
+                            key={col.key}
+                            className={`py-2.5 px-3 whitespace-nowrap ${
+                              col.align === 'right' ? 'text-right' : 'text-left'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSort(col.key)}
+                              className={`inline-flex items-center gap-1 hover:text-emerald-100 cursor-pointer ${
+                                col.align === 'right' ? 'flex-row-reverse' : ''
+                              }`}
+                            >
+                              <span>{col.label}</span>
+                              <SortIcon
+                                className={`w-3 h-3 shrink-0 ${
+                                  isActiveSort ? 'text-[#FACC15]' : 'text-white/60'
+                                }`}
+                              />
+                            </button>
+                          </th>
+                        );
+                      })}
                       <th className="py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
                     </tr>
                   </thead>
@@ -1157,7 +1300,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               </div>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className={isDesktopLayout ? 'grid grid-cols-1 md:grid-cols-2 gap-4' : 'space-y-3'}>
               {filteredInvoices.map((inv) => {
                 const b = getInvoiceBreakdown(inv);
                 return (

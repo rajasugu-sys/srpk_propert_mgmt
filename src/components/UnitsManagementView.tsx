@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   PropertyHouse,
   TenantRecord,
@@ -51,6 +52,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   onDeleteUnit,
   isReadOnly = false,
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [activeTab, setActiveTab] = useState<'properties' | 'units'>(initialTab);
 
   useEffect(() => {
@@ -293,38 +295,117 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
         </div>
       </MobileShellHeader>
 
-      {/* Curved White Lower Sheet */}
-      <div className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-150px)] space-y-4">
-        {/* House Filter + Quick Add Row */}
-        <div className="flex items-center justify-between gap-2">
-          <select
-            aria-label="Filter and Group by House"
-            value={selectedPropertyId}
-            onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
-            className="flex-1 min-w-0 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs font-semibold text-[#0f172a] min-h-[40px]"
-          >
-            <option value="ALL">All Houses ({properties.length})</option>
-            {properties.map((p) => (
-              <option key={p.property_id} value={p.property_id}>
-                {p.property_name}
-              </option>
-            ))}
-          </select>
+      {/* Main Sheet / Desktop Canvas */}
+      <div
+        className={
+          isDesktopLayout
+            ? 'space-y-5'
+            : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-150px)] space-y-4'
+        }
+      >
+        {/* Desktop Toolbar / Mobile House Filter + Quick Add Row */}
+        {isDesktopLayout ? (
+          <div className="rounded-2xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex rounded-xl bg-slate-100 p-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('properties')}
+                className={`py-1.5 px-3.5 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                  activeTab === 'properties'
+                    ? 'bg-white text-[#3E8E41] shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Houses ({properties.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('units')}
+                className={`py-1.5 px-3.5 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                  activeTab === 'units'
+                    ? 'bg-white text-[#3E8E41] shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Units &amp; RR Numbers ({units.length})
+              </button>
+            </div>
 
-          {!isReadOnly && (
-            <button
-              type="button"
-              onClick={openAddPropertyModal}
-              className="inline-flex items-center gap-1 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[40px] shrink-0"
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                aria-label="Filter and Group by House"
+                value={selectedPropertyId}
+                onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-800 min-h-[38px]"
+              >
+                <option value="ALL">All Houses ({properties.length})</option>
+                {properties.map((p) => (
+                  <option key={p.property_id} value={p.property_id}>
+                    {p.property_name}
+                  </option>
+                ))}
+              </select>
+
+              {!isReadOnly && (
+                <>
+                  <button
+                    type="button"
+                    onClick={openAddPropertyModal}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer min-h-[38px] shrink-0"
+                  >
+                    <Building2 className="w-3.5 h-3.5 text-[#489E44]" />
+                    <span>+ House</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAddUnitModal()}
+                    disabled={properties.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px] shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Unit</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <select
+              aria-label="Filter and Group by House"
+              value={selectedPropertyId}
+              onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
+              className="flex-1 min-w-0 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs font-semibold text-[#0f172a] min-h-[40px]"
             >
-              <Building2 className="w-3.5 h-3.5 text-[#489E44]" />
-              <span>+ House</span>
-            </button>
-          )}
-        </div>
+              <option value="ALL">All Houses ({properties.length})</option>
+              {properties.map((p) => (
+                <option key={p.property_id} value={p.property_id}>
+                  {p.property_name}
+                </option>
+              ))}
+            </select>
+
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={openAddPropertyModal}
+                className="inline-flex items-center gap-1 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[40px] shrink-0"
+              >
+                <Building2 className="w-3.5 h-3.5 text-[#489E44]" />
+                <span>+ House</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {activeTab === 'properties' ? (
-          <div className="space-y-3.5">
+          <div
+            className={
+              isDesktopLayout
+                ? 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4'
+                : 'space-y-3.5'
+            }
+          >
             {visibleProperties.map((property) => {
               const propUnits = units.filter((u) => u.property_id === property.property_id);
               const occCount = propUnits.filter((u) => u.status === 'OCCUPIED').length;
@@ -332,7 +413,9 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
               return (
                 <article
                   key={property.property_id}
-                  className="rounded-2xl border border-gray-100 bg-white p-4 shadow-xs space-y-3"
+                  className={`rounded-2xl border ${
+                    isDesktopLayout ? 'border-slate-200' : 'border-gray-100 shadow-xs'
+                  } bg-white p-4 space-y-3 flex flex-col justify-between`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -465,11 +548,18 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                     </div>
                   ) : (
                     sortedFloors.map(([floorName, floorUnits]) => (
-                      <div key={floorName} className="space-y-2">
+                      <div key={floorName} className="space-y-2.5">
                         <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400 px-1">
                           {floorName}
                         </div>
 
+                        <div
+                          className={
+                            isDesktopLayout
+                              ? 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4'
+                              : 'space-y-2'
+                          }
+                        >
                         {floorUnits.map((unit) => {
                           const tenant = unit.current_tenant_id
                             ? tenants.find(
@@ -480,7 +570,9 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                           return (
                             <article
                               key={unit.unit_id}
-                              className="relative overflow-hidden rounded-2xl border border-gray-100 bg-white p-4 shadow-xs space-y-3"
+                              className={`relative overflow-hidden rounded-2xl border ${
+                                isDesktopLayout ? 'border-slate-200' : 'border-gray-100 shadow-xs'
+                              } bg-white p-4 space-y-3 flex flex-col justify-between`}
                             >
                               <div
                                 className={`absolute top-3 -right-8 w-28 rotate-45 text-center text-[9px] font-extrabold tracking-wider py-0.5 text-white shadow-2xs pointer-events-none ${
@@ -615,6 +707,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                             </article>
                           );
                         })}
+                        </div>
                       </div>
                     ))
                   )}

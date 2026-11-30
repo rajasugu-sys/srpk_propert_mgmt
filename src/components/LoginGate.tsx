@@ -193,7 +193,8 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full max-w-md mx-auto bg-gray-50 shadow-xl flex flex-col overflow-x-hidden">
+    <div className="min-h-screen w-full lg:bg-slate-100 lg:flex lg:items-center lg:justify-center lg:p-6">
+      <div className="min-h-screen lg:min-h-0 w-full max-w-md mx-auto bg-gray-50 shadow-xl lg:rounded-3xl flex flex-col overflow-x-hidden border border-slate-200/70">
       {/* Emerald Green Hero Header */}
       <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-5 pt-10 pb-12">
         <div className="flex items-center justify-between">
@@ -634,6 +635,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           <span className="font-mono">SRKP Rental Tool</span>
         </div>
       </main>
+      </div>
     </div>
   );
 };

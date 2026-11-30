@@ -14,6 +14,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { changeAccountPassword } from '../config/authConfig';
+import { useLayoutMode } from '../context/LayoutModeContext';
 import {
   isBiometricEnrolledForUser,
   isPlatformBiometricSupported,
@@ -35,6 +36,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onBack,
   onLogout,
 }) => {
+  const { isDesktopLayout } = useLayoutMode();
   const [biometricSupported, setBiometricSupported] = useState(false);
   const [biometricEnrolled, setBiometricEnrolled] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
@@ -142,36 +144,49 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   return (
     <div className="min-h-full">
-      <MobileShellHeader
-        title="My Profile"
-        subtitle="Personal account & security"
-        onBack={onBack}
-        rightSlot={
-          <span className="inline-flex items-center gap-1 rounded-full bg-[#FACC15] px-2.5 py-1 text-[11px] font-bold text-[#0f172a]">
-            {roleLabel}
-          </span>
+      {!isDesktopLayout && (
+        <MobileShellHeader
+          title="My Profile"
+          subtitle="Personal account & security"
+          onBack={onBack}
+          rightSlot={
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#FACC15] px-2.5 py-1 text-[11px] font-bold text-[#0f172a]">
+              {roleLabel}
+            </span>
+          }
+        >
+          <div className="rounded-2xl bg-white/15 backdrop-blur-xs px-3.5 py-3 flex items-center gap-3">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-white text-[#3E8E41] font-extrabold text-sm shadow-xs">
+              {displayInitials}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-bold text-white truncate">{displayName}</div>
+              <div className="text-xs text-emerald-50/90 truncate font-mono">
+                @{session.userId}
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/20 px-2.5 py-1 text-[10px] font-bold text-white shrink-0">
+              <ShieldCheck className="w-3 h-3" />
+              <span>{roleLabel}</span>
+            </span>
+          </div>
+        </MobileShellHeader>
+      )}
+
+      <div
+        className={
+          isDesktopLayout
+            ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+            : 'bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-170px)] space-y-4'
         }
       >
-        <div className="rounded-2xl bg-white/15 backdrop-blur-xs px-3.5 py-3 flex items-center gap-3">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-white text-[#3E8E41] font-extrabold text-sm shadow-xs">
-            {displayInitials}
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-bold text-white truncate">{displayName}</div>
-            <div className="text-xs text-emerald-50/90 truncate font-mono">
-              @{session.userId}
-            </div>
-          </div>
-          <span className="inline-flex items-center gap-1 rounded-full bg-white/20 px-2.5 py-1 text-[10px] font-bold text-white shrink-0">
-            <ShieldCheck className="w-3 h-3" />
-            <span>{roleLabel}</span>
-          </span>
-        </div>
-      </MobileShellHeader>
-
-      <div className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[calc(100vh-170px)] space-y-4">
+        <div className={isDesktopLayout ? 'lg:col-span-6 space-y-4' : 'space-y-4'}>
         {/* Personal Account Information Card */}
-        <section className="rounded-2xl border border-gray-100 bg-white p-4 shadow-2xs space-y-3">
+        <section
+          className={`rounded-2xl border ${
+            isDesktopLayout ? 'border-slate-200' : 'border-gray-100 shadow-2xs'
+          } bg-white p-4 space-y-3`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <UserCheck className="w-4 h-4 text-[#489E44]" />
@@ -296,9 +311,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </button>
           </form>
         </section>
+        </div>
 
+        <div className={isDesktopLayout ? 'lg:col-span-6 space-y-4' : 'space-y-4'}>
         {/* Biometric Quick Login Card (Face ID / Fingerprint) */}
-        <section className="rounded-2xl border border-gray-100 bg-white p-4 shadow-2xs space-y-3">
+        <section
+          className={`rounded-2xl border ${
+            isDesktopLayout ? 'border-slate-200' : 'border-gray-100 shadow-2xs'
+          } bg-white p-4 space-y-3`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <Fingerprint className="w-4 h-4 text-[#489E44] shrink-0" />
@@ -383,6 +404,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <LogOut className="w-4 h-4" />
           <span>Lock &amp; Sign Out</span>
         </button>
+        </div>
       </div>
     </div>
   );

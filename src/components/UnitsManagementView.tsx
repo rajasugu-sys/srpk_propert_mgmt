@@ -20,6 +20,7 @@ import {
   UtilityProvider,
 } from '../types/estate';
 import { formatINR, getFloorSortRank } from '../utils/billingEngine';
+import { buildCanonicalHouseId } from '../services/supabaseData';
 import { safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
@@ -31,10 +32,13 @@ interface UnitsManagementViewProps {
   initialTab?: 'properties' | 'units';
   onBack: () => void;
   onChangeSelectedPropertyId: (propertyId: string) => void;
-  onSaveProperty: (property: PropertyHouse, isNew: boolean) => void;
-  onDeleteProperty: (propertyId: string) => void;
-  onSaveUnit: (unit: Unit, isNew: boolean) => void;
-  onDeleteUnit: (unitId: string) => void;
+  onSaveProperty: (
+    property: PropertyHouse,
+    isNew: boolean
+  ) => Promise<boolean> | boolean | void;
+  onDeleteProperty: (propertyId: string) => Promise<boolean> | boolean | void;
+  onSaveUnit: (unit: Unit, isNew: boolean) => Promise<boolean> | boolean | void;
+  onDeleteUnit: (unitId: string) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
 }
 
@@ -87,6 +91,10 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const [unitFormError, setUnitFormError] = useState<string | null>(null);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [isSavingProperty, setIsSavingProperty] = useState(false);
+  const [isSavingUnit, setIsSavingUnit] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<
     | { type: 'property'; id: string; name: string }
     | { type: 'unit'; id: string; name: string }
@@ -124,7 +132,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setShowPropertyModal(true);
   };
 
-  const handlePropertySubmit = (e: React.FormEvent) => {
+  const handlePropertySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPropertyFormError(null);
     const floorsNum = Number(totalFloors);
@@ -139,9 +147,16 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       ? properties.find((p) => p.property_id === editingPropertyId)
       : undefined;
 
+    const canonicalId = existing?.property_id || buildCanonicalHouseId(propertyName.trim());
+    if (!existing && properties.some((p) => p.property_id === canonicalId)) {
+      setPropertyFormError(
+        `A house with a matching name/ID ("${canonicalId}") already exists.`
+      );
+      return;
+    }
+
     const nextProp: PropertyHouse = {
-      property_id:
-        existing?.property_id || `PROP-${Date.now().toString().slice(-5)}`,
+      property_id: canonicalId,
       property_name: propertyName.trim(),
       address: address.trim() || 'Address pending',
       total_floors: floorsNum,
@@ -149,8 +164,19 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       utility_provider: utilityProvider,
     };
 
-    onSaveProperty(nextProp, !existing);
-    setShowPropertyModal(false);
+    setIsSavingProperty(true);
+    try {
+      const ok = await onSaveProperty(nextProp, !existing);
+      if (ok === false) {
+        setPropertyFormError(
+          'Failed saving house to Supabase. Check the error banner and try again.'
+        );
+        return;
+      }
+      setShowPropertyModal(false);
+    } finally {
+      setIsSavingProperty(false);
+    }
   };
 
   // Unit Modal Handlers
@@ -190,7 +216,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setShowUnitModal(true);
   };
 
-  const handleUnitSubmit = (e: React.FormEvent) => {
+  const handleUnitSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setUnitFormError(null);
 
@@ -231,8 +257,19 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       last_water_reading_2: existing?.last_water_reading_2 ?? 0,
     };
 
-    onSaveUnit(nextUnit, !existing);
-    setShowUnitModal(false);
+    setIsSavingUnit(true);
+    try {
+      const ok = await onSaveUnit(nextUnit, !existing);
+      if (ok === false) {
+        setUnitFormError(
+          'Failed saving unit to Supabase. Check the error banner and try again.'
+        );
+        return;
+      }
+      setShowUnitModal(false);
+    } finally {
+      setIsSavingUnit(false);
+    }
   };
 
   const copyValue = async (val: string, key: string) => {
@@ -823,16 +860,22 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSavingProperty}
                   onClick={() => setShowPropertyModal(false)}
-                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px]"
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px] disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px]"
+                  disabled={isSavingProperty}
+                  className="rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px] disabled:opacity-60"
                 >
-                  {editingPropertyId ? 'Save Changes' : 'Create House'}
+                  {isSavingProperty
+                    ? 'Saving...'
+                    : editingPropertyId
+                      ? 'Save Changes'
+                      : 'Create House'}
                 </button>
               </div>
             </form>
@@ -1022,16 +1065,22 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSavingUnit}
                   onClick={() => setShowUnitModal(false)}
-                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px]"
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px] disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px]"
+                  disabled={isSavingUnit}
+                  className="rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px] disabled:opacity-60"
                 >
-                  {editingUnitId ? 'Save Changes' : 'Add Unit'}
+                  {isSavingUnit
+                    ? 'Saving...'
+                    : editingUnitId
+                      ? 'Save Changes'
+                      : 'Add Unit'}
                 </button>
               </div>
             </form>
@@ -1052,27 +1101,48 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
             <p className="text-xs text-gray-600 leading-relaxed">
               Permanently remove <strong className="text-[#0f172a]">{pendingDelete.name}</strong>?
             </p>
+            {deleteError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                {safeUiText(deleteError)}
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPendingDelete(null)}
-                className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer"
+                disabled={isDeleting}
+                onClick={() => {
+                  setDeleteError(null);
+                  setPendingDelete(null);
+                }}
+                className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (pendingDelete.type === 'property') {
-                    onDeleteProperty(pendingDelete.id);
-                  } else {
-                    onDeleteUnit(pendingDelete.id);
+                disabled={isDeleting}
+                onClick={async () => {
+                  setDeleteError(null);
+                  setIsDeleting(true);
+                  try {
+                    const ok =
+                      pendingDelete.type === 'property'
+                        ? await onDeleteProperty(pendingDelete.id)
+                        : await onDeleteUnit(pendingDelete.id);
+                    if (ok === false) {
+                      setDeleteError(
+                        'Failed deleting from Supabase. Ensure no linked records remain and try again.'
+                      );
+                      return;
+                    }
+                    setPendingDelete(null);
+                  } finally {
+                    setIsDeleting(false);
                   }
-                  setPendingDelete(null);
                 }}
-                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer disabled:opacity-60"
               >
-                Delete
+                {isDeleting ? 'Deleting...' : 'Delete'}
               </button>
             </div>
           </div>

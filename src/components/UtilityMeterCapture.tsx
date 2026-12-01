@@ -51,8 +51,13 @@ interface UtilityMeterCaptureProps {
   onChangeBillingMonth: (month: string) => void;
   onChangeSelectedPropertyId: (propertyId: string) => void;
   initialUnitId?: string | null;
-  onSaveUtilityReading?: (reading: UtilityReading, isNew: boolean) => void;
-  onSaveUtilityReadingsBatch?: (readings: UtilityReading[]) => void;
+  onSaveUtilityReading?: (
+    reading: UtilityReading,
+    isNew: boolean
+  ) => Promise<boolean> | boolean | void;
+  onSaveUtilityReadingsBatch?: (
+    readings: UtilityReading[]
+  ) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
 }
 
@@ -148,6 +153,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     Record<string, { eb?: string; water?: string }>
   >({});
   const [ocrBusyKey, setOcrBusyKey] = useState<string | null>(null);
+  const [isSavingReadings, setIsSavingReadings] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [highlightedUnitId, setHighlightedUnitId] = useState<string | null>(
@@ -441,8 +447,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     return filteredUnits;
   }, [dirtyUnits, pendingUnits, filteredUnits]);
 
-  const handleSaveAll = () => {
-    if (isReadOnly || unitsToSave.length === 0) return;
+  const handleSaveAll = async () => {
+    if (isReadOnly || unitsToSave.length === 0 || isSavingReadings) return;
     setGlobalError(null);
     setSavedToast(null);
 
@@ -536,42 +542,63 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       return;
     }
 
-    if (onSaveUtilityReadingsBatch) {
-      onSaveUtilityReadingsBatch(recordsToSave);
-    } else if (onSaveUtilityReading) {
-      recordsToSave.forEach((rec) => {
-        onSaveUtilityReading(rec, !readingMapForMonth.has(rec.unit_id));
-      });
-    }
-
-    setDrafts((prev) => {
-      const next = { ...prev };
-      recordsToSave.forEach((rec) => {
-        if (next[rec.unit_id]) {
-          next[rec.unit_id] = {
-            ...next[rec.unit_id],
-            isDirty: false,
-            errorMsg: null,
-          };
+    setIsSavingReadings(true);
+    try {
+      let ok = true;
+      if (onSaveUtilityReadingsBatch) {
+        const res = await onSaveUtilityReadingsBatch(recordsToSave);
+        ok = res !== false;
+      } else if (onSaveUtilityReading) {
+        for (const rec of recordsToSave) {
+          const res = await onSaveUtilityReading(
+            rec,
+            !readingMapForMonth.has(rec.unit_id)
+          );
+          if (res === false) {
+            ok = false;
+            break;
+          }
         }
+      }
+
+      if (!ok) {
+        setGlobalError(
+          'Failed saving utility readings to Supabase. Your edits are preserved — check the error alert and retry.'
+        );
+        return;
+      }
+
+      setDrafts((prev) => {
+        const next = { ...prev };
+        recordsToSave.forEach((rec) => {
+          if (next[rec.unit_id]) {
+            next[rec.unit_id] = {
+              ...next[rec.unit_id],
+              isDirty: false,
+              errorMsg: null,
+            };
+          }
+        });
+        return next;
       });
-      return next;
-    });
 
-    const totalEb = recordsToSave.reduce((sum, r) => sum + r.eb_bill_amount, 0);
-    const totalWater = recordsToSave.reduce(
-      (sum, r) => sum + r.water_bill_amount,
-      0
-    );
+      const totalEb = recordsToSave.reduce((sum, r) => sum + r.eb_bill_amount, 0);
+      const totalWater = recordsToSave.reduce(
+        (sum, r) => sum + r.water_bill_amount,
+        0
+      );
 
-    setSavedToast(
-      `Saved ${recordsToSave.length} unit${
-        recordsToSave.length === 1 ? '' : 's'
-      } for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
-        totalEb
-      )}, Water: ${formatINR(totalWater)}).`
-    );
-    window.setTimeout(() => setSavedToast(null), 5000);
+      setSavedToast(
+        `Saved ${recordsToSave.length} unit${
+          recordsToSave.length === 1 ? '' : 's'
+        } for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
+          totalEb
+        )}, Water: ${formatINR(totalWater)}).`
+      );
+      window.setTimeout(() => setSavedToast(null), 5000);
+    } finally {
+      setIsSavingReadings(false);
+    }
   };
 
   const monthReadings = useMemo(
@@ -699,8 +726,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     sortDir,
   ]);
 
-  const handleSaveSingleUnit = (unit: Unit) => {
-    if (isReadOnly) return;
+  const handleSaveSingleUnit = async (unit: Unit) => {
+    if (isReadOnly || isSavingReadings) return;
     setGlobalError(null);
     setSavedToast(null);
     const draft =
@@ -769,27 +796,42 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       captured_at: new Date().toISOString(),
     };
 
-    if (onSaveUtilityReading) {
-      onSaveUtilityReading(rec, !existing);
-    } else if (onSaveUtilityReadingsBatch) {
-      onSaveUtilityReadingsBatch([rec]);
-    }
+    setIsSavingReadings(true);
+    try {
+      let ok = true;
+      if (onSaveUtilityReading) {
+        const res = await onSaveUtilityReading(rec, !existing);
+        ok = res !== false;
+      } else if (onSaveUtilityReadingsBatch) {
+        const res = await onSaveUtilityReadingsBatch([rec]);
+        ok = res !== false;
+      }
 
-    updateDraft(unit, { isDirty: false, errorMsg: null }, false);
-    setDrafts((prev) => ({
-      ...prev,
-      [unit.unit_id]: {
-        ...(prev[unit.unit_id] || draft),
-        isDirty: false,
-        errorMsg: null,
-      },
-    }));
-    setSavedToast(
-      `Saved ${unit.unit_name} for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
-        rec.eb_bill_amount
-      )}, Water: ${formatINR(rec.water_bill_amount)}).`
-    );
-    window.setTimeout(() => setSavedToast(null), 5000);
+      if (!ok) {
+        setGlobalError(
+          `Failed saving ${unit.unit_name} readings to Supabase. Your edits are preserved — check the error alert and retry.`
+        );
+        return;
+      }
+
+      updateDraft(unit, { isDirty: false, errorMsg: null }, false);
+      setDrafts((prev) => ({
+        ...prev,
+        [unit.unit_id]: {
+          ...(prev[unit.unit_id] || draft),
+          isDirty: false,
+          errorMsg: null,
+        },
+      }));
+      setSavedToast(
+        `Saved ${unit.unit_name} for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
+          rec.eb_bill_amount
+        )}, Water: ${formatINR(rec.water_bill_amount)}).`
+      );
+      window.setTimeout(() => setSavedToast(null), 5000);
+    } finally {
+      setIsSavingReadings(false);
+    }
   };
 
   const ctaLabel =
@@ -1402,19 +1444,23 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
                         <button
                           type="button"
-                          onClick={handleSaveAll}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                          disabled={isSavingReadings}
+                          onClick={() => void handleSaveAll()}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-60"
                         >
                           <Gauge className="w-4 h-4 text-[#489E44]" />
-                          <span>{ctaLabel}</span>
+                          <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleSaveSingleUnit(unit)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-5 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap"
+                          disabled={isSavingReadings}
+                          onClick={() => void handleSaveSingleUnit(unit)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-5 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap disabled:opacity-60"
                         >
                           <Check className="w-4 h-4" />
-                          <span>Save {unit.unit_name}</span>
+                          <span>
+                            {isSavingReadings ? 'Saving...' : `Save ${unit.unit_name}`}
+                          </span>
                         </button>
                       </div>
                     )}
@@ -1982,12 +2028,12 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           <div className="max-w-md mx-auto bg-white/95 backdrop-blur-md border-t border-gray-200 px-4 py-2.5 shadow-sm">
             <button
               type="button"
-              disabled={filteredUnits.length === 0}
-              onClick={handleSaveAll}
+              disabled={filteredUnits.length === 0 || isSavingReadings}
+              onClick={() => void handleSaveAll()}
               className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-5 py-3 text-sm font-semibold text-white hover:bg-[#3E8E41] disabled:bg-gray-300 disabled:text-gray-500 cursor-pointer disabled:cursor-not-allowed shadow-xs active:scale-[0.99] transition-transform"
             >
               <Gauge className="w-4 h-4" />
-              <span>{ctaLabel}</span>
+              <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
             </button>
           </div>
         </div>

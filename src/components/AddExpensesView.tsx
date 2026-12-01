@@ -36,7 +36,9 @@ interface AddExpensesViewProps {
   ownerWhatsappPhone: string;
   onBack: () => void;
   onChangeBillingMonth: (month: string) => void;
-  onSaveExpensesBatch: (newExpenses: ExpenseRecord[]) => void;
+  onSaveExpensesBatch: (
+    newExpenses: ExpenseRecord[]
+  ) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
   senderSignature?: string;
 }
@@ -91,6 +93,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
   });
 
   const [rows, setRows] = useState<DraftExpenseRow[]>([createEmptyRow()]);
+  const [isSavingBatch, setIsSavingBatch] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
@@ -145,7 +148,7 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
     [rows]
   );
 
-  const handleSaveBatch = (e: React.FormEvent) => {
+  const handleSaveBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
     setSavedBanner(null);
@@ -186,13 +189,24 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
       created_by: createdBy,
     }));
 
-    onSaveExpensesBatch(newRecords);
-    setRows([createEmptyRow()]);
-    setSavedBanner(
-      `Saved ${newRecords.length} expense${newRecords.length === 1 ? '' : 's'} totaling ${formatINR(
-        newRecords.reduce((s, r) => s + r.amount, 0)
-      )} for ${houseName} to Supabase.`
-    );
+    setIsSavingBatch(true);
+    try {
+      const ok = await onSaveExpensesBatch(newRecords);
+      if (ok === false) {
+        setFormError(
+          'Failed saving expenses to Supabase. Your items are preserved — check the error alert and try again.'
+        );
+        return;
+      }
+      setRows([createEmptyRow()]);
+      setSavedBanner(
+        `Saved ${newRecords.length} expense${newRecords.length === 1 ? '' : 's'} totaling ${formatINR(
+          newRecords.reduce((s, r) => s + r.amount, 0)
+        )} for ${houseName} to Supabase.`
+      );
+    } finally {
+      setIsSavingBatch(false);
+    }
   };
 
   // Monthly P&L Summary Report computed live (includes saved expenses for selectedMonth)
@@ -492,10 +506,11 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
 
             <button
               type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] hover:bg-[#3E8E41] px-4 py-3 text-xs font-bold text-white shadow-sm transition-colors cursor-pointer min-h-[48px]"
+              disabled={isSavingBatch}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] hover:bg-[#3E8E41] px-4 py-3 text-xs font-bold text-white shadow-sm transition-colors cursor-pointer min-h-[48px] disabled:opacity-60"
             >
               <Check className="w-4 h-4" />
-              <span>Save Expenses</span>
+              <span>{isSavingBatch ? 'Saving...' : 'Save Expenses'}</span>
             </button>
           </div>
         </form>

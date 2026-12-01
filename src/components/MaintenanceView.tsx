@@ -32,7 +32,10 @@ interface MaintenanceViewProps {
   initialPropertyId?: string | null;
   onBack: () => void;
   onChangeBillingMonth: (month: string) => void;
-  onSaveHouseMaintenanceBill: (bill: HouseMaintenanceBill, isEdit: boolean) => void;
+  onSaveHouseMaintenanceBill: (
+    bill: HouseMaintenanceBill,
+    isEdit: boolean
+  ) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
 }
 
@@ -61,6 +64,8 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   const [isScanningOcr, setIsScanningOcr] = useState(false);
   const [ocrMessage, setOcrMessage] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
+  const [isSavingBill, setIsSavingBill] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -206,9 +211,11 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     setNewChargeAmount('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isReadOnly || !selectedPropertyId) return;
+    setSaveError(null);
+    setSavedToast(null);
 
     const bill: HouseMaintenanceBill = {
       id:
@@ -223,15 +230,26 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
       updated_at: new Date().toISOString(),
     };
 
-    onSaveHouseMaintenanceBill(bill, Boolean(existingBill));
-    setSavedToast(
-      `${existingBill ? 'Updated' : 'Created'} House Maintenance bill for ${
-        activeProperty?.property_name || selectedPropertyId
-      } (${formatBillingMonthLabel(billingMonth)} — ${formatINR(
-        totalHouseMaintenance
-      )}).`
-    );
-    setTimeout(() => setSavedToast(null), 4000);
+    setIsSavingBill(true);
+    try {
+      const ok = await onSaveHouseMaintenanceBill(bill, Boolean(existingBill));
+      if (ok === false) {
+        setSaveError(
+          'Failed saving building maintenance bill to Supabase. Check the error banner and ensure at least one unit exists under this house.'
+        );
+        return;
+      }
+      setSavedToast(
+        `${existingBill ? 'Updated' : 'Created'} House Maintenance bill for ${
+          activeProperty?.property_name || selectedPropertyId
+        } (${formatBillingMonthLabel(billingMonth)} — ${formatINR(
+          totalHouseMaintenance
+        )}).`
+      );
+      setTimeout(() => setSavedToast(null), 4000);
+    } finally {
+      setIsSavingBill(false);
+    }
   };
 
   const monthBills = useMemo(
@@ -539,6 +557,13 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             )}
           </div>
 
+          {saveError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{safeUiText(saveError)}</span>
+            </div>
+          )}
+
           {savedToast && (
             <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
               <Check className="w-4 h-4 text-[#489E44] shrink-0" />
@@ -564,11 +589,16 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
           {!isReadOnly && (
             <button
               type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-5 py-3 text-sm font-semibold text-white hover:bg-[#3E8E41] cursor-pointer shadow-xs"
+              disabled={isSavingBill}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[#489E44] px-5 py-3 text-sm font-semibold text-white hover:bg-[#3E8E41] cursor-pointer shadow-xs disabled:opacity-60"
             >
               <Wrench className="w-4 h-4" />
               <span>
-                {existingBill ? 'Update House Bill' : 'Save Building Maint Bill'}
+                {isSavingBill
+                  ? 'Saving...'
+                  : existingBill
+                    ? 'Update House Bill'
+                    : 'Save Building Maint Bill'}
               </span>
             </button>
           )}

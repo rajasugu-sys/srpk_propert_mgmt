@@ -75,8 +75,8 @@ interface InvoicesViewProps {
   onBack: () => void;
   onChangeSelectedPropertyId: (propertyId: string) => void;
   onChangeBillingMonth: (month: string) => void;
-  onCreateInvoice: (invoice: InvoiceRecord) => void;
-  onUpdateInvoice: (invoice: InvoiceRecord) => void;
+  onCreateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
+  onUpdateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
   senderSignature?: string;
 }
@@ -166,6 +166,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     }
   };
 
+  const [isGenerating, setIsGenerating] = useState(false);
   const [genWarning, setGenWarning] = useState<string | null>(null);
   const [genSuccess, setGenSuccess] = useState<string | null>(null);
 
@@ -186,6 +187,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [editEbCollectionMode, setEditEbCollectionMode] =
     useState<EbCollectionMode>('Unpaid');
   const [editEbPaidDate, setEditEbPaidDate] = useState<string>('');
+  const [isSavingStatus, setIsSavingStatus] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
   const scopedUnits = useMemo(
@@ -374,7 +376,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     return { invoice };
   };
 
-  const handleGenerateSingle = () => {
+  const handleGenerateSingle = async () => {
+    if (isGenerating) return;
     setGenWarning(null);
     setGenSuccess(null);
 
@@ -412,52 +415,78 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       return;
     }
     if (result.invoice) {
-      onCreateInvoice(result.invoice);
-      setGenSuccess(
-        `Generated invoice ${result.invoice.id} for ${result.invoice.property_name} · ${targetUnit.unit_name} (${formatINR(
-          result.invoice.total_payable_to_owner
-        )} payable to owner${
-          result.invoice.carried_forward_balance > 0
-            ? `, incl. ${formatINR(result.invoice.carried_forward_balance)} arrears`
-            : ''
-        }).`
-      );
+      setIsGenerating(true);
+      try {
+        const ok = await onCreateInvoice(result.invoice);
+        if (ok === false) {
+          setGenWarning(
+            `Failed saving invoice ${result.invoice.id} to Supabase. Check the error banner and try again.`
+          );
+          return;
+        }
+        setGenSuccess(
+          `Generated invoice ${result.invoice.id} for ${result.invoice.property_name} · ${targetUnit.unit_name} (${formatINR(
+            result.invoice.total_payable_to_owner
+          )} payable to owner${
+            result.invoice.carried_forward_balance > 0
+              ? `, incl. ${formatINR(result.invoice.carried_forward_balance)} arrears`
+              : ''
+          }).`
+        );
+      } finally {
+        setIsGenerating(false);
+      }
     }
   };
 
-  const handleGenerateAllMissing = () => {
+  const handleGenerateAllMissing = async () => {
+    if (isGenerating) return;
     setGenWarning(null);
     setGenSuccess(null);
     let createdCount = 0;
     let skippedCount = 0;
+    let failedCount = 0;
 
     const targetPool =
       unitFilter !== 'ALL'
         ? occupiedUnits.filter((u) => u.unit_id === unitFilter)
         : occupiedUnits;
 
-    targetPool.forEach((unit) => {
-      const res = buildInvoiceForUnit(unit);
-      if (res.invoice) {
-        onCreateInvoice(res.invoice);
-        createdCount++;
-      } else {
-        skippedCount++;
+    setIsGenerating(true);
+    try {
+      for (const unit of targetPool) {
+        const res = buildInvoiceForUnit(unit);
+        if (res.invoice) {
+          const ok = await onCreateInvoice(res.invoice);
+          if (ok === false) {
+            failedCount++;
+          } else {
+            createdCount++;
+          }
+        } else {
+          skippedCount++;
+        }
       }
-    });
 
-    if (createdCount === 0 && skippedCount > 0) {
-      setGenWarning(
-        `All ${skippedCount} occupied unit(s) already have invoices for ${formatBillingMonthLabel(
-          billingMonth
-        )}. Duplicate creation prevented.`
-      );
-    } else {
-      setGenSuccess(
-        `Generated ${createdCount} new invoice(s) for ${formatBillingMonthLabel(
-          billingMonth
-        )}${skippedCount > 0 ? ` (${skippedCount} existing skipped to prevent duplicates)` : ''}.`
-      );
+      if (failedCount > 0) {
+        setGenWarning(
+          `Saved ${createdCount} invoice(s), but ${failedCount} failed writing to Supabase. Check the error banner and retry.`
+        );
+      } else if (createdCount === 0 && skippedCount > 0) {
+        setGenWarning(
+          `All ${skippedCount} occupied unit(s) already have invoices for ${formatBillingMonthLabel(
+            billingMonth
+          )}. Duplicate creation prevented.`
+        );
+      } else {
+        setGenSuccess(
+          `Generated ${createdCount} new invoice(s) for ${formatBillingMonthLabel(
+            billingMonth
+          )}${skippedCount > 0 ? ` (${skippedCount} existing skipped to prevent duplicates)` : ''}.`
+        );
+      }
+    } finally {
+      setIsGenerating(false);
     }
   };
 
@@ -507,7 +536,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     );
   }, [editingInvoice, editingBreakdown, editEbCollectionMode]);
 
-  const handleSaveStatusUpdate = (e: React.FormEvent) => {
+  const handleSaveStatusUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingInvoice || editingInvoice.is_locked) return;
     setEditError(null);
@@ -569,8 +598,19 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       closed_at: nextLocked ? todayIso : null,
     };
 
-    onUpdateInvoice(updated);
-    setEditingInvoiceId(null);
+    setIsSavingStatus(true);
+    try {
+      const ok = await onUpdateInvoice(updated);
+      if (ok === false) {
+        setEditError(
+          'Failed saving invoice status in Supabase. Check the error banner and retry.'
+        );
+        return;
+      }
+      setEditingInvoiceId(null);
+    } finally {
+      setIsSavingStatus(false);
+    }
   };
 
   const filteredInvoices = useMemo(() => {
@@ -911,27 +951,31 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={handleGenerateSingle}
-                    disabled={occupiedUnits.length === 0}
+                    onClick={() => void handleGenerateSingle()}
+                    disabled={occupiedUnits.length === 0 || isGenerating}
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">
-                      {unitFilter !== 'ALL'
-                        ? `Generate (${
-                            units.find((u) => u.unit_id === unitFilter)?.unit_name || 'Unit'
-                          })`
-                        : 'Generate Unit Bill'}
+                      {isGenerating
+                        ? 'Saving...'
+                        : unitFilter !== 'ALL'
+                          ? `Generate (${
+                              units.find((u) => u.unit_id === unitFilter)?.unit_name || 'Unit'
+                            })`
+                          : 'Generate Unit Bill'}
                     </span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={handleGenerateAllMissing}
-                    disabled={occupiedUnits.length === 0}
+                    onClick={() => void handleGenerateAllMissing()}
+                    disabled={occupiedUnits.length === 0 || isGenerating}
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                   >
-                    <span className="truncate">Generate All Missing</span>
+                    <span className="truncate">
+                      {isGenerating ? 'Generating...' : 'Generate All Missing'}
+                    </span>
                   </button>
                 </div>
               )}
@@ -1800,17 +1844,19 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isSavingStatus}
                   onClick={() => setEditingInvoiceId(null)}
-                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px]"
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px] disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px]"
+                  disabled={isSavingStatus}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px] disabled:opacity-60"
                 >
                   <Check className="w-4 h-4" />
-                  <span>Save Status</span>
+                  <span>{isSavingStatus ? 'Saving...' : 'Save Status'}</span>
                 </button>
               </div>
             </form>

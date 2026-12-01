@@ -41,11 +41,11 @@ interface SettingsModalProps {
   isPulling: boolean;
   pullFeedback: string | null;
   onClose: () => void;
-  onSaveSettings: (next: AppSettings) => void;
+  onSaveSettings: (next: AppSettings) => Promise<boolean> | boolean | void;
   onChangeAutoLockTimer?: (mode: AutoLockTimerMode) => void;
-  onRefreshFromSupabase: () => void;
+  onRefreshFromSupabase: () => Promise<void> | void;
   onOpenInstallModal: () => void;
-  onSeedSampleData?: () => void;
+  onSeedSampleData?: () => Promise<boolean> | Promise<void> | void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -77,6 +77,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [masterPinBusy, setMasterPinBusy] = useState(false);
   const [masterPinStatus, setMasterPinStatus] = useState<string | null>(null);
 
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
 
@@ -176,20 +177,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onChangeAutoLockTimer?.(mode);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setAccessError(null);
+    setSavedNotice(null);
     saveAutoLockTimerMode(autoLockTimer);
 
-    onSaveSettings({
-      ...settings,
-      merchant_name: merchantName.trim() || settings.merchant_name,
-      owner_whatsapp_phone: ownerPhone.trim() || settings.owner_whatsapp_phone,
-      auto_lock_timer: autoLockTimer,
-      master_admin_pin: masterPin || settings.master_admin_pin,
-    });
-    setSavedNotice('Settings saved to Supabase.');
-    setTimeout(() => setSavedNotice(null), 3000);
+    setIsSavingSettings(true);
+    try {
+      const ok = await onSaveSettings({
+        ...settings,
+        merchant_name: merchantName.trim() || settings.merchant_name,
+        owner_whatsapp_phone: ownerPhone.trim() || settings.owner_whatsapp_phone,
+        auto_lock_timer: autoLockTimer,
+        master_admin_pin: masterPin || settings.master_admin_pin,
+      });
+      if (ok === false) {
+        setAccessError('Failed saving settings to Supabase. Please retry.');
+        return;
+      }
+      setSavedNotice('Settings saved to Supabase.');
+      setTimeout(() => setSavedNotice(null), 3000);
+    } finally {
+      setIsSavingSettings(false);
+    }
   };
 
   return (
@@ -517,7 +528,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {pullFeedback && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-[#3E8E41] break-words">
+              <div
+                className={`rounded-xl border px-3.5 py-2 text-xs font-semibold break-words ${
+                  syncStatus === 'Offline/Error'
+                    ? 'border-rose-200 bg-rose-50 text-rose-800'
+                    : 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
+                }`}
+              >
                 {safeUiText(pullFeedback)}
               </div>
             )}
@@ -525,10 +542,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex justify-end pt-1">
               <button
                 type="submit"
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[42px]"
+                disabled={isSavingSettings}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[42px] disabled:opacity-60"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>Save Settings</span>
+                <span>{isSavingSettings ? 'Saving...' : 'Save Settings'}</span>
               </button>
             </div>
           </form>

@@ -64,15 +64,15 @@ interface TenantLifecycleViewProps {
   onCompleteOnboarding: (payload: {
     tenant: TenantRecord;
     unitUpdate: Unit;
-  }) => void;
-  onUpdateTenant: (tenant: TenantRecord) => void;
+  }) => Promise<boolean> | boolean | void;
+  onUpdateTenant: (tenant: TenantRecord) => Promise<boolean> | boolean | void;
   onCompleteMoveOut: (payload: {
     tenantId: string;
     unitId: string;
     move_out_date: string;
     deductions: DeductionRow[];
     final_refundable_amount: number;
-  }) => void;
+  }) => Promise<boolean> | boolean | void;
   authToken?: string;
   isReadOnly?: boolean;
   senderSignature?: string;
@@ -159,6 +159,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     null
   );
   const [agreementUploading, setAgreementUploading] = useState(false);
+  const [isSavingOnboard, setIsSavingOnboard] = useState(false);
   const [onboardError, setOnboardError] = useState<string | null>(null);
 
   // Move-Out Settlement State
@@ -167,6 +168,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [deductions, setDeductions] = useState<DeductionRow[]>([]);
   const [deductReason, setDeductReason] = useState('');
   const [deductAmount, setDeductAmount] = useState('');
+  const [isSavingMoveOut, setIsSavingMoveOut] = useState(false);
+  const [moveOutError, setMoveOutError] = useState<string | null>(null);
 
   // Edit Tenant Profile & Rates State
   const [editingTenant, setEditingTenant] = useState<TenantRecord | null>(null);
@@ -181,6 +184,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [editLeaseDeposit, setEditLeaseDeposit] = useState('0');
   const [editWaterCharge, setEditWaterCharge] = useState('0');
   const [editAgreement, setEditAgreement] = useState<TenantAgreementFile | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
   // Agreement Document Preview Modal State
@@ -280,6 +284,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setDeductions(initialDeductions);
     setDeductReason('');
     setDeductAmount('');
+    setMoveOutError(null);
   };
 
   useEffect(() => {
@@ -529,9 +534,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     }
   };
 
-  const handleCompleteOnboarding = (e: React.FormEvent) => {
+  const handleCompleteOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUnitForOnboard) return;
+    setOnboardError(null);
 
     const rate = Number(waterCharge);
     if (!Number.isFinite(rate) || rate < 0) {
@@ -582,11 +588,22 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       last_water_reading_2: r2,
     };
 
-    onCompleteOnboarding({
-      tenant: newTenant,
-      unitUpdate,
-    });
-    setShowOnboard(false);
+    setIsSavingOnboard(true);
+    try {
+      const ok = await onCompleteOnboarding({
+        tenant: newTenant,
+        unitUpdate,
+      });
+      if (ok === false) {
+        setOnboardError(
+          'Failed saving tenant onboarding to Supabase. Check the error banner and try again.'
+        );
+        return;
+      }
+      setShowOnboard(false);
+    } finally {
+      setIsSavingOnboard(false);
+    }
   };
 
   const handleAddDeduction = () => {
@@ -619,7 +636,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setEditError(null);
   };
 
-  const handleSaveTenantEdit = (e: React.FormEvent) => {
+  const handleSaveTenantEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTenant) return;
     setEditError(null);
@@ -672,20 +689,43 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       agreement_url: editAgreement?.server_url || editingTenant.agreement_url || '',
     };
 
-    onUpdateTenant(updated);
-    setEditingTenant(null);
+    setIsSavingEdit(true);
+    try {
+      const ok = await onUpdateTenant(updated);
+      if (ok === false) {
+        setEditError(
+          'Failed updating tenant in Supabase. Check the error banner and try again.'
+        );
+        return;
+      }
+      setEditingTenant(null);
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
-  const handleConfirmMoveOut = () => {
+  const handleConfirmMoveOut = async () => {
     if (!moveOutTenant) return;
-    onCompleteMoveOut({
-      tenantId: moveOutTenant.id,
-      unitId: moveOutTenant.unit_id,
-      move_out_date: moveOutDate,
-      deductions,
-      final_refundable_amount: finalRefundableAmount,
-    });
-    setMoveOutTenantId(null);
+    setMoveOutError(null);
+    setIsSavingMoveOut(true);
+    try {
+      const ok = await onCompleteMoveOut({
+        tenantId: moveOutTenant.id,
+        unitId: moveOutTenant.unit_id,
+        move_out_date: moveOutDate,
+        deductions,
+        final_refundable_amount: finalRefundableAmount,
+      });
+      if (ok === false) {
+        setMoveOutError(
+          'Failed saving move-out settlement in Supabase. Please retry.'
+        );
+        return;
+      }
+      setMoveOutTenantId(null);
+    } finally {
+      setIsSavingMoveOut(false);
+    }
   };
 
   const previewFileSrc =
@@ -1757,10 +1797,13 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                 ) : (
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
+                    disabled={isSavingOnboard}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer disabled:opacity-60"
                   >
                     <Check className="w-4 h-4" />
-                    <span>Complete Onboarding</span>
+                    <span>
+                      {isSavingOnboard ? 'Saving...' : 'Complete Onboarding'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -1897,20 +1940,28 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
               </div>
             </div>
 
+            {moveOutError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                {safeUiText(moveOutError)}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={isSavingMoveOut}
                 onClick={() => setMoveOutTenantId(null)}
-                className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer"
+                className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleConfirmMoveOut}
-                className="rounded-xl bg-[#489E44] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
+                disabled={isSavingMoveOut}
+                onClick={() => void handleConfirmMoveOut()}
+                className="rounded-xl bg-[#489E44] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer disabled:opacity-60"
               >
-                Confirm &amp; Mark VACANT
+                {isSavingMoveOut ? 'Saving...' : 'Confirm & Mark VACANT'}
               </button>
             </div>
           </div>
@@ -2131,17 +2182,19 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isSavingEdit}
                   onClick={() => setEditingTenant(null)}
-                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer"
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
+                  disabled={isSavingEdit}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer disabled:opacity-60"
                 >
                   <Check className="w-4 h-4" />
-                  <span>Save Changes</span>
+                  <span>{isSavingEdit ? 'Saving...' : 'Save Changes'}</span>
                 </button>
               </div>
             </form>

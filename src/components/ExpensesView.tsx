@@ -52,8 +52,8 @@ interface ExpensesViewProps {
   onBack: () => void;
   onChangeBillingMonth: (month: string) => void;
   onOpenAddExpenses: () => void;
-  onUpdateExpense: (expense: ExpenseRecord) => void;
-  onDeleteExpense: (expenseId: string) => void;
+  onUpdateExpense: (expense: ExpenseRecord) => Promise<boolean> | boolean | void;
+  onDeleteExpense: (expenseId: string) => Promise<boolean> | boolean | void;
   isReadOnly?: boolean;
   senderSignature?: string;
 }
@@ -136,6 +136,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   };
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [showShareModal, setShowShareModal] = useState<boolean>(false);
   const [copiedReport, setCopiedReport] = useState<boolean>(false);
 
@@ -146,6 +147,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [editCategory, setEditCategory] = useState<ExpenseCategory>('Plumbing / Repairs');
   const [editDescription, setEditDescription] = useState<string>('');
   const [editAmount, setEditAmount] = useState<string>('');
+  const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
   const [editError, setEditError] = useState<string | null>(null);
 
   const monthOptions = useMemo(() => {
@@ -271,7 +273,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setEditError(null);
   };
 
-  const handleSaveEdit = (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingExpense) return;
     setEditError(null);
@@ -291,18 +293,26 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     const nextDate = editDate || editingExpense.date;
     const nextMonth = nextDate.length >= 7 ? nextDate.slice(0, 7) : editingExpense.month;
 
-    onUpdateExpense({
-      ...editingExpense,
-      house_id: chosenHouse ? chosenHouse.property_id : 'OTHER',
-      house_name: chosenHouse ? chosenHouse.property_name : 'General / Other',
-      date: nextDate,
-      month: nextMonth,
-      category: editCategory,
-      description: desc,
-      amount: Math.round(amt),
-    });
-
-    setEditingExpense(null);
+    setIsSavingEdit(true);
+    try {
+      const ok = await onUpdateExpense({
+        ...editingExpense,
+        house_id: chosenHouse ? chosenHouse.property_id : 'OTHER',
+        house_name: chosenHouse ? chosenHouse.property_name : 'General / Other',
+        date: nextDate,
+        month: nextMonth,
+        category: editCategory,
+        description: desc,
+        amount: Math.round(amt),
+      });
+      if (ok === false) {
+        setEditError('Failed updating expense in Supabase. Please retry.');
+        return;
+      }
+      setEditingExpense(null);
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const handleCopyReport = async () => {
@@ -884,13 +894,21 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  onDeleteExpense(exp.id);
-                                  setConfirmDeleteId(null);
+                                disabled={deletingId === exp.id}
+                                onClick={async () => {
+                                  setDeletingId(exp.id);
+                                  try {
+                                    const ok = await onDeleteExpense(exp.id);
+                                    if (ok !== false) {
+                                      setConfirmDeleteId(null);
+                                    }
+                                  } finally {
+                                    setDeletingId(null);
+                                  }
                                 }}
-                                className="rounded-lg bg-rose-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-700 cursor-pointer"
+                                className="rounded-lg bg-rose-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-700 cursor-pointer disabled:opacity-60"
                               >
-                                Confirm
+                                {deletingId === exp.id ? 'Deleting...' : 'Confirm'}
                               </button>
                             </div>
                           ) : (
@@ -1042,13 +1060,21 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            onDeleteExpense(exp.id);
-                            setConfirmDeleteId(null);
+                          disabled={deletingId === exp.id}
+                          onClick={async () => {
+                            setDeletingId(exp.id);
+                            try {
+                              const ok = await onDeleteExpense(exp.id);
+                              if (ok !== false) {
+                                setConfirmDeleteId(null);
+                              }
+                            } finally {
+                              setDeletingId(null);
+                            }
                           }}
-                          className="rounded-lg bg-rose-600 px-2.5 py-1 font-bold text-white hover:bg-rose-700 cursor-pointer"
+                          className="rounded-lg bg-rose-600 px-2.5 py-1 font-bold text-white hover:bg-rose-700 cursor-pointer disabled:opacity-60"
                         >
-                          Delete
+                          {deletingId === exp.id ? 'Deleting...' : 'Delete'}
                         </button>
                       </div>
                     </div>
@@ -1166,17 +1192,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isSavingEdit}
                   onClick={() => setEditingExpense(null)}
-                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px]"
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer min-h-[40px] disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px]"
+                  disabled={isSavingEdit}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[40px] disabled:opacity-60"
                 >
                   <Check className="w-4 h-4" />
-                  <span>Save Changes</span>
+                  <span>{isSavingEdit ? 'Saving...' : 'Save Changes'}</span>
                 </button>
               </div>
             </form>

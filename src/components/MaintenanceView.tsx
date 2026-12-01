@@ -128,7 +128,10 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   }, [commonEbAmount, additionalCharges]);
 
   const houseUnitCount = useMemo(
-    () => units.filter((u) => u.property_id === selectedPropertyId).length,
+    () =>
+      units.filter(
+        (u) => u.property_id === selectedPropertyId && u.status === 'OCCUPIED'
+      ).length,
     [units, selectedPropertyId]
   );
 
@@ -578,7 +581,8 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                 Equal Per-Unit Share
               </div>
               <div className="text-[11px] text-gray-600 font-mono mt-0.5">
-                {formatINR(totalHouseMaintenance)} ÷ {houseUnitCount} units
+                {formatINR(totalHouseMaintenance)} ÷ {houseUnitCount} occupied unit
+                {houseUnitCount === 1 ? '' : 's'}
               </div>
             </div>
             <div className="text-lg font-extrabold text-[#3E8E41] font-mono">
@@ -637,7 +641,9 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                     {monthBills.map((bill) => {
                       const prop = properties.find((p) => p.property_id === bill.property_id);
                       const unitCount = units.filter(
-                        (u) => u.property_id === bill.property_id
+                        (u) =>
+                          u.property_id === bill.property_id &&
+                          u.status === 'OCCUPIED'
                       ).length;
                       const extraTotal = bill.additional_charges.reduce(
                         (sum, item) => sum + (Number(item.charge_amount) || 0),
@@ -672,7 +678,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                             {formatINR(bill.total_house_maintenance)}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-bold text-[#3E8E41] whitespace-nowrap">
-                            {formatINR(unitShare)}/u ({unitCount})
+                            {formatINR(unitShare)}/u ({unitCount} occ)
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <button
@@ -700,7 +706,9 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                 monthBills.map((bill) => {
                   const prop = properties.find((p) => p.property_id === bill.property_id);
                   const unitCount = units.filter(
-                    (u) => u.property_id === bill.property_id
+                    (u) =>
+                      u.property_id === bill.property_id &&
+                      u.status === 'OCCUPIED'
                   ).length;
                   const unitShare =
                     unitCount > 0
@@ -724,7 +732,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                             {prop?.property_name || bill.property_id}
                           </div>
                           <div className="text-[11px] text-gray-500 font-mono mt-0.5">
-                            {formatINR(unitShare)}/unit ({unitCount} units)
+                            {formatINR(unitShare)}/unit ({unitCount} occupied)
                           </div>
                         </div>
                       </div>

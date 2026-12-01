@@ -13,7 +13,10 @@ export interface PropertyHouse {
   property_name: string;
   address: string;
   total_floors: number;
+  floors?: string[];
   common_eb_rr_number: string;
+  water_rr_number?: string;
+  water_rr_number2?: string;
   utility_provider: UtilityProvider;
 }
 
@@ -21,6 +24,7 @@ export interface Unit {
   unit_id: string;
   property_id: string;
   unit_name: string;
+  default_unit_name?: string;
   unit_type: string; // e.g., 2BHK, 1BHK, 1RK, 3BHK
   floor: string; // e.g., Ground Floor, 1st Floor, 2nd Floor, 3rd Floor
   eb_rr_number: string;

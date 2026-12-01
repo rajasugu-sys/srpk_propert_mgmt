@@ -35,7 +35,10 @@ import {
   formatINR,
   formatTenureReminderWhatsApp,
   getTenureRemainingInfo,
+  getUnitOriginalName,
+  monthsToYearsInput,
   normalizeWhatsAppDigits,
+  yearsToMonths,
 } from '../utils/billingEngine';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
@@ -141,9 +144,9 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [whatsappPhone, setWhatsappPhone] = useState('+91');
   const [email, setEmail] = useState('');
   const [moveInDate, setMoveInDate] = useState(new Date().toISOString().slice(0, 10));
-  const [tenureMonths, setTenureMonths] = useState('11');
+  const [tenureYears, setTenureYears] = useState('1');
   const [leaseEndDate, setLeaseEndDate] = useState(
-    calculateLeaseEndDate(new Date().toISOString().slice(0, 10), 11)
+    calculateLeaseEndDate(new Date().toISOString().slice(0, 10), yearsToMonths(1))
   );
 
   const [leaseType, setLeaseType] = useState<LeaseType>('Rental');
@@ -176,7 +179,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [editFullName, setEditFullName] = useState('');
   const [editWhatsapp, setEditWhatsapp] = useState('');
   const [editEmail, setEditEmail] = useState('');
-  const [editTenureMonths, setEditTenureMonths] = useState('11');
+  const [editTenureYears, setEditTenureYears] = useState('1');
   const [editLeaseEndDate, setEditLeaseEndDate] = useState('');
   const [editMaintCharge, setEditMaintCharge] = useState('0');
   const [editMonthlyRent, setEditMonthlyRent] = useState('0');
@@ -230,19 +233,11 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setWhatsappPhone('+91');
     setEmail('');
     setMoveInDate(todayStr);
-    setTenureMonths('11');
-    setLeaseEndDate(calculateLeaseEndDate(todayStr, 11));
+    setTenureYears('1');
+    setLeaseEndDate(calculateLeaseEndDate(todayStr, yearsToMonths(1)));
     setLeaseType('Rental');
-    setMonthlyRent(
-      targetUnit?.base_rent && targetUnit.base_rent > 0
-        ? String(targetUnit.base_rent)
-        : '25000'
-    );
-    setSecurityDeposit(
-      targetUnit?.security_deposit && targetUnit.security_deposit > 0
-        ? String(targetUnit.security_deposit)
-        : '100000'
-    );
+    setMonthlyRent('25000');
+    setSecurityDeposit('100000');
     setLeaseDeposit('1200000');
     setMonthlyMaintCharge('1000');
     setWaterCharge('45.00');
@@ -446,14 +441,6 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setAssignedUnitId(firstVacant?.unit_id || '');
     setInitWater1(String(firstVacant?.last_water_reading_1 || 0));
     setInitWater2(String(firstVacant?.last_water_reading_2 || 0));
-    if (leaseType === 'Rental' && firstVacant) {
-      if (firstVacant.base_rent && firstVacant.base_rent > 0) {
-        setMonthlyRent(String(firstVacant.base_rent));
-      }
-      if (firstVacant.security_deposit && firstVacant.security_deposit > 0) {
-        setSecurityDeposit(String(firstVacant.security_deposit));
-      }
-    }
   };
 
   const handleAgreementSelect = async (
@@ -510,9 +497,9 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
     if (step === 2) {
       const maintVal = Number(monthlyMaintCharge);
-      const tenureVal = Number(tenureMonths);
-      if (!Number.isFinite(tenureVal) || tenureVal < 1) {
-        setOnboardError('Enter a valid Tenure duration in months (at least 1).');
+      const tenureYearsVal = Number(tenureYears);
+      if (!Number.isFinite(tenureYearsVal) || tenureYearsVal <= 0) {
+        setOnboardError('Enter a valid Lease Tenure in years (greater than 0).');
         return;
       }
       if (!Number.isFinite(maintVal) || maintVal < 0) {
@@ -552,7 +539,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     const finalSecurityDeposit = leaseType === 'Lease' ? 0 : Number(securityDeposit) || 0;
     const finalLeaseDeposit = leaseType === 'Lease' ? Number(leaseDeposit) || 0 : 0;
     const finalMaintCharge = Math.max(0, Number(monthlyMaintCharge) || 0);
-    const finalTenure = Math.max(1, Math.round(Number(tenureMonths) || 11));
+    const finalTenure = yearsToMonths(Number(tenureYears) || 1);
     const finalEndDate =
       leaseEndDate || calculateLeaseEndDate(moveInDate, finalTenure);
 
@@ -622,10 +609,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setEditFullName(tenant.full_name);
     setEditWhatsapp(tenant.whatsapp_phone);
     setEditEmail(tenant.email || '');
-    setEditTenureMonths(String(tenant.tenure_months || 11));
+    setEditTenureYears(monthsToYearsInput(tenant.tenure_months || 12));
     setEditLeaseEndDate(
       tenant.lease_end_date ||
-        calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 11)
+        calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 12)
     );
     setEditMaintCharge(String(tenant.monthly_maintenance_charge));
     setEditMonthlyRent(String(tenant.monthly_rent));
@@ -652,7 +639,12 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
     const maint = Number(editMaintCharge);
     const rate = Number(editWaterCharge);
-    const tenure = Math.max(1, Math.round(Number(editTenureMonths) || 11));
+    const yearsVal = Number(editTenureYears);
+    if (!Number.isFinite(yearsVal) || yearsVal <= 0) {
+      setEditError('Enter a valid Lease Tenure in years (greater than 0).');
+      return;
+    }
+    const tenure = yearsToMonths(yearsVal);
     if (!Number.isFinite(maint) || maint < 0) {
       setEditError('Enter a valid Monthly Cleaning Fee (0 or more).');
       return;
@@ -1079,7 +1071,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                           </div>
                           <div className="text-[10px] text-slate-500">
                             {tenant.is_active
-                              ? `${tenant.tenure_months}m · ${tenureInfo.label}`
+                              ? `${monthsToYearsInput(tenant.tenure_months)} yr (${tenant.tenure_months}m) · ${tenureInfo.label}`
                               : `Moved out ${tenant.move_out_date || '—'}`}
                           </div>
                         </td>
@@ -1486,14 +1478,6 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         if (u) {
                           setInitWater1(String(u.last_water_reading_1 || 0));
                           setInitWater2(String(u.last_water_reading_2 || 0));
-                          if (leaseType === 'Rental') {
-                            if (u.base_rent && u.base_rent > 0) {
-                              setMonthlyRent(String(u.base_rent));
-                            }
-                            if (u.security_deposit && u.security_deposit > 0) {
-                              setSecurityDeposit(String(u.security_deposit));
-                            }
-                          }
                         }
                       }}
                       className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-[#0f172a] min-h-[42px]"
@@ -1503,7 +1487,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                       ) : (
                         wizardVacantUnits.map((u) => (
                           <option key={u.unit_id} value={u.unit_id}>
-                            {u.unit_name} · {u.unit_type} ({u.floor})
+                            {getUnitOriginalName(u)} · {u.unit_type} ({u.floor})
                           </option>
                         ))
                       )}
@@ -1560,7 +1544,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                           const nextDate = e.target.value;
                           setMoveInDate(nextDate);
                           setLeaseEndDate(
-                            calculateLeaseEndDate(nextDate, Number(tenureMonths) || 11)
+                            calculateLeaseEndDate(
+                              nextDate,
+                              yearsToMonths(Number(tenureYears) || 1)
+                            )
                           );
                         }}
                         className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
@@ -1607,18 +1594,21 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                   <div className="grid grid-cols-2 gap-3 rounded-xl bg-gray-50 p-3">
                     <div>
                       <label className="block text-xs font-semibold text-gray-700 mb-1">
-                        Tenure (Months)
+                        Lease Tenure (Years)
                       </label>
                       <input
                         type="number"
-                        min={1}
-                        max={120}
-                        value={tenureMonths}
+                        step="any"
+                        min={0.1}
+                        max={30}
+                        value={tenureYears}
                         onChange={(e) => {
-                          setTenureMonths(e.target.value);
-                          const m = Number(e.target.value);
-                          if (m >= 1) {
-                            setLeaseEndDate(calculateLeaseEndDate(moveInDate, m));
+                          setTenureYears(e.target.value);
+                          const yrs = Number(e.target.value);
+                          if (Number.isFinite(yrs) && yrs > 0) {
+                            setLeaseEndDate(
+                              calculateLeaseEndDate(moveInDate, yearsToMonths(yrs))
+                            );
                           }
                         }}
                         className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-mono font-bold text-[#0f172a]"
@@ -2037,19 +2027,23 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
               <div className="grid grid-cols-2 gap-3 rounded-xl bg-gray-50 p-3">
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Tenure (Months)
+                    Lease Tenure (Years)
                   </label>
                   <input
                     type="number"
-                    min={1}
-                    max={120}
-                    value={editTenureMonths}
+                    step="any"
+                    min={0.1}
+                    max={30}
+                    value={editTenureYears}
                     onChange={(e) => {
-                      setEditTenureMonths(e.target.value);
-                      const m = Number(e.target.value);
-                      if (m >= 1) {
+                      setEditTenureYears(e.target.value);
+                      const yrs = Number(e.target.value);
+                      if (Number.isFinite(yrs) && yrs > 0) {
                         setEditLeaseEndDate(
-                          calculateLeaseEndDate(editingTenant.move_in_date, m)
+                          calculateLeaseEndDate(
+                            editingTenant.move_in_date,
+                            yearsToMonths(yrs)
+                          )
                         );
                       }
                     }}

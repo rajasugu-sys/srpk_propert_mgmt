@@ -81,8 +81,16 @@ export function exportInvoicesSummaryPdf({
     sumEb += b.eb;
     sumCollected += Math.round(inv.amount_paid || 0);
 
+    const hasDistinctUnitName =
+      inv.unit_name &&
+      inv.tenant_name &&
+      inv.unit_name.trim().toLowerCase() !== inv.tenant_name.trim().toLowerCase();
+    const unitAndTenantCell = hasDistinctUnitName
+      ? `${inv.unit_name} (${inv.floor})\n${inv.tenant_name}`
+      : `${inv.tenant_name || inv.unit_name} (${inv.floor})`;
+
     return [
-      `${inv.unit_name} (${inv.floor})\n${inv.tenant_name}`,
+      unitAndTenantCell,
       formatBillingMonthLabel(inv.billing_month),
       formatPdfINR(b.rent),
       formatPdfINR(b.water),

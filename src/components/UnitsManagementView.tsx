@@ -19,7 +19,13 @@ import {
   UnitStatus,
   UtilityProvider,
 } from '../types/estate';
-import { formatINR, getFloorSortRank } from '../utils/billingEngine';
+import {
+  formatFloorLabel,
+  getFloorSortRank,
+  getHouseFloorOptions,
+  getUnitDisplayName,
+  getUnitOriginalName,
+} from '../utils/billingEngine';
 import { buildCanonicalHouseId } from '../services/supabaseData';
 import { safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
@@ -70,6 +76,8 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const [address, setAddress] = useState('');
   const [totalFloors, setTotalFloors] = useState('3');
   const [commonEbRrNumber, setCommonEbRrNumber] = useState('');
+  const [houseWaterRrNumber, setHouseWaterRrNumber] = useState('');
+  const [houseWaterRrNumber2, setHouseWaterRrNumber2] = useState('');
   const [utilityProvider, setUtilityProvider] = useState<UtilityProvider>('BESCOM');
   const [propertyFormError, setPropertyFormError] = useState<string | null>(null);
 
@@ -85,8 +93,6 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const [ebRrNumber, setEbRrNumber] = useState('');
   const [waterRrNumber, setWaterRrNumber] = useState('');
   const [waterRrNumber2, setWaterRrNumber2] = useState('');
-  const [baseRent, setBaseRent] = useState('0');
-  const [securityDeposit, setSecurityDeposit] = useState('0');
   const [status, setStatus] = useState<UnitStatus>('VACANT');
   const [unitFormError, setUnitFormError] = useState<string | null>(null);
 
@@ -109,6 +115,16 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     [properties, selectedPropertyId]
   );
 
+  const selectedParentHouse = useMemo(
+    () => properties.find((p) => p.property_id === parentPropertyId) || null,
+    [properties, parentPropertyId]
+  );
+
+  const availableFloorsForSelectedHouse = useMemo(
+    () => getHouseFloorOptions(selectedParentHouse, editingUnitId ? floor : undefined),
+    [selectedParentHouse, editingUnitId, floor]
+  );
+
   // Property Modal Handlers
   const openAddPropertyModal = () => {
     setEditingPropertyId(null);
@@ -116,6 +132,8 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setAddress('');
     setTotalFloors('3');
     setCommonEbRrNumber('');
+    setHouseWaterRrNumber('');
+    setHouseWaterRrNumber2('');
     setUtilityProvider('BESCOM');
     setPropertyFormError(null);
     setShowPropertyModal(true);
@@ -127,6 +145,8 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setAddress(prop.address);
     setTotalFloors(String(prop.total_floors));
     setCommonEbRrNumber(prop.common_eb_rr_number);
+    setHouseWaterRrNumber(prop.water_rr_number || '');
+    setHouseWaterRrNumber2(prop.water_rr_number2 || '');
     setUtilityProvider(prop.utility_provider);
     setPropertyFormError(null);
     setShowPropertyModal(true);
@@ -135,8 +155,8 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const handlePropertySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPropertyFormError(null);
-    const floorsNum = Number(totalFloors);
-    if (!propertyName.trim() || !commonEbRrNumber.trim() || !floorsNum || floorsNum < 1) {
+    const floorsNum = Math.max(1, Math.round(Number(totalFloors) || 0));
+    if (!propertyName.trim() || !commonEbRrNumber.trim() || floorsNum < 1) {
       setPropertyFormError(
         'Property Name, Total Floors (>=1), and Common EB RR Number are required.'
       );
@@ -155,12 +175,16 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       return;
     }
 
+    const nextFloors = Array.from({ length: floorsNum }, (_, i) => formatFloorLabel(i));
     const nextProp: PropertyHouse = {
       property_id: canonicalId,
       property_name: propertyName.trim(),
       address: address.trim() || 'Address pending',
       total_floors: floorsNum,
+      floors: nextFloors,
       common_eb_rr_number: commonEbRrNumber.trim(),
+      water_rr_number: houseWaterRrNumber.trim() || undefined,
+      water_rr_number2: houseWaterRrNumber2.trim() || undefined,
       utility_provider: utilityProvider,
     };
 
@@ -185,16 +209,16 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       defaultPropId ||
       (selectedPropertyId !== 'ALL' ? selectedPropertyId : properties[0]?.property_id) ||
       '';
+    const chosenHouse = properties.find((p) => p.property_id === chosenPropId) || null;
+    const floorOpts = getHouseFloorOptions(chosenHouse);
     setEditingUnitId(null);
     setParentPropertyId(chosenPropId);
     setUnitName('');
     setUnitType('2BHK');
-    setFloor('Ground Floor');
+    setFloor(floorOpts[0] || 'Ground Floor');
     setEbRrNumber('');
     setWaterRrNumber('');
     setWaterRrNumber2('');
-    setBaseRent('0');
-    setSecurityDeposit('0');
     setStatus('VACANT');
     setUnitFormError(null);
     setShowUnitModal(true);
@@ -203,14 +227,12 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const openEditUnitModal = (unit: Unit) => {
     setEditingUnitId(unit.unit_id);
     setParentPropertyId(unit.property_id);
-    setUnitName(unit.unit_name);
+    setUnitName(getUnitOriginalName(unit));
     setUnitType(unit.unit_type);
     setFloor(unit.floor);
     setEbRrNumber(unit.eb_rr_number);
     setWaterRrNumber(unit.water_rr_number);
     setWaterRrNumber2(unit.water_rr_number2 || '');
-    setBaseRent(String(unit.base_rent ?? 0));
-    setSecurityDeposit(String(unit.security_deposit ?? 0));
     setStatus(unit.status);
     setUnitFormError(null);
     setShowUnitModal(true);
@@ -238,21 +260,25 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       ? units.find((u) => u.unit_id === editingUnitId)
       : undefined;
     const parentHouse = properties.find((p) => p.property_id === parentPropertyId);
+    const originalUnitName = unitName.trim();
+    const effectiveStatus: UnitStatus = existing ? existing.status : 'VACANT';
 
     const nextUnit: Unit = {
       unit_id: existing?.unit_id || `UNIT-${Date.now().toString().slice(-6)}`,
       property_id: parentPropertyId,
-      unit_name: unitName.trim(),
+      unit_name: originalUnitName,
+      default_unit_name: originalUnitName,
       unit_type: unitType.trim(),
       floor: floor.trim(),
       eb_rr_number: ebRrNumber.trim(),
       water_rr_number: waterRrNumber.trim(),
       water_rr_number2: waterRrNumber2.trim() || undefined,
-      base_rent: Math.max(0, Number(baseRent) || 0),
-      security_deposit: Math.max(0, Number(securityDeposit) || 0),
+      base_rent: 0,
+      security_deposit: 0,
       address: existing?.address || parentHouse?.address || '',
-      status,
-      current_tenant_id: status === 'VACANT' ? null : existing?.current_tenant_id || null,
+      status: effectiveStatus,
+      current_tenant_id:
+        effectiveStatus === 'VACANT' ? null : existing?.current_tenant_id || null,
       last_water_reading_1: existing?.last_water_reading_1 ?? 0,
       last_water_reading_2: existing?.last_water_reading_2 ?? 0,
     };
@@ -475,24 +501,36 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="rounded-xl bg-gray-50 px-3 py-2 flex items-center justify-between text-xs">
-                    <span className="text-gray-500">
-                      {property.total_floors} Floors · Common EB RR
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        copyValue(property.common_eb_rr_number, `${property.property_id}-cmn`)
-                      }
-                      className="inline-flex items-center gap-1 font-mono font-semibold text-[#0f172a] hover:text-[#489E44] cursor-pointer"
-                    >
-                      <span>{property.common_eb_rr_number}</span>
-                      {copiedKey === `${property.property_id}-cmn` ? (
-                        <Check className="w-3.5 h-3.5 text-[#489E44]" />
-                      ) : (
-                        <Copy className="w-3 h-3 text-gray-400" />
-                      )}
-                    </button>
+                  <div className="rounded-xl bg-gray-50 px-3 py-2 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-gray-500">
+                        {property.total_floors} Floors · Common EB RR
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyValue(property.common_eb_rr_number, `${property.property_id}-cmn`)
+                        }
+                        className="inline-flex items-center gap-1 font-mono font-semibold text-[#0f172a] hover:text-[#489E44] cursor-pointer"
+                      >
+                        <span>{property.common_eb_rr_number}</span>
+                        {copiedKey === `${property.property_id}-cmn` ? (
+                          <Check className="w-3.5 h-3.5 text-[#489E44]" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-gray-400" />
+                        )}
+                      </button>
+                    </div>
+                    {(property.water_rr_number || property.water_rr_number2) && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-gray-500 pt-1 border-t border-gray-200/70">
+                        <span>Water RR</span>
+                        <span className="font-mono font-semibold text-[#0f172a]">
+                          {[property.water_rr_number, property.water_rr_number2]
+                            .filter(Boolean)
+                            .join(' / ')}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 pt-1">
@@ -626,14 +664,18 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                                   {unit.floor} · {unit.unit_type}
                                 </div>
                                 <h3 className="text-base font-bold text-[#0f172a]">
-                                  {unit.unit_name}
+                                  {getUnitDisplayName(unit, tenants)}
                                 </h3>
-                                {tenant && (
+                                {tenant ? (
                                   <div className="text-xs text-[#3E8E41] font-semibold mt-0.5 flex items-center gap-1">
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                     <span>
-                                      {tenant.full_name} ({tenant.lease_type})
+                                      {getUnitOriginalName(unit)} · {tenant.lease_type}
                                     </span>
+                                  </div>
+                                ) : (
+                                  <div className="text-[11px] text-amber-700 font-medium mt-0.5">
+                                    Vacant · Ready to onboard
                                   </div>
                                 )}
                               </div>
@@ -702,17 +744,6 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                                     </button>
                                   </div>
                                 )}
-
-                                {(Number(unit.base_rent) > 0 ||
-                                  Number(unit.security_deposit) > 0) && (
-                                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-200/70">
-                                    <span className="text-gray-500">Base Rent · Deposit</span>
-                                    <span className="font-mono font-semibold text-[#3E8E41]">
-                                      {formatINR(Number(unit.base_rent) || 0)} ·{' '}
-                                      {formatINR(Number(unit.security_deposit) || 0)}
-                                    </span>
-                                  </div>
-                                )}
                               </div>
 
                               {!isReadOnly && (
@@ -732,7 +763,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                                       setPendingDelete({
                                         type: 'unit',
                                         id: unit.unit_id,
-                                        name: `${property.property_name} — ${unit.unit_name}`,
+                                        name: `${property.property_name} — ${getUnitOriginalName(unit)}`,
                                       })
                                     }
                                     className="inline-flex items-center justify-center rounded-xl border border-gray-200 bg-white p-2 text-gray-500 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
@@ -851,6 +882,41 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                 />
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Water RR #1 (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={houseWaterRrNumber}
+                    onChange={(e) => setHouseWaterRrNumber(e.target.value)}
+                    placeholder="e.g., BW-10400"
+                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Water RR #2 (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={houseWaterRrNumber2}
+                    onChange={(e) => setHouseWaterRrNumber2(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-[11px] text-slate-600">
+                <span className="font-semibold text-slate-700">Configured Floors:</span>{' '}
+                {Array.from(
+                  { length: Math.max(1, Math.min(25, Math.round(Number(totalFloors) || 1))) },
+                  (_, i) => formatFloorLabel(i)
+                ).join(', ')}
+              </div>
+
               {propertyFormError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
                   {safeUiText(propertyFormError)}
@@ -912,7 +978,15 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                 </label>
                 <select
                   value={parentPropertyId}
-                  onChange={(e) => setParentPropertyId(e.target.value)}
+                  onChange={(e) => {
+                    const nextPropId = e.target.value;
+                    setParentPropertyId(nextPropId);
+                    const nextHouse = properties.find((p) => p.property_id === nextPropId);
+                    const nextFloorOpts = getHouseFloorOptions(nextHouse);
+                    if (!editingUnitId || !nextFloorOpts.includes(floor)) {
+                      setFloor(nextFloorOpts[0] || 'Ground Floor');
+                    }
+                  }}
                   className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-semibold text-[#0f172a] min-h-[42px]"
                 >
                   {properties.map((p) => (
@@ -933,7 +1007,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                     required
                     value={unitName}
                     onChange={(e) => setUnitName(e.target.value)}
-                    placeholder="e.g., 3F-1RK-A"
+                    placeholder="e.g., Unit 1 or GF-2BHK"
                     className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
                   />
                 </div>
@@ -961,14 +1035,18 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
                     Floor *
                   </label>
-                  <input
-                    type="text"
+                  <select
                     required
                     value={floor}
                     onChange={(e) => setFloor(e.target.value)}
-                    placeholder="e.g., Ground Floor"
-                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
-                  />
+                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
+                  >
+                    {availableFloorsForSelectedHouse.map((fl) => (
+                      <option key={fl} value={fl}>
+                        {fl}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
@@ -976,14 +1054,19 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                   </label>
                   <select
                     value={status}
-                    onChange={(e) => setStatus(e.target.value as UnitStatus)}
-                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm text-[#0f172a] min-h-[42px]"
+                    disabled
+                    aria-readonly="true"
+                    className="w-full rounded-xl border border-gray-200 bg-gray-100 px-3 py-2 text-sm font-semibold text-gray-600 min-h-[42px] cursor-not-allowed"
                   >
                     <option value="VACANT">VACANT</option>
                     <option value="OCCUPIED">OCCUPIED</option>
                   </select>
                 </div>
               </div>
+
+              <p className="text-[11px] text-gray-500 -mt-1">
+                Tenancy Status defaults to VACANT and updates automatically when a tenant is onboarded or moved out.
+              </p>
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
@@ -1022,35 +1105,6 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                     value={waterRrNumber2}
                     onChange={(e) => setWaterRrNumber2(e.target.value)}
                     placeholder="Optional"
-                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Base Rent (INR)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={baseRent}
-                    onChange={(e) => setBaseRent(e.target.value)}
-                    placeholder="25000"
-                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Security Deposit (INR)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={securityDeposit}
-                    onChange={(e) => setSecurityDeposit(e.target.value)}
-                    placeholder="100000"
                     className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
                   />
                 </div>

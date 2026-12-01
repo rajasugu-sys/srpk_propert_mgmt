@@ -1,9 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
   Camera,
   Check,
   ChevronLeft,
@@ -26,8 +23,11 @@ import {
 } from '../types/estate';
 import {
   formatBillingMonthLabel,
+  formatFullMonthOnlyYearHeading,
   formatINR,
   getFloorSortRank,
+  getUnitDisplayName,
+  getUnitOriginalName,
 } from '../utils/billingEngine';
 import { uploadBillScreenshot } from '../lib/supabase';
 import {
@@ -37,8 +37,6 @@ import {
 } from '../services/ocrService';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
-
-type UtilSortKey = 'unit' | 'tenant' | 'floor' | 'eb' | 'net' | 'water' | 'status';
 
 interface UtilityMeterCaptureProps {
   properties: PropertyHouse[];
@@ -161,8 +159,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
   );
   const [previewTab, setPreviewTab] = useState<'eb' | 'water'>('eb');
   const [isImageExpanded, setIsImageExpanded] = useState(false);
-  const [sortKey, setSortKey] = useState<UtilSortKey>('unit');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
   const unitCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastMonthRef = useRef<string>(billingMonth);
@@ -532,7 +528,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       });
       setGlobalError(
         `Please fix reading errors in ${invalidUnits
-          .map((i) => i.unit.unit_name)
+          .map((i) => getUnitDisplayName(i.unit, tenants))
           .join(', ')} before saving.`
       );
       unitCardRefs.current[invalidUnits[0].unit.unit_id]?.scrollIntoView({
@@ -629,103 +625,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     [filteredUnits, activeDesktopUnit]
   );
 
-  const handleToggleSort = (key: UtilSortKey) => {
-    if (sortKey === key) {
-      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortKey(key);
-      setSortDir(key === 'eb' || key === 'net' || key === 'water' ? 'desc' : 'asc');
-    }
-  };
-
-  const sortedTableRows = useMemo(() => {
-    const rows = filteredUnits.map((unit) => {
-      const prop = properties.find((p) => p.property_id === unit.property_id);
-      const activeTenant = unit.current_tenant_id
-        ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) || null
-        : null;
-      const existing = readingMapForMonth.get(unit.unit_id) || null;
-      const draft =
-        drafts[unit.unit_id] ||
-        buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
-      const hasMeter2 = Boolean(unit.water_rr_number2);
-      const waterRate = activeTenant?.water_charge ?? existing?.water_rate ?? 45;
-      const prev1Num = Number(draft.prevReading1) || 0;
-      const curr1Num = Number(draft.currReading1) || 0;
-      const prev2Num = hasMeter2 ? Number(draft.prevReading2) || 0 : 0;
-      const curr2Num = hasMeter2 ? Number(draft.currReading2) || 0 : 0;
-      const netConsumption =
-        Math.max(0, curr1Num - prev1Num) +
-        (hasMeter2 ? Math.max(0, curr2Num - prev2Num) : 0);
-      const waterBillAmount = Math.round(netConsumption * waterRate);
-      const ebBillAmount = Math.max(0, Number(draft.ebBillAmount) || 0);
-      const statusLabel = draft.isDirty
-        ? 'Modified'
-        : existing
-          ? 'Saved'
-          : 'Pending';
-
-      return {
-        unit,
-        prop,
-        activeTenant,
-        existing,
-        draft,
-        hasMeter2,
-        waterRate,
-        prev1Num,
-        curr1Num,
-        netConsumption,
-        waterBillAmount,
-        ebBillAmount,
-        statusLabel,
-      };
-    });
-
-    return [...rows].sort((a, b) => {
-      let cmp = 0;
-      switch (sortKey) {
-        case 'tenant':
-          cmp = (a.activeTenant?.full_name || 'Vacant').localeCompare(
-            b.activeTenant?.full_name || 'Vacant'
-          );
-          break;
-        case 'floor':
-          cmp = getFloorSortRank(a.unit.floor) - getFloorSortRank(b.unit.floor);
-          break;
-        case 'eb':
-          cmp = a.ebBillAmount - b.ebBillAmount;
-          break;
-        case 'net':
-          cmp = a.netConsumption - b.netConsumption;
-          break;
-        case 'water':
-          cmp = a.waterBillAmount - b.waterBillAmount;
-          break;
-        case 'status':
-          cmp = a.statusLabel.localeCompare(b.statusLabel);
-          break;
-        case 'unit':
-        default:
-          cmp = `${a.prop?.property_name || ''}-${a.unit.unit_name}`.localeCompare(
-            `${b.prop?.property_name || ''}-${b.unit.unit_name}`
-          );
-          break;
-      }
-      return sortDir === 'asc' ? cmp : -cmp;
-    });
-  }, [
-    filteredUnits,
-    properties,
-    tenants,
-    readingMapForMonth,
-    drafts,
-    billingMonth,
-    utilityReadings,
-    sortKey,
-    sortDir,
-  ]);
-
   const handleSaveSingleUnit = async (unit: Unit) => {
     if (isReadOnly || isSavingReadings) return;
     setGlobalError(null);
@@ -807,9 +706,10 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         ok = res !== false;
       }
 
+      const displayUnitName = getUnitDisplayName(unit, tenants);
       if (!ok) {
         setGlobalError(
-          `Failed saving ${unit.unit_name} readings to Supabase. Your edits are preserved — check the error alert and retry.`
+          `Failed saving ${displayUnitName} readings to Supabase. Your edits are preserved — check the error alert and retry.`
         );
         return;
       }
@@ -824,7 +724,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         },
       }));
       setSavedToast(
-        `Saved ${unit.unit_name} for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
+        `Saved ${displayUnitName} for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
           rec.eb_bill_amount
         )}, Water: ${formatINR(rec.water_bill_amount)}).`
       );
@@ -1159,7 +1059,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <h3 className="text-base font-extrabold text-slate-900 truncate">
-                            {unit.unit_name} ({unit.unit_type})
+                            {getUnitDisplayName(unit, tenants)} ({unit.unit_type})
                           </h3>
                           <span
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${statusClasses}`}
@@ -1171,9 +1071,13 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           </span>
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {prop?.property_name || unit.property_id} · {unit.floor} · Tenant:{' '}
+                          {prop?.property_name || unit.property_id} · {unit.floor}
+                          {getUnitOriginalName(unit) && unit.status === 'OCCUPIED'
+                            ? ` · ${getUnitOriginalName(unit)}`
+                            : ''}
+                          {' · '}Status:{' '}
                           <strong className="text-slate-800">
-                            {activeTenant ? activeTenant.full_name : 'Unit Vacant'}
+                            {activeTenant ? 'Occupied' : 'Vacant'}
                           </strong>
                         </div>
                       </div>
@@ -1202,7 +1106,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         >
                           {filteredUnits.map((u) => (
                             <option key={u.unit_id} value={u.unit_id}>
-                              {u.unit_name} ({u.floor})
+                              {getUnitDisplayName(u, tenants)} ({u.floor})
                             </option>
                           ))}
                         </select>
@@ -1459,7 +1363,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         >
                           <Check className="w-4 h-4" />
                           <span>
-                            {isSavingReadings ? 'Saving...' : `Save ${unit.unit_name}`}
+                            {isSavingReadings
+                              ? 'Saving...'
+                              : `Save ${getUnitDisplayName(unit, tenants)}`}
                           </span>
                         </button>
                       </div>
@@ -1467,132 +1373,275 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                   </div>
                 </div>
 
-                {/* Full-Width Sortable Desktop Utility Readings Data Table */}
-                <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                  <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">
-                        {formatBillingMonthLabel(billingMonth)} Utility Readings Table (
-                        {sortedTableRows.length})
-                      </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Click any row to inspect screenshots and verify readings side-by-side above
-                      </p>
+                {/* Desktop-Only Spreadsheet Monthly Water & EB Reading Summary Table */}
+                <section className="rounded-xl border border-slate-400 bg-white overflow-hidden shadow-xs">
+                  <div className="bg-[#FFFF00] border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-sm font-extrabold tracking-tight text-[#0f172a]">
+                      {formatFullMonthOnlyYearHeading(billingMonth)} Water &amp; EB Reading
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-bold text-slate-800">
+                        {filteredUnits.length} unit{filteredUnits.length === 1 ? '' : 's'}
+                      </span>
+                      {!isReadOnly && (
+                        <button
+                          type="button"
+                          disabled={isSavingReadings}
+                          onClick={() => void handleSaveAll()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5 text-emerald-300" />
+                          <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
+
                   <div className="overflow-x-auto">
-                    <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+                    <table className="w-full min-w-[820px] border-collapse text-xs">
                       <thead>
-                        <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
-                          {(
-                            [
-                              { key: 'unit', label: 'House / Unit', align: 'left' },
-                              { key: 'tenant', label: 'Tenant', align: 'left' },
-                              { key: 'floor', label: 'Floor', align: 'left' },
-                              { key: 'eb', label: 'EB Bill', align: 'right' },
-                              { key: 'net', label: 'Water Units', align: 'right' },
-                              { key: 'water', label: 'Water Bill', align: 'right' },
-                              { key: 'status', label: 'Status', align: 'left' },
-                            ] as Array<{ key: UtilSortKey; label: string; align: 'left' | 'right' }>
-                          ).map((col) => {
-                            const activeSort = sortKey === col.key;
-                            const SortIcon = activeSort
-                              ? sortDir === 'asc'
-                                ? ArrowUp
-                                : ArrowDown
-                              : ArrowUpDown;
-                            return (
-                              <th
-                                key={col.key}
-                                className={`py-2.5 px-3 whitespace-nowrap ${
-                                  col.align === 'right' ? 'text-right' : 'text-left'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleSort(col.key)}
-                                  className={`inline-flex items-center gap-1 hover:text-emerald-100 cursor-pointer ${
-                                    col.align === 'right' ? 'flex-row-reverse' : ''
-                                  }`}
-                                >
-                                  <span>{col.label}</span>
-                                  <SortIcon
-                                    className={`w-3 h-3 shrink-0 ${
-                                      activeSort ? 'text-[#FACC15]' : 'text-white/60'
-                                    }`}
-                                  />
-                                </button>
-                              </th>
-                            );
-                          })}
-                          <th className="py-2.5 px-3 text-right whitespace-nowrap">
-                            Screenshot
+                        <tr className="bg-slate-100 border-b border-slate-400 text-[11px] font-extrabold text-slate-900 uppercase tracking-wide">
+                          <th className="py-2.5 px-3 text-left border-r border-slate-300 w-[44%]">
+                            Floor Details
+                          </th>
+                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[13%]">
+                            Opening
+                          </th>
+                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[13%]">
+                            Closing
+                          </th>
+                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
+                            Total Liters
+                          </th>
+                          <th className="py-2.5 px-3 text-right w-[16%]">
+                            Usage Cost
                           </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {sortedTableRows.map((row) => {
-                          const isSelected = row.unit.unit_id === unit.unit_id;
-                          const rowHasEbImg = Boolean(
-                            localPreviews[row.unit.unit_id]?.eb ||
-                              row.draft.ebScreenshotUrl ||
-                              row.existing?.eb_screenshot_url
+                      <tbody>
+                        {filteredUnits.map((rowUnit) => {
+                          const rowProp = properties.find(
+                            (p) => p.property_id === rowUnit.property_id
                           );
-                          const rowStatusCls = row.draft.isDirty
-                            ? 'bg-amber-50 text-amber-700 border-amber-200'
-                            : row.existing
-                              ? 'bg-emerald-50 text-[#3E8E41] border-emerald-200'
-                              : 'bg-slate-100 text-slate-600 border-slate-200';
+                          const rowTenant = rowUnit.current_tenant_id
+                            ? tenants.find(
+                                (t) =>
+                                  t.id === rowUnit.current_tenant_id && t.is_active
+                              ) || null
+                            : null;
+                          const rowExisting =
+                            readingMapForMonth.get(rowUnit.unit_id) || null;
+                          const rowDraft =
+                            drafts[rowUnit.unit_id] ||
+                            buildInitialDraftForUnit(
+                              rowUnit,
+                              billingMonth,
+                              utilityReadings
+                            );
+                          const rowHasMeter2 = Boolean(rowUnit.water_rr_number2);
+                          const rowWaterRate =
+                            rowTenant?.water_charge ?? rowExisting?.water_rate ?? 45;
+                          const p1 = Number(rowDraft.prevReading1) || 0;
+                          const c1 = Number(rowDraft.currReading1) || 0;
+                          const p2 = rowHasMeter2 ? Number(rowDraft.prevReading2) || 0 : 0;
+                          const c2 = rowHasMeter2 ? Number(rowDraft.currReading2) || 0 : 0;
+                          const liters1 = Math.max(0, c1 - p1);
+                          const liters2 = Math.max(0, c2 - p2);
+                          const cost1 = Math.round(liters1 * rowWaterRate);
+                          const cost2 = Math.round(liters2 * rowWaterRate);
+                          const rowEbAmount = Math.max(
+                            0,
+                            Number(rowDraft.ebBillAmount) || 0
+                          );
+                          const rowSelected = rowUnit.unit_id === unit.unit_id;
+                          const rowDisplayTitle = getUnitDisplayName(
+                            rowUnit,
+                            tenants,
+                            'Empty House'
+                          );
+                          const rowStatusLabel = rowDraft.isDirty
+                            ? 'Modified'
+                            : rowExisting
+                              ? 'Saved'
+                              : 'Pending';
+
                           return (
-                            <tr
-                              key={row.unit.unit_id}
-                              onClick={() => setHighlightedUnitId(row.unit.unit_id)}
-                              className={`cursor-pointer transition-colors ${
-                                isSelected
-                                  ? 'bg-emerald-50/70'
-                                  : 'hover:bg-slate-50'
-                              }`}
-                            >
-                              <td className="py-2.5 px-3 whitespace-nowrap">
-                                <div className="font-bold text-slate-900">
-                                  {row.unit.unit_name} ({row.unit.unit_type})
-                                </div>
-                                <div className="text-[11px] text-slate-500">
-                                  {row.prop?.property_name || row.unit.property_id}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3 whitespace-nowrap text-slate-700">
-                                {row.activeTenant ? row.activeTenant.full_name : 'Vacant'}
-                              </td>
-                              <td className="py-2.5 px-3 whitespace-nowrap text-slate-600">
-                                {row.unit.floor}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
-                                {formatINR(row.ebBillAmount)}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                                {row.prev1Num} → {row.curr1Num} ({row.netConsumption}u)
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-[#3E8E41] whitespace-nowrap">
-                                {formatINR(row.waterBillAmount)}
-                              </td>
-                              <td className="py-2.5 px-3 whitespace-nowrap">
-                                <span
-                                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-bold ${rowStatusCls}`}
+                            <React.Fragment key={rowUnit.unit_id}>
+                              {/* Yellow Sub-Header Row per Unit */}
+                              <tr
+                                onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                                className={`cursor-pointer border-t border-b border-slate-400 transition-colors ${
+                                  rowSelected
+                                    ? 'bg-[#FACC15]'
+                                    : 'bg-[#FEF08A] hover:bg-[#FDE047]'
+                                }`}
+                              >
+                                <td colSpan={5} className="px-3 py-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span className="text-xs font-extrabold text-[#0f172a] truncate">
+                                        {rowDisplayTitle}
+                                      </span>
+                                      <span className="text-[11px] font-semibold text-slate-700">
+                                        ({rowProp?.property_name || rowUnit.property_id}
+                                        {getUnitOriginalName(rowUnit)
+                                          ? ` · ${getUnitOriginalName(rowUnit)}`
+                                          : ''}
+                                        )
+                                      </span>
+                                      <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-800">
+                                        EB: {formatINR(rowEbAmount)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span
+                                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                          rowDraft.isDirty
+                                            ? 'bg-amber-700 text-white'
+                                            : rowExisting
+                                              ? 'bg-[#3E8E41] text-white'
+                                              : 'bg-slate-700 text-white'
+                                        }`}
+                                      >
+                                        {rowStatusLabel}
+                                      </span>
+                                      {!isReadOnly && (
+                                        <button
+                                          type="button"
+                                          disabled={isSavingReadings}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setHighlightedUnitId(rowUnit.unit_id);
+                                            void handleSaveSingleUnit(rowUnit);
+                                          }}
+                                          className="rounded border border-slate-700 bg-white px-2 py-0.5 text-[10px] font-bold text-[#0f172a] hover:bg-emerald-50 cursor-pointer disabled:opacity-50"
+                                        >
+                                          Save
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+
+                              {/* White Data Row: Water Meter #1 */}
+                              <tr
+                                onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                                className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
+                              >
+                                <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
+                                  <div className="font-medium">
+                                    Meter SL. No.{' '}
+                                    <span className="font-mono font-bold">
+                                      {rowUnit.water_rr_number || 'N/A'}
+                                    </span>{' '}
+                                    ({rowUnit.floor} {rowUnit.unit_type})
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                    Rate: ₹{rowWaterRate}/u · EB RR:{' '}
+                                    {rowUnit.eb_rr_number || '—'}
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    inputMode="numeric"
+                                    aria-label={`${rowDisplayTitle} Meter 1 Opening`}
+                                    disabled={isReadOnly}
+                                    value={rowDraft.prevReading1}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      updateDraft(rowUnit, {
+                                        prevReading1: e.target.value,
+                                      })
+                                    }
+                                    className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
+                                  />
+                                </td>
+                                <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    inputMode="numeric"
+                                    aria-label={`${rowDisplayTitle} Meter 1 Closing`}
+                                    disabled={isReadOnly}
+                                    value={rowDraft.currReading1}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      updateDraft(rowUnit, {
+                                        currReading1: e.target.value,
+                                      })
+                                    }
+                                    className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                                  />
+                                </td>
+                                <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
+                                  {liters1}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
+                                  {formatINR(cost1)}
+                                </td>
+                              </tr>
+
+                              {/* Optional Water Meter #2 Data Row */}
+                              {rowHasMeter2 && (
+                                <tr
+                                  onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                                  className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
                                 >
-                                  {row.statusLabel}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                                <span
-                                  className={`text-[11px] font-semibold ${
-                                    rowHasEbImg ? 'text-[#3E8E41]' : 'text-slate-400'
-                                  }`}
-                                >
-                                  {rowHasEbImg ? 'Uploaded' : 'None'}
-                                </span>
-                              </td>
-                            </tr>
+                                  <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
+                                    <div className="font-medium">
+                                      Meter SL. No.{' '}
+                                      <span className="font-mono font-bold">
+                                        {rowUnit.water_rr_number2}
+                                      </span>{' '}
+                                      ({rowUnit.floor} {rowUnit.unit_type} · Meter #2)
+                                    </div>
+                                  </td>
+                                  <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      inputMode="numeric"
+                                      aria-label={`${rowDisplayTitle} Meter 2 Opening`}
+                                      disabled={isReadOnly}
+                                      value={rowDraft.prevReading2}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) =>
+                                        updateDraft(rowUnit, {
+                                          prevReading2: e.target.value,
+                                        })
+                                      }
+                                      className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      inputMode="numeric"
+                                      aria-label={`${rowDisplayTitle} Meter 2 Closing`}
+                                      disabled={isReadOnly}
+                                      value={rowDraft.currReading2}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) =>
+                                        updateDraft(rowUnit, {
+                                          currReading2: e.target.value,
+                                        })
+                                      }
+                                      className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
+                                    {liters2}
+                                  </td>
+                                  <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
+                                    {formatINR(cost2)}
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
                           );
                         })}
                       </tbody>

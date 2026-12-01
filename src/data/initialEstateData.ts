@@ -507,11 +507,13 @@ function makeSeedInvoice(params: {
     (m) => m.property_id === property.property_id && m.billing_month === reading.billing_month
   );
   const unitCount = INITIAL_UNITS.filter(
-    (u) => u.property_id === property.property_id
+    (u) => u.property_id === property.property_id && u.status === 'OCCUPIED'
   ).length;
   const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
   const bldgShare =
-    houseMaint && unitCount > 0 ? Math.round(bldgTotal / unitCount) : 0;
+    houseMaint && unit.status === 'OCCUPIED' && unitCount > 0
+      ? Math.round(bldgTotal / unitCount)
+      : 0;
   const bldgItems = houseMaint
     ? [
         { name: 'Common Motor Electricity', amount: houseMaint.common_eb_amount },

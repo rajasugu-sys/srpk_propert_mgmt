@@ -1,4 +1,10 @@
-import type { EbCollectionMode, InvoiceRecord, TenantRecord } from '../types/estate.ts';
+import type {
+  EbCollectionMode,
+  InvoiceRecord,
+  PropertyHouse,
+  TenantRecord,
+  Unit,
+} from '../types/estate.ts';
 
 export function formatINR(amount: number): string {
   return new Intl.NumberFormat('en-IN', {
@@ -41,6 +47,14 @@ export function formatFullMonthYearLabel(yyyyMm: string): string {
   const date = new Date(y, m - 1, 1);
   const fullMonth = date.toLocaleDateString('en-IN', { month: 'long' });
   return `${fullMonth} Month - ${y}`;
+}
+
+export function formatFullMonthOnlyYearHeading(yyyyMm: string): string {
+  const [y, m] = yyyyMm.split('-').map(Number);
+  if (!y || !m) return yyyyMm;
+  const date = new Date(y, m - 1, 1);
+  const fullMonth = date.toLocaleDateString('en-IN', { month: 'long' });
+  return `${fullMonth} ${y}`;
 }
 
 export function formatInvoicePaidDate(paidAt: string | null | undefined): string {
@@ -215,6 +229,75 @@ export function getFloorSortRank(floor: string): number {
   const match = f.match(/(\d+)/);
   if (match) return Number(match[1]);
   return 99;
+}
+
+export function formatFloorLabel(index: number): string {
+  if (index <= 0) return 'Ground Floor';
+  const mod100 = index % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${index}th Floor`;
+  switch (index % 10) {
+    case 1:
+      return `${index}st Floor`;
+    case 2:
+      return `${index}nd Floor`;
+    case 3:
+      return `${index}rd Floor`;
+    default:
+      return `${index}th Floor`;
+  }
+}
+
+export function getHouseFloorOptions(
+  house?: PropertyHouse | null,
+  existingFloor?: string
+): string[] {
+  const count = Math.max(1, Math.round(house?.total_floors || 1));
+  const generated = Array.from({ length: count }, (_, idx) => formatFloorLabel(idx));
+  const configured =
+    house?.floors && house.floors.length > 0
+      ? house.floors.map((f) => String(f || '').trim()).filter(Boolean)
+      : generated;
+
+  const set = new Set<string>(configured.length > 0 ? configured : generated);
+  if (existingFloor && existingFloor.trim()) {
+    set.add(existingFloor.trim());
+  }
+  return Array.from(set).sort((a, b) => getFloorSortRank(a) - getFloorSortRank(b));
+}
+
+export function getUnitOriginalName(unit?: Unit | null): string {
+  if (!unit) return '';
+  return (unit.default_unit_name || unit.unit_name || '').trim();
+}
+
+export function getUnitDisplayName(
+  unit?: Unit | null,
+  tenants: TenantRecord[] = [],
+  vacantFallback?: string
+): string {
+  if (!unit) return vacantFallback || '';
+  if (unit.status === 'OCCUPIED') {
+    const activeTenant = unit.current_tenant_id
+      ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active)
+      : tenants.find((t) => t.unit_id === unit.unit_id && t.is_active);
+    if (activeTenant && activeTenant.full_name.trim()) {
+      return activeTenant.full_name.trim();
+    }
+  }
+  if (vacantFallback !== undefined) return vacantFallback;
+  return getUnitOriginalName(unit) || 'Vacant Unit';
+}
+
+export function yearsToMonths(years: number): number {
+  const numeric = Number(years);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 12;
+  return Math.max(1, Math.round(numeric * 12));
+}
+
+export function monthsToYearsInput(tenureMonths: number): string {
+  const m = Number(tenureMonths);
+  if (!Number.isFinite(m) || m <= 0) return '1';
+  return String(Number((m / 12).toFixed(2)));
 }
 
 export function calculateLeaseEndDate(

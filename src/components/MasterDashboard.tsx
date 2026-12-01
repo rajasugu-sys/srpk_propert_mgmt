@@ -42,6 +42,8 @@ import {
   formatTenureReminderWhatsApp,
   getFloorSortRank,
   getTenureRemainingInfo,
+  getUnitDisplayName,
+  getUnitOriginalName,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
@@ -284,6 +286,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
         if (!q) return true;
         return (
           unit.unit_name.toLowerCase().includes(q) ||
+          getUnitOriginalName(unit).toLowerCase().includes(q) ||
+          getUnitDisplayName(unit, tenants).toLowerCase().includes(q) ||
           unit.floor.toLowerCase().includes(q) ||
           unit.eb_rr_number.toLowerCase().includes(q) ||
           unit.water_rr_number.toLowerCase().includes(q) ||
@@ -708,12 +712,15 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                             {property?.property_name || unit.property_id}
                           </div>
                           <h3 className="text-base font-bold text-slate-900 truncate">
-                            {unit.unit_name}{' '}
+                            {getUnitDisplayName(unit, tenants)}{' '}
                             <span className="text-xs font-medium text-slate-500">
                               · {unit.unit_type}
                             </span>
                           </h3>
-                          <div className="text-xs text-slate-500 mt-0.5">
+                          <div className="text-xs text-slate-500 mt-0.5 truncate">
+                            {unit.status === 'OCCUPIED' && getUnitOriginalName(unit)
+                              ? `${getUnitOriginalName(unit)} · `
+                              : ''}
                             Floor: <strong className="text-slate-700">{unit.floor}</strong>
                           </div>
                         </div>
@@ -791,11 +798,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                         </div>
                       ) : (
                         <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                          <span className="text-slate-500">
-                            Base Rent:{' '}
-                            <strong className="font-mono text-slate-800">
-                              {formatINR(unit.base_rent || 0)}
-                            </strong>
+                          <span className="text-slate-500 font-medium">
+                            Vacant Unit
                           </span>
                           <span className="text-[11px] font-medium text-amber-700">
                             Available to Lease

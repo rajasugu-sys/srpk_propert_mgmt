@@ -40,6 +40,8 @@ import {
   formatBillingMonthLabel,
   formatINR,
   getInvoiceBreakdown,
+  getUnitDisplayName,
+  getUnitOriginalName,
   isInvoiceLockedStatus,
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
@@ -259,10 +261,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       (m) =>
         m.property_id === unit.property_id && m.billing_month === billingMonth
     );
-    const unitCount = units.filter((u) => u.property_id === unit.property_id).length;
+    const occupiedCount = units.filter(
+      (u) => u.property_id === unit.property_id && u.status === 'OCCUPIED'
+    ).length;
+    const isOccupiedUnit = unit.status === 'OCCUPIED';
     const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
     const bldgShare =
-      houseMaint && unitCount > 0 ? Math.round(bldgTotal / unitCount) : 0;
+      houseMaint && isOccupiedUnit && occupiedCount > 0
+        ? Math.round(bldgTotal / occupiedCount)
+        : 0;
     const bldgItems = houseMaint
       ? [
           {
@@ -279,7 +286,19 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     const ebAmount = reading?.eb_bill_amount ?? 0;
     const ebCollectionMode: EbCollectionMode = 'Unpaid';
     const ebPaidToOwner = false;
-    const waterAmount = reading?.water_bill_amount ?? 0;
+
+    const waterRate = reading?.water_rate ?? tenant.water_charge ?? 45;
+    const netWaterUnits = reading
+      ? reading.net_consumption ||
+        Math.max(0, (reading.curr_reading_1 || 0) - (reading.prev_reading_1 || 0)) +
+          (unit.water_rr_number2
+            ? Math.max(0, (reading.curr_reading_2 || 0) - (reading.prev_reading_2 || 0))
+            : 0)
+      : 0;
+    const waterAmount =
+      reading && reading.water_bill_amount > 0
+        ? reading.water_bill_amount
+        : Math.round(netWaterUnits * waterRate);
 
     // Automatic Balance Carry-Forward from most recent prior Partially Paid & Closed invoice
     const priorInvoices = invoices
@@ -311,7 +330,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       carriedForwardBalance;
 
     const motorBillAmount =
-      houseMaint && unitCount > 0 ? Math.round(houseMaint.common_eb_amount / unitCount) : 0;
+      houseMaint && isOccupiedUnit && occupiedCount > 0
+        ? Math.round(houseMaint.common_eb_amount / occupiedCount)
+        : 0;
     const othersAmount = Math.max(0, bldgShare - motorBillAmount) + carriedForwardBalance;
 
     const waterPrev1 = reading?.prev_reading_1 ?? unit.last_water_reading_1;
@@ -319,6 +340,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     const waterPrev2 = reading?.prev_reading_2 ?? unit.last_water_reading_2;
     const waterCurr2 = reading?.curr_reading_2 ?? unit.last_water_reading_2;
 
+    const displayUnitName = getUnitDisplayName(unit, tenants);
     const invId = `INV-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`;
     const invoice: InvoiceRecord = {
       id: invId,
@@ -327,7 +349,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       unit_id: unit.unit_id,
       tenant_id: tenant.id,
       billing_month: billingMonth,
-      unit_name: unit.unit_name,
+      unit_name: displayUnitName,
       unit_type: unit.unit_type,
       floor: unit.floor,
       tenant_name: tenant.full_name,
@@ -336,7 +358,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       rent_amount: rentAmount,
       tenant_cleaning_fee: tenantCleaningFee,
       building_maintenance_total: bldgTotal,
-      building_unit_count: unitCount,
+      building_unit_count: occupiedCount,
       building_maintenance_share: bldgShare,
       building_maintenance_items: bldgItems,
       eb_amount: ebAmount,
@@ -347,8 +369,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       water_curr_1: waterCurr1,
       water_prev_2: waterPrev2,
       water_curr_2: waterCurr2,
-      water_net_units: reading?.net_consumption ?? 0,
-      water_rate: reading?.water_rate ?? tenant.water_charge,
+      water_net_units: netWaterUnits,
+      water_rate: waterRate,
       water_amount: waterAmount,
       carried_forward_balance: carriedForwardBalance,
       total_bill_value: totalBillValue,
@@ -385,9 +407,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (unitFilter !== 'ALL') {
       targetUnit = units.find((u) => u.unit_id === unitFilter);
       if (!targetUnit) return;
+      const targetDisplayName = getUnitDisplayName(targetUnit, tenants);
       if (targetUnit.status !== 'OCCUPIED' || !targetUnit.current_tenant_id) {
         setGenWarning(
-          `${targetUnit.unit_name} is currently VACANT. Onboard a tenant before generating a bill.`
+          `${targetDisplayName} is currently VACANT. Onboard a tenant before generating a bill.`
         );
         return;
       }
@@ -425,7 +448,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           return;
         }
         setGenSuccess(
-          `Generated invoice ${result.invoice.id} for ${result.invoice.property_name} · ${targetUnit.unit_name} (${formatINR(
+          `Generated invoice ${result.invoice.id} for ${result.invoice.property_name} · ${result.invoice.unit_name} (${formatINR(
             result.invoice.total_payable_to_owner
           )} payable to owner${
             result.invoice.carried_forward_balance > 0
@@ -935,11 +958,20 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   className="w-full min-w-0 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-[#0f172a] min-h-[38px]"
                 >
                   <option value="ALL">All Units ({floorScopedUnits.length})</option>
-                  {floorScopedUnits.map((u) => (
-                    <option key={u.unit_id} value={u.unit_id}>
-                      {u.unit_name} ({u.status === 'OCCUPIED' ? 'Occ' : 'Vac'})
-                    </option>
-                  ))}
+                  {floorScopedUnits.map((u) => {
+                    const disp = getUnitDisplayName(u, tenants);
+                    const orig = getUnitOriginalName(u);
+                    return (
+                      <option key={u.unit_id} value={u.unit_id}>
+                        {disp}
+                        {u.status === 'OCCUPIED' && orig && orig !== disp
+                          ? ` (${orig} · Occ)`
+                          : u.status === 'OCCUPIED'
+                            ? ' (Occ)'
+                            : ' (Vac)'}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -961,7 +993,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         ? 'Saving...'
                         : unitFilter !== 'ALL'
                           ? `Generate (${
-                              units.find((u) => u.unit_id === unitFilter)?.unit_name || 'Unit'
+                              getUnitDisplayName(
+                                units.find((u) => u.unit_id === unitFilter),
+                                tenants
+                              ) || 'Unit'
                             })`
                           : 'Generate Unit Bill'}
                     </span>
@@ -1069,8 +1104,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     floorFilter !== 'ALL' ? `Floor: ${floorFilter}` : null,
                     unitFilter !== 'ALL'
                       ? `Unit: ${
-                          units.find((u) => u.unit_id === unitFilter)?.unit_name ||
-                          unitFilter
+                          getUnitDisplayName(
+                            units.find((u) => u.unit_id === unitFilter),
+                            tenants
+                          ) || unitFilter
                         }`
                       : null,
                     statusFilter !== 'ALL' ? `Status: ${statusFilter}` : null,
@@ -1160,9 +1197,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             <div className="font-bold text-[#0f172a] whitespace-nowrap">
                               {inv.unit_name} ({inv.floor})
                             </div>
-                            <div className="text-[11px] text-gray-600 truncate max-w-[170px]">
-                              {inv.tenant_name}
-                            </div>
+                            {inv.tenant_name &&
+                              inv.tenant_name.trim().toLowerCase() !==
+                                inv.unit_name.trim().toLowerCase() && (
+                                <div className="text-[11px] text-gray-600 truncate max-w-[170px]">
+                                  {inv.tenant_name}
+                                </div>
+                              )}
                             <div className="text-[10px] text-[#3E8E41] truncate max-w-[170px]">
                               {inv.property_name}
                             </div>
@@ -1361,7 +1402,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           {inv.unit_name} ({inv.unit_type} · {inv.floor})
                         </div>
                         <div className="text-xs text-gray-500 truncate">
-                          {inv.tenant_name} · {inv.lease_type}
+                          {inv.tenant_name &&
+                          inv.tenant_name.trim().toLowerCase() !==
+                            inv.unit_name.trim().toLowerCase()
+                            ? `${inv.tenant_name} · `
+                            : ''}
+                          {inv.lease_type}
                         </div>
                       </div>
 
@@ -1549,7 +1595,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   Update Status — {editingInvoice.tenant_name}
                 </h3>
                 <p className="text-xs text-gray-500">
-                  {editingInvoice.property_name} · {editingInvoice.unit_name}
+                  {editingInvoice.property_name} ·{' '}
+                  {editingInvoice.unit_name &&
+                  editingInvoice.unit_name.trim().toLowerCase() !==
+                    editingInvoice.tenant_name.trim().toLowerCase()
+                    ? `${editingInvoice.unit_name} (${editingInvoice.floor})`
+                    : `${editingInvoice.unit_type} (${editingInvoice.floor})`}
                 </p>
               </div>
               <button
@@ -1883,7 +1934,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 </div>
                 <h3 className="text-base font-bold text-[#0f172a] mt-0.5 break-words">
                   {activeModalInvoice.property_name} · {activeModalInvoice.unit_name} (
-                  {activeModalInvoice.floor}) — {activeModalInvoice.tenant_name}
+                  {activeModalInvoice.floor})
+                  {activeModalInvoice.tenant_name &&
+                  activeModalInvoice.tenant_name.trim().toLowerCase() !==
+                    activeModalInvoice.unit_name.trim().toLowerCase()
+                    ? ` — ${activeModalInvoice.tenant_name}`
+                    : ''}
                 </h3>
               </div>
               <button
@@ -1932,7 +1988,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     <div className="text-[11px] text-gray-500 font-mono">
                       {activeModalInvoice.building_maintenance_total > 0 &&
                       activeModalInvoice.building_unit_count > 0
-                        ? `${formatINR(activeModalInvoice.building_maintenance_total)} ÷ ${activeModalInvoice.building_unit_count} units`
+                        ? `${formatINR(activeModalInvoice.building_maintenance_total)} ÷ ${activeModalInvoice.building_unit_count} occupied unit${activeModalInvoice.building_unit_count === 1 ? '' : 's'}`
                         : 'Shared building motor EB & cleaning'}
                     </div>
                     {activeModalInvoice.building_maintenance_items.length > 0 && (
@@ -2237,7 +2293,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <div>
                     {printableInvoice.building_maintenance_total > 0 &&
                     printableInvoice.building_unit_count > 0
-                      ? `Equal share: ${formatINR(printableInvoice.building_maintenance_total)} ÷ ${printableInvoice.building_unit_count} units`
+                      ? `Equal share: ${formatINR(printableInvoice.building_maintenance_total)} ÷ ${printableInvoice.building_unit_count} occupied unit${printableInvoice.building_unit_count === 1 ? '' : 's'}`
                       : 'Shared building expenses'}
                   </div>
                   {printableInvoice.building_maintenance_items.length > 0 && (

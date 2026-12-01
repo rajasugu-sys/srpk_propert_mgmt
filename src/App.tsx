@@ -56,11 +56,13 @@ import {
 } from './services/biometricAuth';
 import {
   deleteExpenseFromSupabase,
+  deleteHouseOnlyFromSupabase,
   deletePropertyFromSupabase,
   fetchEstateDataFromSupabase,
   insertInvoiceToSupabase,
   saveAppSettingsToSupabase,
   upsertExpensesToSupabase,
+  upsertHouseOnlyToSupabase,
   upsertInvoiceToSupabase,
   upsertMaintenanceBillToSupabase,
   upsertPropertyToSupabase,
@@ -87,6 +89,8 @@ import {
   buildDefaultWaterReference,
   formatBillingMonthLabel,
   getCurrentCycleMonthKey,
+  getUnitDisplayName,
+  getUnitOriginalName,
   isInvoiceProtectedFromAutoSync,
   resolveEbCollectionMode,
 } from './utils/billingEngine';
@@ -144,12 +148,17 @@ function recalculateOpenInvoices(
       : inv.tenant_cleaning_fee;
     const leaseType = tenant?.lease_type ?? inv.lease_type;
 
-    const unitCount = state.units.filter(
-      (u) => u.property_id === inv.property_id
+    const occupiedCount = state.units.filter(
+      (u) => u.property_id === inv.property_id && u.status === 'OCCUPIED'
     ).length;
+    const isUnitOccupied = unit
+      ? unit.status === 'OCCUPIED'
+      : Boolean(tenant?.is_active);
     const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
     const bldgShare =
-      houseMaint && unitCount > 0 ? Math.round(bldgTotal / unitCount) : 0;
+      houseMaint && occupiedCount > 0 && isUnitOccupied
+        ? Math.round(bldgTotal / occupiedCount)
+        : 0;
     const bldgItems = houseMaint
       ? [
           {
@@ -215,7 +224,9 @@ function recalculateOpenInvoices(
     const balanceDue = Math.max(0, totalPayableToOwner - cappedPaid);
 
     const motorFromMaint =
-      houseMaint && unitCount > 0 ? Math.round(houseMaint.common_eb_amount / unitCount) : 0;
+      houseMaint && occupiedCount > 0 && isUnitOccupied
+        ? Math.round(houseMaint.common_eb_amount / occupiedCount)
+        : 0;
     const othersFromMaint = Math.max(0, bldgShare - motorFromMaint) + carriedForward;
 
     const rebuiltWaterRef = buildDefaultWaterReference({
@@ -230,7 +241,7 @@ function recalculateOpenInvoices(
     const recalced: InvoiceRecord = {
       ...inv,
       property_name: property?.property_name ?? inv.property_name,
-      unit_name: unit?.unit_name ?? inv.unit_name,
+      unit_name: unit ? getUnitDisplayName(unit, state.tenants) : inv.unit_name,
       unit_type: unit?.unit_type ?? inv.unit_type,
       floor: unit?.floor ?? inv.floor,
       tenant_name: tenant?.full_name ?? inv.tenant_name,
@@ -239,7 +250,7 @@ function recalculateOpenInvoices(
       rent_amount: rentAmount,
       tenant_cleaning_fee: tenantCleaningFee,
       building_maintenance_total: bldgTotal,
-      building_unit_count: unitCount,
+      building_unit_count: occupiedCount,
       building_maintenance_share: bldgShare,
       building_maintenance_items: bldgItems,
       eb_amount: ebAmount,
@@ -747,6 +758,9 @@ function AppContent() {
   const handleSeedSampleData = async (): Promise<boolean> => {
     const res = await runVerifiedMutation(
       async () => {
+        for (const house of INITIAL_ESTATE_DATASET.properties) {
+          await upsertHouseOnlyToSupabase(house);
+        }
         for (const unit of INITIAL_ESTATE_DATASET.units) {
           const house = INITIAL_ESTATE_DATASET.properties.find(
             (p) => p.property_id === unit.property_id
@@ -773,7 +787,7 @@ function AppContent() {
     return res.ok;
   };
 
-  // OLTP Mutation Handlers — Properties (Houses)
+  // OLTP Mutation Handlers — Properties (Houses ONLY; never auto-create units)
   const handleSaveProperty = async (
     property: PropertyHouse,
     isNew: boolean
@@ -785,55 +799,19 @@ function AppContent() {
 
     const res = await runVerifiedMutation(
       async () => {
-        let savedUnits: Unit[] = [];
-        let savedHouse: PropertyHouse = property;
+        const savedHouse = await upsertHouseOnlyToSupabase(property);
+        const savedUnits: Unit[] = [];
 
-        if (childUnits.length === 0) {
-          // New House must write at least one initial row to Supabase `properties` table
-          const slug =
-            property.property_id.replace(/^PROP-/, '') ||
-            String(Date.now()).slice(-6);
-          const initialUnit: Unit = {
-            unit_id: `UNIT-${slug}-U1`,
-            property_id: property.property_id,
-            unit_name: 'Unit 1',
-            unit_type: '2BHK',
-            floor: 'Ground Floor',
-            eb_rr_number: property.common_eb_rr_number || '',
-            water_rr_number: '',
-            base_rent: 0,
-            security_deposit: 0,
-            address: property.address,
-            status: 'VACANT',
-            current_tenant_id: null,
-            last_water_reading_1: 0,
-            last_water_reading_2: 0,
-          };
-          const saved = await upsertPropertyToSupabase(initialUnit, property);
-          savedUnits = [saved.unit];
-          savedHouse = {
-            ...property,
-            ...saved.house,
-            common_eb_rr_number:
-              property.common_eb_rr_number || saved.house.common_eb_rr_number,
-            total_floors: Math.max(property.total_floors, saved.house.total_floors),
-            utility_provider: property.utility_provider,
-          };
-        } else {
+        if (childUnits.length > 0) {
           for (const u of childUnits) {
             const saved = await upsertPropertyToSupabase(
-              { ...u, address: property.address },
-              property
+              { ...u, address: savedHouse.address },
+              savedHouse
             );
-            savedUnits.push(saved.unit);
-            savedHouse = {
-              ...property,
-              ...saved.house,
-              common_eb_rr_number:
-                property.common_eb_rr_number || saved.house.common_eb_rr_number,
-              total_floors: Math.max(property.total_floors, saved.house.total_floors),
-              utility_provider: property.utility_provider,
-            };
+            savedUnits.push({
+              ...saved.unit,
+              default_unit_name: getUnitOriginalName(u) || saved.unit.default_unit_name,
+            });
           }
         }
 
@@ -851,7 +829,7 @@ function AppContent() {
         const savedUnitMap = new Map(savedUnits.map((u) => [u.unit_id, u]));
         const nextUnits =
           childUnits.length === 0
-            ? [...prevState.units, ...savedUnits]
+            ? prevState.units
             : prevState.units.map((u) => savedUnitMap.get(u.unit_id) ?? u);
 
         const tempState: EstateDataset = {
@@ -904,11 +882,12 @@ function AppContent() {
           const deletedId = await deletePropertyFromSupabase(u.unit_id);
           deletedUnitIds.add(deletedId);
         }
+        await deleteHouseOnlyFromSupabase(propertyId);
         return deletedUnitIds;
       },
       {
-        fallbackError: 'Failed deleting property units from Supabase.',
-        successMessage: 'House and its units deleted from Supabase.',
+        fallbackError: 'Failed deleting property from Supabase.',
+        successMessage: 'House deleted from Supabase.',
       }
     );
 
@@ -932,11 +911,21 @@ function AppContent() {
     const parentHouse = prevState.properties.find(
       (p) => p.property_id === unit.property_id
     );
+    const originalName = (unit.default_unit_name || unit.unit_name).trim();
+    const normalizedUnit: Unit = {
+      ...unit,
+      unit_name: originalName,
+      default_unit_name: originalName,
+      base_rent: 0,
+      security_deposit: 0,
+      status: isNew ? 'VACANT' : unit.status,
+      current_tenant_id: isNew ? null : unit.current_tenant_id,
+    };
 
     const res = await runVerifiedMutation(
       async () => {
         const { unit: savedUnit, house: savedHouse } =
-          await upsertPropertyToSupabase(unit, parentHouse);
+          await upsertPropertyToSupabase(normalizedUnit, parentHouse);
 
         const nextUnits = isNew
           ? [
@@ -984,7 +973,7 @@ function AppContent() {
       },
       {
         fallbackError: 'Failed saving unit to Supabase.',
-        successMessage: `Unit "${unit.unit_name}" saved to Supabase.`,
+        successMessage: `Unit "${originalName}" saved to Supabase.`,
       }
     );
 
@@ -1045,11 +1034,19 @@ function AppContent() {
     const parentHouse = prevState.properties.find(
       (p) => p.property_id === payload.unitUpdate.property_id
     );
+    const originalName = getUnitOriginalName(payload.unitUpdate);
+    const unitPayload: Unit = {
+      ...payload.unitUpdate,
+      unit_name: originalName || payload.unitUpdate.unit_name,
+      default_unit_name: originalName || payload.unitUpdate.unit_name,
+      status: 'OCCUPIED',
+      current_tenant_id: payload.tenant.id,
+    };
 
     const res = await runVerifiedMutation(
       async () => {
         const { unit: savedUnit } = await upsertPropertyToSupabase(
-          payload.unitUpdate,
+          unitPayload,
           parentHouse
         );
         const { tenant: savedTenant, unitStatus } =
@@ -1059,24 +1056,46 @@ function AppContent() {
           status: unitStatus,
           current_tenant_id: savedTenant.id,
         };
-        return { savedTenant, syncedUnit };
+
+        const nextTenants = [
+          savedTenant,
+          ...prevState.tenants.filter((t) => t.id !== savedTenant.id),
+        ];
+        const nextUnits = prevState.units.map((u) =>
+          u.unit_id === syncedUnit.unit_id ? syncedUnit : u
+        );
+        const tempState: EstateDataset = {
+          ...prevState,
+          tenants: nextTenants,
+          units: nextUnits,
+        };
+        const { updatedInvoices } = recalculateOpenInvoices(
+          tempState,
+          (inv) => inv.property_id === syncedUnit.property_id
+        );
+        const savedInvoices: InvoiceRecord[] = [];
+        for (const inv of updatedInvoices) {
+          savedInvoices.push(await upsertInvoiceToSupabase(inv));
+        }
+        const savedInvMap = new Map(savedInvoices.map((i) => [i.id, i]));
+        const nextInvoices = tempState.invoices.map(
+          (i) => savedInvMap.get(i.id) ?? i
+        );
+
+        return { nextTenants, nextUnits, nextInvoices };
       },
       {
         fallbackError: 'Failed onboarding tenant in Supabase.',
-        successMessage: `${payload.tenant.full_name} onboarded to unit ${payload.unitUpdate.unit_name}.`,
+        successMessage: `${payload.tenant.full_name} onboarded to ${originalName || payload.unitUpdate.unit_name}.`,
       }
     );
 
     if (!res.ok) return false;
     setDataset((prev) => ({
       ...prev,
-      tenants: [
-        res.result.savedTenant,
-        ...prev.tenants.filter((t) => t.id !== res.result.savedTenant.id),
-      ],
-      units: prev.units.map((u) =>
-        u.unit_id === res.result.syncedUnit.unit_id ? res.result.syncedUnit : u
-      ),
+      tenants: res.result.nextTenants,
+      units: res.result.nextUnits,
+      invoices: res.result.nextInvoices,
     }));
     return true;
   };
@@ -1210,8 +1229,11 @@ function AppContent() {
 
         let savedUnit: Unit | null = null;
         if (targetUnit) {
+          const originalName = getUnitOriginalName(targetUnit);
           const unitDraft: Unit = {
             ...targetUnit,
+            unit_name: originalName || targetUnit.unit_name,
+            default_unit_name: originalName || targetUnit.unit_name,
             status: 'VACANT',
             current_tenant_id: null,
           };
@@ -1222,7 +1244,34 @@ function AppContent() {
             current_tenant_id: null,
           };
         }
-        return { savedTenant, savedUnit };
+        const nextTenants = prevState.tenants.map((t) =>
+          t.id === savedTenant.id ? savedTenant : t
+        );
+        const nextUnits = savedUnit
+          ? prevState.units.map((u) =>
+              u.unit_id === savedUnit?.unit_id ? savedUnit : u
+            )
+          : prevState.units;
+
+        const tempState: EstateDataset = {
+          ...prevState,
+          tenants: nextTenants,
+          units: nextUnits,
+        };
+        const { updatedInvoices } = recalculateOpenInvoices(
+          tempState,
+          (inv) => Boolean(targetUnit && inv.property_id === targetUnit.property_id)
+        );
+        const savedInvoices: InvoiceRecord[] = [];
+        for (const inv of updatedInvoices) {
+          savedInvoices.push(await upsertInvoiceToSupabase(inv));
+        }
+        const savedInvMap = new Map(savedInvoices.map((i) => [i.id, i]));
+        const nextInvoices = tempState.invoices.map(
+          (i) => savedInvMap.get(i.id) ?? i
+        );
+
+        return { nextTenants, nextUnits, nextInvoices };
       },
       {
         fallbackError: 'Failed saving move-out settlement to Supabase.',
@@ -1233,16 +1282,9 @@ function AppContent() {
     if (!res.ok) return false;
     setDataset((prev) => ({
       ...prev,
-      tenants: prev.tenants.map((t) =>
-        t.id === res.result.savedTenant.id ? res.result.savedTenant : t
-      ),
-      units: res.result.savedUnit
-        ? prev.units.map((u) =>
-            u.unit_id === res.result.savedUnit?.unit_id
-              ? res.result.savedUnit
-              : u
-          )
-        : prev.units,
+      tenants: res.result.nextTenants,
+      units: res.result.nextUnits,
+      invoices: res.result.nextInvoices,
     }));
     return true;
   };
@@ -1261,7 +1303,7 @@ function AppContent() {
       async () => {
         if (houseUnitIds.length === 0) {
           throw new Error(
-            'Add at least one unit under this property before saving maintenance to Supabase.'
+            'Add at least one unit under this house before saving building maintenance to Supabase.'
           );
         }
 

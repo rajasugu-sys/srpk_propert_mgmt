@@ -3,11 +3,13 @@ import {
   AdditionalChargeItem,
   AppSettings,
   DeductionRow,
+  EbCollectionMode,
   EstateDataset,
   ExpenseCategory,
   ExpenseRecord,
   HouseMaintenanceBill,
   InvoiceRecord,
+  LeaseType,
   PaymentStatus,
   PropertyHouse,
   TenantRecord,
@@ -18,8 +20,10 @@ import {
 import {
   buildDefaultWaterReference,
   calculateLeaseEndDate,
+  formatFloorLabel,
   fromSqlBillingMonth,
   getFloorSortRank,
+  getUnitDisplayName,
   isInvoiceLockedStatus,
   toSqlBillingMonth,
 } from '../utils/billingEngine';
@@ -76,8 +80,23 @@ export interface SupabaseUtilityRow {
   eb_screenshot_url: string;
   water_prev_reading: number;
   water_curr_reading: number;
-  water_net_units: number;
-  water_calculated_amount: number;
+  water_net_units?: number;
+  water_calculated_amount?: number;
+  water_screenshot_url: string;
+}
+
+interface SupabaseUtilityWritePayload {
+  id: string;
+  tenant_id: string | null;
+  property_id: string;
+  billing_month: string;
+  eb_prev_reading: number;
+  eb_curr_reading: number;
+  eb_bill_amount: number;
+  eb_screenshot_url: string;
+  water_prev_reading: number;
+  water_curr_reading: number;
+  water_calculated_amount?: number;
   water_screenshot_url: string;
 }
 
@@ -95,9 +114,116 @@ export interface SupabaseInvoiceRow {
   payment_status: string;
 }
 
+interface UnitMetaEntry {
+  property_id?: string;
+  default_unit_name?: string;
+  unit_type?: string;
+  last_water_reading_1?: number;
+  last_water_reading_2?: number;
+}
+
+interface TenantMetaEntry {
+  tenure_months?: number;
+  lease_type?: LeaseType;
+  monthly_maintenance_charge?: number;
+  initial_water_reading_1?: number;
+  initial_water_reading_2?: number;
+  agreement_url?: string;
+}
+
+interface UtilityMetaEntry {
+  prev_reading_2?: number;
+  curr_reading_2?: number;
+  water_rate?: number;
+  water_bill_amount?: number;
+  eb_paid_to_owner?: boolean;
+}
+
+interface InvoiceMetaEntry {
+  property_id?: string;
+  property_name?: string;
+  unit_name?: string;
+  default_unit_name?: string;
+  tenant_cleaning_fee?: number;
+  building_maintenance_total?: number;
+  building_unit_count?: number;
+  building_maintenance_share?: number;
+  building_maintenance_items?: Array<{ name: string; amount: number }>;
+  motor_bill_amount?: number;
+  others_amount?: number;
+  eb_amount?: number;
+  eb_paid_to_owner?: boolean;
+  eb_collection_mode?: EbCollectionMode;
+  eb_paid_date?: string | null;
+  water_prev_1?: number;
+  water_curr_1?: number;
+  water_prev_2?: number;
+  water_curr_2?: number;
+  water_net_units?: number;
+  water_rate?: number;
+  water_amount?: number;
+  rent_amount?: number;
+  carried_forward_balance?: number;
+  total_bill_value?: number;
+  total_payable_to_owner?: number;
+  amount_paid?: number;
+  balance_due?: number;
+  keb_account_id?: string;
+  water_reference?: string;
+  generated_at?: string;
+  paid_at?: string | null;
+  closed_at?: string | null;
+}
+
+const SETTINGS_KEY_HOUSES = 'estate_houses';
+const SETTINGS_KEY_UNIT_META = 'estate_unit_meta';
+const SETTINGS_KEY_TENANT_META = 'estate_tenant_meta';
+const SETTINGS_KEY_UTILITY_META = 'estate_utility_meta';
+const SETTINGS_KEY_INVOICE_META = 'estate_invoice_meta';
+
 function toNum(v: unknown, fallback = 0): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function parseJsonSetting<T>(
+  raw: string | undefined,
+  fallback: T
+): T {
+  if (!raw || !raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return (parsed ?? fallback) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function readJsonSettingFromSupabase<T>(
+  key: string,
+  fallback: T
+): Promise<T> {
+  const client = requireSupabaseClient();
+  const { data, error } = await client
+    .from('settings')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(formatErrorMessage(error, `Failed reading ${key} metadata from Supabase.`));
+  }
+  return parseJsonSetting<T>((data as { value?: string } | null)?.value, fallback);
+}
+
+async function writeJsonSettingToSupabase<T>(key: string, value: T): Promise<void> {
+  const client = requireSupabaseClient();
+  const { error } = await client
+    .from('settings')
+    .upsert({ key, value: JSON.stringify(value) }, { onConflict: 'key' });
+  if (error) {
+    throw new Error(formatErrorMessage(error, `Failed saving ${key} metadata to Supabase.`));
+  }
 }
 
 function normalizePaymentStatus(raw: unknown): PaymentStatus {
@@ -162,40 +288,77 @@ function inferUnitType(unitName: string, fallback = '2BHK'): string {
   return fallback;
 }
 
+function isGeneratedColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(obj.code || '').toUpperCase();
+  const text = `${String(obj.message || '')} ${String(obj.details || '')}`.toLowerCase();
+  return (
+    code === '428C9' ||
+    text.includes('428c9') ||
+    text.includes('generated column') ||
+    text.includes('cannot insert a non-default value into column') ||
+    text.includes('cannot update a generated column')
+  );
+}
+
 export function mapPropertyRowToUnitAndHouse(
   row: SupabasePropertyRow,
   existingUnit?: Unit,
-  existingHouse?: PropertyHouse
+  existingHouse?: PropertyHouse,
+  unitMeta?: UnitMetaEntry
 ): { unit: Unit; house: PropertyHouse } {
   const meta = deriveHouseMeta(row);
+  const resolvedHouseId = unitMeta?.property_id || existingHouse?.property_id || meta.houseId;
   const rank = getFloorSortRank(row.floor || 'Ground Floor') + 1;
+  const resolvedTotalFloors = Math.max(existingHouse?.total_floors || 1, rank);
+  const defaultFloors = Array.from({ length: resolvedTotalFloors }, (_, i) =>
+    formatFloorLabel(i)
+  );
+  const originalUnitName =
+    unitMeta?.default_unit_name ||
+    existingUnit?.default_unit_name ||
+    existingUnit?.unit_name ||
+    meta.unitName;
 
   const house: PropertyHouse = {
-    property_id: meta.houseId,
-    property_name: meta.houseName,
-    address: row.address || existingHouse?.address || '',
-    total_floors: Math.max(existingHouse?.total_floors || 1, rank),
+    property_id: resolvedHouseId,
+    property_name: existingHouse?.property_name || meta.houseName,
+    address: existingHouse?.address || row.address || '',
+    total_floors: resolvedTotalFloors,
+    floors:
+      existingHouse?.floors && existingHouse.floors.length > 0
+        ? existingHouse.floors
+        : defaultFloors,
     common_eb_rr_number: existingHouse?.common_eb_rr_number || row.eb_rr_number || '',
+    water_rr_number: existingHouse?.water_rr_number || undefined,
+    water_rr_number2: existingHouse?.water_rr_number2 || undefined,
     utility_provider: existingHouse?.utility_provider || meta.provider,
   };
 
   const unit: Unit = {
     unit_id: row.id,
-    property_id: meta.houseId,
-    unit_name: meta.unitName,
-    unit_type: inferUnitType(meta.unitName, existingUnit?.unit_type || '2BHK'),
+    property_id: resolvedHouseId,
+    unit_name: originalUnitName,
+    default_unit_name: originalUnitName,
+    unit_type:
+      unitMeta?.unit_type ||
+      existingUnit?.unit_type ||
+      inferUnitType(originalUnitName, '2BHK'),
     floor: row.floor || 'Ground Floor',
     eb_rr_number: row.eb_rr_number || '',
     water_rr_number: row.water_rr_number || '',
     water_rr_number2: row.water_rr_number2 || undefined,
     base_rent: toNum(row.base_rent, 0),
     security_deposit: toNum(row.security_deposit, 0),
-    address: row.address || '',
+    address: row.address || existingHouse?.address || '',
     status: row.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
     current_tenant_id:
       row.status === 'OCCUPIED' ? existingUnit?.current_tenant_id ?? null : null,
-    last_water_reading_1: existingUnit?.last_water_reading_1 ?? 0,
-    last_water_reading_2: existingUnit?.last_water_reading_2 ?? 0,
+    last_water_reading_1:
+      unitMeta?.last_water_reading_1 ?? existingUnit?.last_water_reading_1 ?? 0,
+    last_water_reading_2:
+      unitMeta?.last_water_reading_2 ?? existingUnit?.last_water_reading_2 ?? 0,
   };
 
   return { unit, house };
@@ -204,12 +367,17 @@ export function mapPropertyRowToUnitAndHouse(
 export function mapTenantRow(
   t: SupabaseTenantRow,
   houseId: string,
-  prevTenant?: TenantRecord
+  prevTenant?: TenantRecord,
+  tenantMeta?: TenantMetaEntry
 ): TenantRecord {
   const start = t.lease_start_date || new Date().toISOString().slice(0, 10);
-  const end = t.lease_end_date || calculateLeaseEndDate(start, prevTenant?.tenure_months || 11);
+  const resolvedTenure =
+    tenantMeta?.tenure_months ?? prevTenant?.tenure_months ?? 12;
+  const end =
+    t.lease_end_date || calculateLeaseEndDate(start, resolvedTenure);
   const deductions = Array.isArray(t.deductions) ? t.deductions : [];
   const isLease =
+    tenantMeta?.lease_type === 'Lease' ||
     prevTenant?.lease_type === 'Lease' ||
     (toNum(t.agreed_rent, 0) === 0 && toNum(t.deposit_paid, 0) > 250000);
 
@@ -221,20 +389,30 @@ export function mapTenantRow(
     whatsapp_phone: t.phone_whatsapp || '',
     email: t.email || '',
     move_in_date: start,
-    tenure_months: prevTenant?.tenure_months || 11,
+    tenure_months: resolvedTenure,
     lease_end_date: end,
     move_out_date: t.move_out_date || null,
     lease_type: isLease ? 'Lease' : 'Rental',
     monthly_rent: toNum(t.agreed_rent, 0),
     security_deposit: isLease ? 0 : toNum(t.deposit_paid, 0),
     lease_deposit: isLease ? toNum(t.deposit_paid, 0) : 0,
-    monthly_maintenance_charge: prevTenant?.monthly_maintenance_charge ?? 0,
+    monthly_maintenance_charge:
+      tenantMeta?.monthly_maintenance_charge ??
+      prevTenant?.monthly_maintenance_charge ??
+      0,
     water_charge: toNum(t.water_charge, 45),
-    initial_water_reading_1: prevTenant?.initial_water_reading_1 ?? 0,
-    initial_water_reading_2: prevTenant?.initial_water_reading_2 ?? 0,
+    initial_water_reading_1:
+      tenantMeta?.initial_water_reading_1 ??
+      prevTenant?.initial_water_reading_1 ??
+      0,
+    initial_water_reading_2:
+      tenantMeta?.initial_water_reading_2 ??
+      prevTenant?.initial_water_reading_2 ??
+      0,
     is_active: Boolean(t.is_active),
     agreement_file: prevTenant?.agreement_file ?? null,
-    agreement_url: prevTenant?.agreement_url || '',
+    agreement_url:
+      tenantMeta?.agreement_url || prevTenant?.agreement_url || '',
     deductions,
     final_refundable_amount: toNum(t.final_refund_amount, 0),
   };
@@ -265,17 +443,44 @@ export function mapUtilityRow(
   r: SupabaseUtilityRow,
   houseId: string,
   tenants: TenantRecord[],
-  prevReading?: UtilityReading
+  prevReading?: UtilityReading,
+  utilityMeta?: UtilityMetaEntry
 ): UtilityReading {
   const tenant = r.tenant_id ? tenants.find((t) => t.id === r.tenant_id) : undefined;
-  const netUnits = toNum(
-    r.water_net_units,
-    Math.max(0, toNum(r.water_curr_reading) - toNum(r.water_prev_reading))
-  );
+  const activeUnitTenant =
+    tenant || tenants.find((t) => t.unit_id === r.property_id && t.is_active);
+  const prev1 = toNum(r.water_prev_reading, 0);
+  const curr1 = toNum(r.water_curr_reading, 0);
+  const prev2 = prevReading?.prev_reading_2 ?? utilityMeta?.prev_reading_2 ?? 0;
+  const curr2 = prevReading?.curr_reading_2 ?? utilityMeta?.curr_reading_2 ?? 0;
+  const rawNet1 = Math.max(0, curr1 - prev1);
+  const rawNet2 = Math.max(0, curr2 - prev2);
+  const computedNet = rawNet1 + rawNet2;
+  const dbNet = toNum(r.water_net_units, 0);
+  const netUnits =
+    rawNet2 > 0
+      ? computedNet
+      : dbNet > 0
+        ? dbNet
+        : computedNet;
+
   const waterRate =
-    tenant?.water_charge ??
+    activeUnitTenant?.water_charge ??
     prevReading?.water_rate ??
-    (netUnits > 0 ? Math.round(toNum(r.water_calculated_amount) / netUnits) : 45);
+    utilityMeta?.water_rate ??
+    (netUnits > 0 && toNum(r.water_calculated_amount, 0) > 0
+      ? Math.round(toNum(r.water_calculated_amount, 0) / netUnits)
+      : 45);
+
+  const dbWaterAmt = toNum(r.water_calculated_amount, 0);
+  const resolvedWaterBill =
+    netUnits === 0
+      ? 0
+      : utilityMeta?.water_bill_amount !== undefined && rawNet2 > 0
+        ? toNum(utilityMeta.water_bill_amount, Math.round(netUnits * waterRate))
+        : dbWaterAmt > 0
+          ? dbWaterAmt
+          : Math.round(netUnits * waterRate);
 
   return {
     id: r.id,
@@ -287,17 +492,15 @@ export function mapUtilityRow(
     eb_curr_reading: toNum(r.eb_curr_reading, 0),
     eb_bill_amount: toNum(r.eb_bill_amount, 0),
     eb_screenshot_url: r.eb_screenshot_url || '',
-    eb_paid_to_owner: prevReading?.eb_paid_to_owner ?? true,
-    prev_reading_1: toNum(r.water_prev_reading, 0),
-    curr_reading_1: toNum(r.water_curr_reading, 0),
-    prev_reading_2: prevReading?.prev_reading_2 ?? 0,
-    curr_reading_2: prevReading?.curr_reading_2 ?? 0,
+    eb_paid_to_owner:
+      prevReading?.eb_paid_to_owner ?? utilityMeta?.eb_paid_to_owner ?? true,
+    prev_reading_1: prev1,
+    curr_reading_1: curr1,
+    prev_reading_2: prev2,
+    curr_reading_2: curr2,
     net_consumption: netUnits,
     water_rate: waterRate,
-    water_bill_amount: toNum(
-      r.water_calculated_amount,
-      Math.round(netUnits * waterRate)
-    ),
+    water_bill_amount: resolvedWaterBill,
     water_screenshot_url: r.water_screenshot_url || '',
     captured_at: new Date().toISOString(),
   };
@@ -388,22 +591,72 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     throw new Error(formatErrorMessage(expensesRes.error, 'Failed loading expenses.'));
   }
 
+  // Parse Settings & Metadata Maps FIRST
+  const settingsMap = new Map<string, string>();
+  if (Array.isArray(settingsRes.data)) {
+    settingsRes.data.forEach((row: { key: string; value: string }) => {
+      settingsMap.set(row.key, String(row.value || ''));
+    });
+  }
+
+  const savedHousesList = parseJsonSetting<PropertyHouse[]>(
+    settingsMap.get(SETTINGS_KEY_HOUSES),
+    []
+  );
+  const unitMetaMap = parseJsonSetting<Record<string, UnitMetaEntry>>(
+    settingsMap.get(SETTINGS_KEY_UNIT_META),
+    {}
+  );
+  const tenantMetaMap = parseJsonSetting<Record<string, TenantMetaEntry>>(
+    settingsMap.get(SETTINGS_KEY_TENANT_META),
+    {}
+  );
+  const utilityMetaMap = parseJsonSetting<Record<string, UtilityMetaEntry>>(
+    settingsMap.get(SETTINGS_KEY_UTILITY_META),
+    {}
+  );
+  const invoiceMetaMap = parseJsonSetting<Record<string, InvoiceMetaEntry>>(
+    settingsMap.get(SETTINGS_KEY_INVOICE_META),
+    {}
+  );
+
   const propRows = (propsRes.data || []) as SupabasePropertyRow[];
   const tenantRows = (tenantsRes.data || []) as SupabaseTenantRow[];
   const maintRows = (maintRes.data || []) as SupabaseMaintenanceRow[];
   const readingRows = (readingsRes.data || []) as SupabaseUtilityRow[];
   const invoiceRows = (invoicesRes.data || []) as SupabaseInvoiceRow[];
 
-  // Build House groups and Units mapped 1:1 with `properties` table rows
+  // Build House groups from savedHousesList first (supports 0-unit Houses cleanly)
   const housesMap = new Map<string, PropertyHouse>();
+  savedHousesList.forEach((h) => {
+    if (!h?.property_id) return;
+    const totalFloors = Math.max(1, Math.round(h.total_floors || 1));
+    housesMap.set(h.property_id, {
+      ...h,
+      total_floors: totalFloors,
+      floors:
+        h.floors && h.floors.length > 0
+          ? h.floors
+          : Array.from({ length: totalFloors }, (_, idx) => formatFloorLabel(idx)),
+    });
+  });
+
+  // Map `properties` rows to Units and merge/link into Houses
   const unitToHouseId = new Map<string, string>();
   const rawPropById = new Map<string, SupabasePropertyRow>();
 
   const units: Unit[] = propRows.map((row) => {
     rawPropById.set(row.id, row);
-    const existingMeta = deriveHouseMeta(row);
-    const existingHouse = housesMap.get(existingMeta.houseId);
-    const { unit, house } = mapPropertyRowToUnitAndHouse(row, undefined, existingHouse);
+    const uMeta = unitMetaMap[row.id];
+    const derived = deriveHouseMeta(row);
+    const targetHouseId = uMeta?.property_id || derived.houseId;
+    const existingHouse = housesMap.get(targetHouseId);
+    const { unit, house } = mapPropertyRowToUnitAndHouse(
+      row,
+      undefined,
+      existingHouse,
+      uMeta
+    );
     unitToHouseId.set(row.id, house.property_id);
     housesMap.set(house.property_id, house);
     return unit;
@@ -411,12 +664,12 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
 
   const tenants: TenantRecord[] = tenantRows.map((t) => {
     const houseId = unitToHouseId.get(t.property_id) || t.property_id;
-    return mapTenantRow(t, houseId);
+    return mapTenantRow(t, houseId, undefined, tenantMetaMap[t.id]);
   });
 
   const tenantById = new Map(tenants.map((t) => [t.id, t]));
 
-  // Link active tenant to unit and update latest water reading
+  // Link active tenant to unit and update latest water readings
   const latestReadingByUnit = new Map<string, SupabaseUtilityRow>();
   readingRows.forEach((r) => {
     const prev = latestReadingByUnit.get(r.property_id);
@@ -430,10 +683,18 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     if (activeT) {
       u.current_tenant_id = activeT.id;
       u.status = 'OCCUPIED';
+    } else {
+      u.current_tenant_id = null;
+      u.status = 'VACANT';
     }
     const latestR = latestReadingByUnit.get(u.unit_id);
     if (latestR) {
-      u.last_water_reading_1 = toNum(latestR.water_curr_reading, 0);
+      u.last_water_reading_1 = toNum(latestR.water_curr_reading, u.last_water_reading_1);
+      const latestMeta =
+        utilityMetaMap[`${u.unit_id}::${fromSqlBillingMonth(latestR.billing_month)}`];
+      if (latestMeta?.curr_reading_2 !== undefined) {
+        u.last_water_reading_2 = toNum(latestMeta.curr_reading_2, u.last_water_reading_2);
+      }
     }
   });
 
@@ -444,14 +705,24 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
 
   const utilityReadings: UtilityReading[] = readingRows.map((r) => {
     const houseId = unitToHouseId.get(r.property_id) || r.property_id;
-    return mapUtilityRow(r, houseId, tenants);
+    const monthKey = fromSqlBillingMonth(r.billing_month);
+    const uMeta = utilityMetaMap[`${r.property_id}::${monthKey}`];
+    return mapUtilityRow(r, houseId, tenants, undefined, uMeta);
   });
 
   const invoices: InvoiceRecord[] = invoiceRows.map((inv) => {
+    const invMeta = invoiceMetaMap[inv.id];
     const rawProp = rawPropById.get(inv.property_id);
-    const meta = rawProp ? deriveHouseMeta(rawProp) : null;
-    const houseId = meta?.houseId || inv.property_id;
-    const houseName = meta?.houseName || rawProp?.name || inv.property_id;
+    const derived = rawProp ? deriveHouseMeta(rawProp) : null;
+    const houseId =
+      invMeta?.property_id || unitToHouseId.get(inv.property_id) || derived?.houseId || inv.property_id;
+    const houseObj = housesMap.get(houseId);
+    const houseName =
+      invMeta?.property_name ||
+      houseObj?.property_name ||
+      derived?.houseName ||
+      rawProp?.name ||
+      inv.property_id;
     const unitObj = units.find((u) => u.unit_id === inv.property_id);
     const tenantObj = tenantById.get(inv.tenant_id);
     const monthStr = fromSqlBillingMonth(inv.billing_month);
@@ -461,16 +732,156 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     const houseMaint = houseMaintenanceBills.find(
       (m) => m.property_id === houseId && m.billing_month === monthStr
     );
-    const houseUnitCount = Math.max(
-      1,
-      units.filter((u) => u.property_id === houseId).length
-    );
+
+    const occupiedCount = units.filter(
+      (u) => u.property_id === houseId && u.status === 'OCCUPIED'
+    ).length;
+    const houseUnitCount =
+      invMeta?.building_unit_count !== undefined
+        ? toNum(invMeta.building_unit_count, occupiedCount)
+        : occupiedCount;
+    const isUnitOccupied = unitObj
+      ? unitObj.status === 'OCCUPIED'
+      : Boolean(tenantObj?.is_active);
+    const effectiveDivisor = houseUnitCount > 0 ? houseUnitCount : occupiedCount;
+
     const status = normalizePaymentStatus(inv.payment_status);
-    const totalPayable = toNum(inv.total_payable, 0);
     const isLocked = isInvoiceLockedStatus(status);
-    const amountPaid = status === 'Paid & Closed' ? totalPayable : 0;
-    const balanceDue = Math.max(0, totalPayable - amountPaid);
-    const ebPaidToOwner = status === 'Paid & Closed';
+
+    const rentAmount =
+      toNum(inv.rent_amount, 0) > 0
+        ? toNum(inv.rent_amount, 0)
+        : invMeta?.rent_amount !== undefined
+          ? toNum(invMeta.rent_amount, 0)
+          : tenantObj && tenantObj.lease_type !== 'Lease'
+            ? toNum(tenantObj.monthly_rent, 0)
+            : 0;
+
+    const waterPrev1 = invMeta?.water_prev_1 ?? readingObj?.prev_reading_1 ?? 0;
+    const waterCurr1 = invMeta?.water_curr_1 ?? readingObj?.curr_reading_1 ?? 0;
+    const waterPrev2 = invMeta?.water_prev_2 ?? readingObj?.prev_reading_2 ?? 0;
+    const waterCurr2 = invMeta?.water_curr_2 ?? readingObj?.curr_reading_2 ?? 0;
+    const waterRate =
+      invMeta?.water_rate ?? tenantObj?.water_charge ?? readingObj?.water_rate ?? 45;
+    const waterNetUnits =
+      invMeta?.water_net_units ??
+      readingObj?.net_consumption ??
+      Math.max(0, waterCurr1 - waterPrev1) + Math.max(0, waterCurr2 - waterPrev2);
+
+    const waterAmount =
+      toNum(inv.water_amount, 0) > 0
+        ? toNum(inv.water_amount, 0)
+        : invMeta?.water_amount !== undefined && toNum(invMeta.water_amount, 0) > 0
+          ? toNum(invMeta.water_amount, 0)
+          : readingObj?.water_bill_amount && readingObj.water_bill_amount > 0
+            ? readingObj.water_bill_amount
+            : Math.round(waterNetUnits * waterRate);
+
+    const ebAmount =
+      toNum(inv.eb_amount, 0) > 0
+        ? toNum(inv.eb_amount, 0)
+        : invMeta?.eb_amount !== undefined && toNum(invMeta.eb_amount, 0) > 0
+          ? toNum(invMeta.eb_amount, 0)
+          : readingObj?.eb_bill_amount ?? 0;
+
+    const tenantCleaningFee =
+      invMeta?.tenant_cleaning_fee ?? tenantObj?.monthly_maintenance_charge ?? 0;
+
+    const computedBldgShare =
+      houseMaint && effectiveDivisor > 0 && isUnitOccupied
+        ? Math.round(houseMaint.total_house_maintenance / effectiveDivisor)
+        : 0;
+    const bldgShare =
+      toNum(inv.maintenance_share, 0) > 0
+        ? toNum(inv.maintenance_share, 0)
+        : invMeta?.building_maintenance_share !== undefined
+          ? toNum(invMeta.building_maintenance_share, 0)
+          : computedBldgShare;
+
+    const computedMotorShare =
+      houseMaint && effectiveDivisor > 0 && isUnitOccupied
+        ? Math.round(houseMaint.common_eb_amount / effectiveDivisor)
+        : 0;
+    const motorBillAmount =
+      invMeta?.motor_bill_amount !== undefined
+        ? toNum(invMeta.motor_bill_amount, 0)
+        : bldgShare > 0
+          ? Math.min(bldgShare, computedMotorShare)
+          : 0;
+
+    const carriedForward = toNum(invMeta?.carried_forward_balance, 0);
+    const othersAmount =
+      invMeta?.others_amount !== undefined
+        ? toNum(invMeta.others_amount, 0)
+        : Math.max(0, bldgShare - motorBillAmount) + carriedForward;
+
+    const bldgItems =
+      invMeta?.building_maintenance_items && invMeta.building_maintenance_items.length > 0
+        ? invMeta.building_maintenance_items
+        : houseMaint
+          ? [
+              {
+                name: `Common Motor Electricity (${houseObj?.utility_provider || 'EB'})`,
+                amount: houseMaint.common_eb_amount,
+              },
+              ...houseMaint.additional_charges.map((c) => ({
+                name: c.charge_name,
+                amount: c.charge_amount,
+              })),
+            ]
+          : [];
+
+    const ebCollectionMode: EbCollectionMode =
+      invMeta?.eb_collection_mode ||
+      (status === 'Paid & Closed' ? 'Paid to Owner' : 'Unpaid');
+    const ebPaidToOwner =
+      invMeta?.eb_paid_to_owner !== undefined
+        ? Boolean(invMeta.eb_paid_to_owner)
+        : ebCollectionMode === 'Paid to Owner';
+    const ebPaidDate = invMeta?.eb_paid_date ?? null;
+
+    const totalBillValue =
+      invMeta?.total_bill_value !== undefined && toNum(invMeta.total_bill_value, 0) > 0
+        ? toNum(invMeta.total_bill_value, 0)
+        : rentAmount +
+          tenantCleaningFee +
+          bldgShare +
+          waterAmount +
+          ebAmount +
+          carriedForward;
+
+    const computedPayable =
+      rentAmount +
+      tenantCleaningFee +
+      bldgShare +
+      waterAmount +
+      (ebPaidToOwner ? ebAmount : 0) +
+      carriedForward;
+
+    const totalPayable =
+      toNum(inv.total_payable, 0) > 0
+        ? toNum(inv.total_payable, 0)
+        : invMeta?.total_payable_to_owner !== undefined &&
+            toNum(invMeta.total_payable_to_owner, 0) > 0
+          ? toNum(invMeta.total_payable_to_owner, 0)
+          : computedPayable;
+
+    const amountPaid =
+      invMeta?.amount_paid !== undefined
+        ? toNum(invMeta.amount_paid, 0)
+        : status === 'Paid & Closed'
+          ? totalPayable
+          : 0;
+    const balanceDue =
+      invMeta?.balance_due !== undefined
+        ? toNum(invMeta.balance_due, 0)
+        : status === 'Paid & Closed'
+          ? 0
+          : Math.max(0, totalPayable - amountPaid);
+
+    const dynamicUnitName = unitObj
+      ? getUnitDisplayName(unitObj, tenants)
+      : invMeta?.unit_name || tenantObj?.full_name || derived?.unitName || inv.property_id;
 
     return {
       id: inv.id,
@@ -480,59 +891,55 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       unit_id: inv.property_id,
       tenant_id: inv.tenant_id,
       billing_month: monthStr,
-      unit_name: unitObj?.unit_name || meta?.unitName || inv.property_id,
+      unit_name: dynamicUnitName,
       unit_type: unitObj?.unit_type || '2BHK',
       floor: unitObj?.floor || 'Ground Floor',
       tenant_name: tenantObj?.full_name || 'Tenant',
       whatsapp_phone: tenantObj?.whatsapp_phone || '',
       lease_type: tenantObj?.lease_type || 'Rental',
-      rent_amount: toNum(inv.rent_amount, 0),
-      tenant_cleaning_fee: tenantObj?.monthly_maintenance_charge ?? 0,
-      building_maintenance_total: houseMaint?.total_house_maintenance ?? 0,
+      rent_amount: rentAmount,
+      tenant_cleaning_fee: tenantCleaningFee,
+      building_maintenance_total:
+        invMeta?.building_maintenance_total ?? houseMaint?.total_house_maintenance ?? 0,
       building_unit_count: houseUnitCount,
-      building_maintenance_share: toNum(inv.maintenance_share, 0),
-      building_maintenance_items: [],
-      eb_amount: toNum(inv.eb_amount, 0),
+      building_maintenance_share: bldgShare,
+      building_maintenance_items: bldgItems,
+      eb_amount: ebAmount,
       eb_paid_to_owner: ebPaidToOwner,
-      eb_collection_mode: ebPaidToOwner ? 'Paid to Owner' : 'Unpaid',
-      eb_paid_date: null,
-      water_prev_1: readingObj?.prev_reading_1 ?? 0,
-      water_curr_1: readingObj?.curr_reading_1 ?? 0,
-      water_prev_2: 0,
-      water_curr_2: 0,
-      water_net_units: readingObj?.net_consumption ?? 0,
-      water_rate: tenantObj?.water_charge ?? readingObj?.water_rate ?? 45,
-      water_amount: toNum(inv.water_amount, 0),
-      carried_forward_balance: 0,
-      total_bill_value:
-        toNum(inv.rent_amount, 0) +
-        toNum(inv.eb_amount, 0) +
-        toNum(inv.water_amount, 0) +
-        toNum(inv.maintenance_share, 0),
+      eb_collection_mode: ebCollectionMode,
+      eb_paid_date: ebPaidDate,
+      water_prev_1: waterPrev1,
+      water_curr_1: waterCurr1,
+      water_prev_2: waterPrev2,
+      water_curr_2: waterCurr2,
+      water_net_units: waterNetUnits,
+      water_rate: waterRate,
+      water_amount: waterAmount,
+      carried_forward_balance: carriedForward,
+      total_bill_value: totalBillValue,
       total_payable_to_owner: totalPayable,
       amount_paid: amountPaid,
       balance_due: balanceDue,
       payment_status: status,
       is_locked: isLocked,
-      keb_account_id: unitObj?.eb_rr_number || '',
-      water_reference: buildDefaultWaterReference({
-        waterRr1: unitObj?.water_rr_number,
-        prev1: readingObj?.prev_reading_1 ?? 0,
-        curr1: readingObj?.curr_reading_1 ?? 0,
-      }),
-      generated_at: new Date().toISOString(),
-      paid_at: null,
-      closed_at: isLocked ? new Date().toISOString() : null,
+      keb_account_id: invMeta?.keb_account_id || unitObj?.eb_rr_number || '',
+      water_reference:
+        invMeta?.water_reference ||
+        buildDefaultWaterReference({
+          waterRr1: unitObj?.water_rr_number,
+          waterRr2: unitObj?.water_rr_number2,
+          prev1: waterPrev1,
+          curr1: waterCurr1,
+          prev2: waterPrev2,
+          curr2: waterCurr2,
+        }),
+      motor_bill_amount: motorBillAmount,
+      others_amount: othersAmount,
+      generated_at: invMeta?.generated_at || new Date().toISOString(),
+      paid_at: invMeta?.paid_at ?? null,
+      closed_at: invMeta?.closed_at ?? (isLocked ? new Date().toISOString() : null),
     };
   });
-
-  // Settings
-  const settingsMap = new Map<string, string>();
-  if (Array.isArray(settingsRes.data)) {
-    settingsRes.data.forEach((row: { key: string; value: string }) => {
-      settingsMap.set(row.key, String(row.value || ''));
-    });
-  }
 
   const settings: AppSettings = {
     merchant_name: settingsMap.get('merchant_name') || 'SRKP Enterprise Estate',
@@ -575,22 +982,56 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
   };
 }
 
+export async function upsertHouseOnlyToSupabase(
+  house: PropertyHouse
+): Promise<PropertyHouse> {
+  const existingHouses = await readJsonSettingFromSupabase<PropertyHouse[]>(
+    SETTINGS_KEY_HOUSES,
+    []
+  );
+  const totalFloors = Math.max(1, Math.round(house.total_floors || 1));
+  const normalized: PropertyHouse = {
+    ...house,
+    total_floors: totalFloors,
+    floors:
+      house.floors && house.floors.length > 0
+        ? house.floors
+        : Array.from({ length: totalFloors }, (_, idx) => formatFloorLabel(idx)),
+  };
+  const nextHouses = [
+    ...existingHouses.filter((h) => h.property_id !== normalized.property_id),
+    normalized,
+  ];
+  await writeJsonSettingToSupabase(SETTINGS_KEY_HOUSES, nextHouses);
+  return normalized;
+}
+
+export async function deleteHouseOnlyFromSupabase(houseId: string): Promise<void> {
+  const existingHouses = await readJsonSettingFromSupabase<PropertyHouse[]>(
+    SETTINGS_KEY_HOUSES,
+    []
+  );
+  const nextHouses = existingHouses.filter((h) => h.property_id !== houseId);
+  await writeJsonSettingToSupabase(SETTINGS_KEY_HOUSES, nextHouses);
+}
+
 export async function upsertPropertyToSupabase(
   unit: Unit,
   house?: PropertyHouse
 ): Promise<{ unit: Unit; house: PropertyHouse }> {
   const client = requireSupabaseClient();
   const houseName = house?.property_name || unit.property_id;
+  const originalName = (unit.default_unit_name || unit.unit_name || 'Unit 1').trim();
   const row: SupabasePropertyRow = {
     id: unit.unit_id,
-    name: buildComposedPropertyName(houseName, unit.unit_name),
+    name: buildComposedPropertyName(houseName, originalName),
     address: unit.address || house?.address || '',
     floor: unit.floor || 'Ground Floor',
     eb_rr_number: unit.eb_rr_number || house?.common_eb_rr_number || '',
     water_rr_number: unit.water_rr_number || '',
     water_rr_number2: unit.water_rr_number2 || '',
-    base_rent: toNum(unit.base_rent, 0),
-    security_deposit: toNum(unit.security_deposit, 0),
+    base_rent: 0,
+    security_deposit: 0,
     status: unit.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
   };
 
@@ -609,7 +1050,26 @@ export async function upsertPropertyToSupabase(
     throw new Error('Supabase did not return the saved property record.');
   }
 
-  return mapPropertyRowToUnitAndHouse(data as SupabasePropertyRow, unit, house);
+  const unitMetaMap = await readJsonSettingFromSupabase<Record<string, UnitMetaEntry>>(
+    SETTINGS_KEY_UNIT_META,
+    {}
+  );
+  const savedUnitMeta: UnitMetaEntry = {
+    property_id: unit.property_id,
+    default_unit_name: originalName,
+    unit_type: unit.unit_type || '2BHK',
+    last_water_reading_1: toNum(unit.last_water_reading_1, 0),
+    last_water_reading_2: toNum(unit.last_water_reading_2, 0),
+  };
+  unitMetaMap[unit.unit_id] = savedUnitMeta;
+  await writeJsonSettingToSupabase(SETTINGS_KEY_UNIT_META, unitMetaMap);
+
+  return mapPropertyRowToUnitAndHouse(
+    data as SupabasePropertyRow,
+    { ...unit, default_unit_name: originalName, unit_name: originalName },
+    house,
+    savedUnitMeta
+  );
 }
 
 export async function deletePropertyFromSupabase(propertyRowId: string): Promise<string> {
@@ -622,6 +1082,16 @@ export async function deletePropertyFromSupabase(propertyRowId: string): Promise
   if (error) {
     throw new Error(formatErrorMessage(error, 'Failed deleting property from Supabase.'));
   }
+
+  const unitMetaMap = await readJsonSettingFromSupabase<Record<string, UnitMetaEntry>>(
+    SETTINGS_KEY_UNIT_META,
+    {}
+  );
+  if (unitMetaMap[propertyRowId]) {
+    delete unitMetaMap[propertyRowId];
+    await writeJsonSettingToSupabase(SETTINGS_KEY_UNIT_META, unitMetaMap);
+  }
+
   return (data?.[0] as { id?: string } | undefined)?.id || propertyRowId;
 }
 
@@ -663,6 +1133,22 @@ export async function upsertTenantToSupabase(
     throw new Error('Supabase did not return the saved tenant record.');
   }
 
+  // Persist tenure, lease_type, cleaning charge & initial readings in settings metadata
+  const tenantMetaMap = await readJsonSettingFromSupabase<Record<string, TenantMetaEntry>>(
+    SETTINGS_KEY_TENANT_META,
+    {}
+  );
+  const savedMeta: TenantMetaEntry = {
+    tenure_months: toNum(tenant.tenure_months, 12),
+    lease_type: tenant.lease_type,
+    monthly_maintenance_charge: toNum(tenant.monthly_maintenance_charge, 0),
+    initial_water_reading_1: toNum(tenant.initial_water_reading_1, 0),
+    initial_water_reading_2: toNum(tenant.initial_water_reading_2, 0),
+    agreement_url: tenant.agreement_url || '',
+  };
+  tenantMetaMap[tenant.id] = savedMeta;
+  await writeJsonSettingToSupabase(SETTINGS_KEY_TENANT_META, tenantMetaMap);
+
   // Keep property occupancy status synced
   const targetStatus: 'OCCUPIED' | 'VACANT' = data.is_active ? 'OCCUPIED' : 'VACANT';
   const { data: propData, error: propErr } = await client
@@ -679,7 +1165,7 @@ export async function upsertTenantToSupabase(
   }
 
   return {
-    tenant: mapTenantRow(data as SupabaseTenantRow, tenant.property_id, tenant),
+    tenant: mapTenantRow(data as SupabaseTenantRow, tenant.property_id, tenant, savedMeta),
     unitStatus: propData?.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
   };
 }
@@ -772,70 +1258,144 @@ export async function upsertUtilityReadingsToSupabase(
   }
 
   const existingIdMap = new Map<string, string>();
-  (existingRows || []).forEach((er: { id: string; property_id: string; billing_month: string }) => {
-    existingIdMap.set(
-      `${er.property_id}::${fromSqlBillingMonth(er.billing_month)}`,
-      er.id
-    );
-  });
+  (existingRows || []).forEach(
+    (er: { id: string; property_id: string; billing_month: string }) => {
+      existingIdMap.set(
+        `${er.property_id}::${fromSqlBillingMonth(er.billing_month)}`,
+        er.id
+      );
+    }
+  );
 
-  const rows: SupabaseUtilityRow[] = readings.map((r) => {
-    const activeTenant = tenants.find(
-      (t) => t.unit_id === r.unit_id && t.is_active
+  // Build upsert payload STRICTLY omitting generated column `water_net_units`
+  const buildRows = (includeCalculatedAmount: boolean): SupabaseUtilityWritePayload[] =>
+    readings.map((r) => {
+      const activeTenant = tenants.find(
+        (t) => t.unit_id === r.unit_id && t.is_active
+      );
+      const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
+      const netUnits =
+        Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
+        Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
+      const calculatedWater = Math.round(netUnits * rate);
+      const existingId = existingIdMap.get(`${r.unit_id}::${r.billing_month}`);
+
+      const base: SupabaseUtilityWritePayload = {
+        id: existingId || r.id,
+        tenant_id: r.tenant_id || activeTenant?.id || null,
+        property_id: r.unit_id,
+        billing_month: toSqlBillingMonth(r.billing_month),
+        eb_prev_reading: toNum(r.eb_prev_reading, 0),
+        eb_curr_reading: toNum(r.eb_curr_reading, 0),
+        eb_bill_amount: toNum(r.eb_bill_amount, 0),
+        eb_screenshot_url: r.eb_screenshot_url || '',
+        water_prev_reading: toNum(r.prev_reading_1, 0),
+        water_curr_reading: toNum(r.curr_reading_1, 0),
+        water_screenshot_url: r.water_screenshot_url || '',
+      };
+      if (includeCalculatedAmount) {
+        base.water_calculated_amount = calculatedWater;
+      }
+      return base;
+    });
+
+  const selectCols =
+    'id, tenant_id, property_id, billing_month, eb_prev_reading, eb_curr_reading, eb_bill_amount, eb_screenshot_url, water_prev_reading, water_curr_reading, water_net_units, water_calculated_amount, water_screenshot_url';
+
+  let res = await client
+    .from('utility_readings')
+    .upsert(buildRows(true), { onConflict: 'property_id,billing_month' })
+    .select(selectCols);
+
+  // If `water_calculated_amount` is also a GENERATED ALWAYS column (Postgres 428C9), retry with raw input columns only
+  if (res.error && isGeneratedColumnError(res.error)) {
+    res = await client
+      .from('utility_readings')
+      .upsert(buildRows(false), { onConflict: 'property_id,billing_month' })
+      .select(selectCols);
+  }
+
+  if (res.error) {
+    throw new Error(
+      formatErrorMessage(res.error, 'Failed saving utility readings in Supabase.')
     );
+  }
+  if (!res.data) {
+    throw new Error('Supabase did not return saved utility readings.');
+  }
+
+  // Persist dual water meter & rate metadata in settings
+  const utilityMetaMap = await readJsonSettingFromSupabase<Record<string, UtilityMetaEntry>>(
+    SETTINGS_KEY_UTILITY_META,
+    {}
+  );
+  readings.forEach((r) => {
+    const activeTenant = tenants.find((t) => t.unit_id === r.unit_id && t.is_active);
     const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
     const netUnits =
       Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
       Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
-    const calculatedWater = Math.round(netUnits * rate);
-    const existingId = existingIdMap.get(`${r.unit_id}::${r.billing_month}`);
-
-    return {
-      id: existingId || r.id,
-      tenant_id: r.tenant_id || activeTenant?.id || null,
-      property_id: r.unit_id,
-      billing_month: toSqlBillingMonth(r.billing_month),
-      eb_prev_reading: toNum(r.eb_prev_reading, 0),
-      eb_curr_reading: toNum(r.eb_curr_reading, 0),
-      eb_bill_amount: toNum(r.eb_bill_amount, 0),
-      eb_screenshot_url: r.eb_screenshot_url || '',
-      water_prev_reading: toNum(r.prev_reading_1, 0),
-      water_curr_reading: toNum(r.curr_reading_1, 0),
-      water_net_units: netUnits,
-      water_calculated_amount: calculatedWater,
-      water_screenshot_url: r.water_screenshot_url || '',
+    utilityMetaMap[`${r.unit_id}::${r.billing_month}`] = {
+      prev_reading_2: toNum(r.prev_reading_2, 0),
+      curr_reading_2: toNum(r.curr_reading_2, 0),
+      water_rate: rate,
+      water_bill_amount: Math.round(netUnits * rate),
+      eb_paid_to_owner: r.eb_paid_to_owner,
     };
   });
+  await writeJsonSettingToSupabase(SETTINGS_KEY_UTILITY_META, utilityMetaMap);
 
-  const { data, error } = await client
-    .from('utility_readings')
-    .upsert(rows, { onConflict: 'property_id,billing_month' })
-    .select(
-      'id, tenant_id, property_id, billing_month, eb_prev_reading, eb_curr_reading, eb_bill_amount, eb_screenshot_url, water_prev_reading, water_curr_reading, water_net_units, water_calculated_amount, water_screenshot_url'
-    );
-
-  if (error) {
-    throw new Error(
-      formatErrorMessage(error, 'Failed saving utility readings in Supabase.')
-    );
-  }
-  if (!data) {
-    throw new Error('Supabase did not return saved utility readings.');
-  }
-
-  return (data as SupabaseUtilityRow[]).map((row) => {
+  return (res.data as SupabaseUtilityRow[]).map((row) => {
+    const monthStr = fromSqlBillingMonth(row.billing_month);
     const prev = readings.find(
-      (r) =>
-        r.unit_id === row.property_id &&
-        r.billing_month === fromSqlBillingMonth(row.billing_month)
+      (r) => r.unit_id === row.property_id && r.billing_month === monthStr
     );
+    const uMeta = utilityMetaMap[`${row.property_id}::${monthStr}`];
     return mapUtilityRow(
       row,
       prev?.property_id || row.property_id,
       tenants,
-      prev
+      prev,
+      uMeta
     );
   });
+}
+
+function toInvoiceMetaEntry(invoice: InvoiceRecord): InvoiceMetaEntry {
+  return {
+    property_id: invoice.property_id,
+    property_name: invoice.property_name,
+    unit_name: invoice.unit_name,
+    tenant_cleaning_fee: toNum(invoice.tenant_cleaning_fee, 0),
+    building_maintenance_total: toNum(invoice.building_maintenance_total, 0),
+    building_unit_count: toNum(invoice.building_unit_count, 0),
+    building_maintenance_share: toNum(invoice.building_maintenance_share, 0),
+    building_maintenance_items: invoice.building_maintenance_items || [],
+    motor_bill_amount: toNum(invoice.motor_bill_amount, 0),
+    others_amount: toNum(invoice.others_amount, 0),
+    eb_amount: toNum(invoice.eb_amount, 0),
+    eb_paid_to_owner: Boolean(invoice.eb_paid_to_owner),
+    eb_collection_mode: invoice.eb_collection_mode,
+    eb_paid_date: invoice.eb_paid_date ?? null,
+    water_prev_1: toNum(invoice.water_prev_1, 0),
+    water_curr_1: toNum(invoice.water_curr_1, 0),
+    water_prev_2: toNum(invoice.water_prev_2, 0),
+    water_curr_2: toNum(invoice.water_curr_2, 0),
+    water_net_units: toNum(invoice.water_net_units, 0),
+    water_rate: toNum(invoice.water_rate, 45),
+    water_amount: toNum(invoice.water_amount, 0),
+    rent_amount: toNum(invoice.rent_amount, 0),
+    carried_forward_balance: toNum(invoice.carried_forward_balance, 0),
+    total_bill_value: toNum(invoice.total_bill_value, 0),
+    total_payable_to_owner: toNum(invoice.total_payable_to_owner, 0),
+    amount_paid: toNum(invoice.amount_paid, 0),
+    balance_due: toNum(invoice.balance_due, 0),
+    keb_account_id: invoice.keb_account_id || '',
+    water_reference: invoice.water_reference || '',
+    generated_at: invoice.generated_at,
+    paid_at: invoice.paid_at ?? null,
+    closed_at: invoice.closed_at ?? null,
+  };
 }
 
 function mergeInvoiceWithDbRow(
@@ -843,7 +1403,10 @@ function mergeInvoiceWithDbRow(
   dbRow: SupabaseInvoiceRow
 ): InvoiceRecord {
   const status = normalizePaymentStatus(dbRow.payment_status);
-  const totalPayable = toNum(dbRow.total_payable, baseInvoice.total_payable_to_owner);
+  const totalPayable =
+    toNum(dbRow.total_payable, 0) > 0
+      ? toNum(dbRow.total_payable, 0)
+      : baseInvoice.total_payable_to_owner;
   const isLocked = isInvoiceLockedStatus(status);
   const amountPaid =
     status === 'Paid & Closed'
@@ -854,6 +1417,19 @@ function mergeInvoiceWithDbRow(
   const balanceDue =
     status === 'Paid & Closed' ? 0 : Math.max(0, totalPayable - amountPaid);
 
+  const rentAmount =
+    toNum(dbRow.rent_amount, 0) > 0 ? toNum(dbRow.rent_amount, 0) : baseInvoice.rent_amount;
+  const ebAmount =
+    toNum(dbRow.eb_amount, 0) > 0 ? toNum(dbRow.eb_amount, 0) : baseInvoice.eb_amount;
+  const waterAmount =
+    toNum(dbRow.water_amount, 0) > 0
+      ? toNum(dbRow.water_amount, 0)
+      : baseInvoice.water_amount;
+  const bldgShare =
+    toNum(dbRow.maintenance_share, 0) > 0
+      ? toNum(dbRow.maintenance_share, 0)
+      : baseInvoice.building_maintenance_share;
+
   return {
     ...baseInvoice,
     id: dbRow.id,
@@ -861,13 +1437,10 @@ function mergeInvoiceWithDbRow(
     tenant_id: dbRow.tenant_id,
     unit_id: dbRow.property_id,
     billing_month: fromSqlBillingMonth(dbRow.billing_month),
-    rent_amount: toNum(dbRow.rent_amount, baseInvoice.rent_amount),
-    eb_amount: toNum(dbRow.eb_amount, baseInvoice.eb_amount),
-    water_amount: toNum(dbRow.water_amount, baseInvoice.water_amount),
-    building_maintenance_share: toNum(
-      dbRow.maintenance_share,
-      baseInvoice.building_maintenance_share
-    ),
+    rent_amount: rentAmount,
+    eb_amount: ebAmount,
+    water_amount: waterAmount,
+    building_maintenance_share: bldgShare,
     total_payable_to_owner: totalPayable,
     amount_paid: amountPaid,
     balance_due: balanceDue,
@@ -935,7 +1508,15 @@ export async function insertInvoiceToSupabase(
     throw new Error('Supabase did not return the created invoice record.');
   }
 
-  return mergeInvoiceWithDbRow(invoice, data as SupabaseInvoiceRow);
+  const merged = mergeInvoiceWithDbRow(invoice, data as SupabaseInvoiceRow);
+  const invoiceMetaMap = await readJsonSettingFromSupabase<Record<string, InvoiceMetaEntry>>(
+    SETTINGS_KEY_INVOICE_META,
+    {}
+  );
+  invoiceMetaMap[merged.id] = toInvoiceMetaEntry(merged);
+  await writeJsonSettingToSupabase(SETTINGS_KEY_INVOICE_META, invoiceMetaMap);
+
+  return merged;
 }
 
 export async function upsertInvoiceToSupabase(
@@ -971,7 +1552,15 @@ export async function upsertInvoiceToSupabase(
     throw new Error('Supabase did not return the updated invoice record.');
   }
 
-  return mergeInvoiceWithDbRow(invoice, data as SupabaseInvoiceRow);
+  const merged = mergeInvoiceWithDbRow(invoice, data as SupabaseInvoiceRow);
+  const invoiceMetaMap = await readJsonSettingFromSupabase<Record<string, InvoiceMetaEntry>>(
+    SETTINGS_KEY_INVOICE_META,
+    {}
+  );
+  invoiceMetaMap[merged.id] = toInvoiceMetaEntry(merged);
+  await writeJsonSettingToSupabase(SETTINGS_KEY_INVOICE_META, invoiceMetaMap);
+
+  return merged;
 }
 
 export async function saveAppSettingsToSupabase(

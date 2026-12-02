@@ -1,7 +1,11 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { InvoiceRecord } from '../types/estate';
-import { formatBillingMonthLabel, getInvoiceBreakdown } from './billingEngine';
+import type { InvoiceRecord, Unit } from '../types/estate';
+import {
+  formatBillingMonthLabel,
+  formatUnitEbDisplay,
+  getInvoiceBreakdown,
+} from './billingEngine';
 
 function formatPdfINR(amount: number): string {
   const formatted = new Intl.NumberFormat('en-IN', {
@@ -12,6 +16,7 @@ function formatPdfINR(amount: number): string {
 
 export interface ExportInvoicesPdfOptions {
   invoices: InvoiceRecord[];
+  units?: Unit[];
   filterSummary: string;
   reportTitle?: string;
   fileName?: string;
@@ -19,6 +24,7 @@ export interface ExportInvoicesPdfOptions {
 
 export function exportInvoicesSummaryPdf({
   invoices,
+  units = [],
   filterSummary,
   reportTitle = 'SRKP Rental Management — Invoice Summary Report',
   fileName = 'SRKP-Rental-Tool-Invoices.pdf',
@@ -70,6 +76,8 @@ export function exportInvoicesSummaryPdf({
   let sumEb = 0;
   let sumCollected = 0;
 
+  const unitById = new Map(units.map((u) => [u.unit_id, u]));
+
   const rows = invoices.map((inv) => {
     const b = getInvoiceBreakdown(inv);
     sumRent += b.rent;
@@ -81,13 +89,22 @@ export function exportInvoicesSummaryPdf({
     sumEb += b.eb;
     sumCollected += Math.round(inv.amount_paid || 0);
 
+    const matchedUnit = unitById.get(inv.unit_id);
+    const ebDisplay = matchedUnit
+      ? formatUnitEbDisplay(matchedUnit.eb_rr_number, matchedUnit.eb_account_number)
+      : (inv.keb_account_id || '').trim() || 'N/A';
+
     const hasDistinctUnitName =
       inv.unit_name &&
       inv.tenant_name &&
       inv.unit_name.trim().toLowerCase() !== inv.tenant_name.trim().toLowerCase();
-    const unitAndTenantCell = hasDistinctUnitName
+    const baseUnitLine = hasDistinctUnitName
       ? `${inv.unit_name} (${inv.floor})\n${inv.tenant_name}`
       : `${inv.tenant_name || inv.unit_name} (${inv.floor})`;
+    const unitAndTenantCell =
+      ebDisplay && ebDisplay !== 'N/A'
+        ? `${baseUnitLine}\n${ebDisplay}`
+        : baseUnitLine;
 
     return [
       unitAndTenantCell,

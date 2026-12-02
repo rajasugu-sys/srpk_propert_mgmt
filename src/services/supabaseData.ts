@@ -23,6 +23,7 @@ import {
   calculateLeaseEndDate,
   calculateUnitBuildingShares,
   formatFloorLabel,
+  formatUnitEbDisplay,
   fromSqlBillingMonth,
   getFloorSortRank,
   getUnitDisplayName,
@@ -38,6 +39,7 @@ export interface SupabasePropertyRow {
   address: string;
   floor: string;
   eb_rr_number: string;
+  eb_account_number?: string;
   water_rr_number: string;
   water_rr_number2: string;
   base_rent: number;
@@ -123,6 +125,7 @@ interface UnitMetaEntry {
   property_id?: string;
   default_unit_name?: string;
   unit_type?: string;
+  eb_account_number?: string;
   last_water_reading_1?: number;
   last_water_reading_2?: number;
 }
@@ -368,6 +371,12 @@ export function mapPropertyRowToUnitAndHouse(
       inferUnitType(originalUnitName, '2BHK'),
     floor: row.floor || 'Ground Floor',
     eb_rr_number: row.eb_rr_number || '',
+    eb_account_number:
+      (row.eb_account_number ??
+        unitMeta?.eb_account_number ??
+        existingUnit?.eb_account_number ??
+        '') ||
+      undefined,
     water_rr_number: row.water_rr_number || '',
     water_rr_number2: row.water_rr_number2 || undefined,
     base_rent: toNum(row.base_rent, 0),
@@ -561,6 +570,11 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     throw new Error('Authentication required: no active Supabase session found.');
   }
 
+  const BASE_PROP_SELECT =
+    'id, name, address, floor, eb_rr_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status';
+  const EXTENDED_PROP_SELECT =
+    'id, name, address, floor, eb_rr_number, eb_account_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status';
+
   const BASE_TENANT_SELECT =
     'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount';
   const EXTENDED_TENANT_SELECT = `${BASE_TENANT_SELECT}, common_eb_mode, fixed_common_eb_amount`;
@@ -576,9 +590,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
   ] = await Promise.all([
     client
       .from('properties')
-      .select(
-        'id, name, address, floor, eb_rr_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status'
-      )
+      .select(EXTENDED_PROP_SELECT)
       .order('name', { ascending: true }),
     client
       .from('tenants')
@@ -609,6 +621,17 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       .order('expense_date', { ascending: false }),
   ]);
 
+  let resolvedPropRows = (propsRes.data || null) as SupabasePropertyRow[] | null;
+  let resolvedPropError = propsRes.error;
+  if (resolvedPropError && isMissingColumnError(resolvedPropError)) {
+    const fallbackPropsRes = await client
+      .from('properties')
+      .select(BASE_PROP_SELECT)
+      .order('name', { ascending: true });
+    resolvedPropRows = (fallbackPropsRes.data || null) as SupabasePropertyRow[] | null;
+    resolvedPropError = fallbackPropsRes.error;
+  }
+
   let resolvedTenantRows = (tenantsRes.data || null) as SupabaseTenantRow[] | null;
   let resolvedTenantError = tenantsRes.error;
 
@@ -621,8 +644,8 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     resolvedTenantError = fallbackTenantsRes.error;
   }
 
-  if (propsRes.error) {
-    throw new Error(formatErrorMessage(propsRes.error, 'Failed loading properties.'));
+  if (resolvedPropError) {
+    throw new Error(formatErrorMessage(resolvedPropError, 'Failed loading properties.'));
   }
   if (resolvedTenantError) {
     throw new Error(formatErrorMessage(resolvedTenantError, 'Failed loading tenants.'));
@@ -676,7 +699,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     {}
   );
 
-  const propRows = (propsRes.data || []) as SupabasePropertyRow[];
+  const propRows = resolvedPropRows || [];
   const tenantRows = resolvedTenantRows || [];
   const maintRows = (maintRes.data || []) as SupabaseMaintenanceRow[];
   const readingRows = (readingsRes.data || []) as SupabaseUtilityRow[];
@@ -985,7 +1008,9 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       balance_due: balanceDue,
       payment_status: status,
       is_locked: isLocked,
-      keb_account_id: invMeta?.keb_account_id || unitObj?.eb_rr_number || '',
+      keb_account_id: unitObj
+        ? formatUnitEbDisplay(unitObj.eb_rr_number, unitObj.eb_account_number)
+        : invMeta?.keb_account_id || '',
       water_reference:
         invMeta?.water_reference ||
         buildDefaultWaterReference({
@@ -1085,7 +1110,7 @@ export async function upsertPropertyToSupabase(
   const client = requireSupabaseClient();
   const houseName = house?.property_name || unit.property_id;
   const originalName = (unit.default_unit_name || unit.unit_name || 'Unit 1').trim();
-  const row: SupabasePropertyRow = {
+  const baseRow: SupabasePropertyRow = {
     id: unit.unit_id,
     name: buildComposedPropertyName(houseName, originalName),
     address: unit.address || house?.address || '',
@@ -1098,13 +1123,35 @@ export async function upsertPropertyToSupabase(
     status: unit.status === 'OCCUPIED' ? 'OCCUPIED' : 'VACANT',
   };
 
-  const { data, error } = await client
+  const trimmedEbAcct = (unit.eb_account_number || '').trim();
+  const extendedRow: SupabasePropertyRow = {
+    ...baseRow,
+    eb_account_number: trimmedEbAcct,
+  };
+
+  const baseSelectCols =
+    'id, name, address, floor, eb_rr_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status';
+  const extendedSelectCols =
+    'id, name, address, floor, eb_rr_number, eb_account_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status';
+
+  const firstRes = await client
     .from('properties')
-    .upsert(row, { onConflict: 'id' })
-    .select(
-      'id, name, address, floor, eb_rr_number, water_rr_number, water_rr_number2, base_rent, security_deposit, status'
-    )
+    .upsert(extendedRow, { onConflict: 'id' })
+    .select(extendedSelectCols)
     .single();
+
+  let data = (firstRes.data || null) as SupabasePropertyRow | null;
+  let error = firstRes.error;
+
+  if (error && isMissingColumnError(error)) {
+    const fallbackRes = await client
+      .from('properties')
+      .upsert(baseRow, { onConflict: 'id' })
+      .select(baseSelectCols)
+      .single();
+    data = (fallbackRes.data || null) as SupabasePropertyRow | null;
+    error = fallbackRes.error;
+  }
 
   if (error) {
     throw new Error(formatErrorMessage(error, 'Failed saving property in Supabase.'));
@@ -1121,6 +1168,7 @@ export async function upsertPropertyToSupabase(
     property_id: unit.property_id,
     default_unit_name: originalName,
     unit_type: unit.unit_type || '2BHK',
+    eb_account_number: trimmedEbAcct || undefined,
     last_water_reading_1: toNum(unit.last_water_reading_1, 0),
     last_water_reading_2: toNum(unit.last_water_reading_2, 0),
   };
@@ -1128,8 +1176,13 @@ export async function upsertPropertyToSupabase(
   await writeJsonSettingToSupabase(SETTINGS_KEY_UNIT_META, unitMetaMap);
 
   return mapPropertyRowToUnitAndHouse(
-    data as SupabasePropertyRow,
-    { ...unit, default_unit_name: originalName, unit_name: originalName },
+    data,
+    {
+      ...unit,
+      default_unit_name: originalName,
+      unit_name: originalName,
+      eb_account_number: trimmedEbAcct || undefined,
+    },
     house,
     savedUnitMeta
   );
@@ -1640,6 +1693,16 @@ export async function insertInvoiceToSupabase(
 export async function upsertInvoiceToSupabase(
   invoice: InvoiceRecord
 ): Promise<InvoiceRecord> {
+  const ebAmt = toNum(invoice.eb_amount, 0);
+  const isEbPaid =
+    invoice.eb_collection_mode === 'Paid to Owner' ||
+    invoice.eb_collection_mode === 'Paid Directly' ||
+    Boolean(invoice.eb_paid_to_owner);
+  if (isInvoiceLockedStatus(invoice.payment_status) && ebAmt > 0 && !isEbPaid) {
+    throw new Error(
+      'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
+    );
+  }
   const client = requireSupabaseClient();
   const row: SupabaseInvoiceRow = {
     id: invoice.id,

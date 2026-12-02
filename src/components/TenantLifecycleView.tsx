@@ -35,6 +35,7 @@ import {
   formatBillingMonthLabel,
   formatINR,
   formatTenureReminderWhatsApp,
+  formatUnitEbDisplay,
   getTenureRemainingInfo,
   getUnitOriginalName,
   monthsToYearsInput,
@@ -1057,6 +1058,11 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                           <div className="text-[11px] text-slate-500">
                             {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
                           </div>
+                          {unit && (
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           <div className="font-mono text-slate-900">
@@ -1380,6 +1386,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                                 {formatINR(tenant.monthly_maintenance_charge)} · ₹{tenant.water_charge}/u
                               </span>
                             </div>
+                            {unit && (
+                              <div className="flex justify-between gap-2">
+                                <span className="shrink-0">EB Meter</span>
+                                <span className="font-mono font-semibold text-[#0f172a] text-right">
+                                  {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                                </span>
+                              </div>
+                            )}
                             {resolveTenantCommonEbMode(tenant) !== 'shared' && (
                               <div className="flex justify-between gap-2">
                                 <span>Common EB (Motor)</span>

@@ -40,6 +40,7 @@ import {
   formatCompactINR,
   formatINR,
   formatTenureReminderWhatsApp,
+  formatUnitEbDisplay,
   getFloorSortRank,
   getTenureRemainingInfo,
   getUnitDisplayName,
@@ -290,6 +291,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
           getUnitDisplayName(unit, tenants).toLowerCase().includes(q) ||
           unit.floor.toLowerCase().includes(q) ||
           unit.eb_rr_number.toLowerCase().includes(q) ||
+          (unit.eb_account_number || '').toLowerCase().includes(q) ||
           unit.water_rr_number.toLowerCase().includes(q) ||
           (unit.water_rr_number2 || '').toLowerCase().includes(q) ||
           (property?.property_name || '').toLowerCase().includes(q) ||
@@ -365,6 +367,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
     exportInvoicesSummaryPdf({
       invoices: matchingInvoices,
+      units,
       filterSummary: `Month: ${formatBillingMonthLabel(
         billingMonth
       )}  |  House: ${houseLabel}`,
@@ -733,13 +736,13 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
                       {/* Utility RR Numbers Grid */}
                       <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2.5 space-y-1.5 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-slate-500">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-500 shrink-0">
                             <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            <span>EB RR ({property?.utility_provider || 'EB'})</span>
+                            <span>EB ({property?.utility_provider || 'EB'})</span>
                           </span>
-                          <span className="font-mono font-semibold text-slate-900">
-                            {unit.eb_rr_number}
+                          <span className="font-mono font-semibold text-slate-900 text-right">
+                            {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2">
@@ -1454,6 +1457,17 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   {selectedTenantDetail.tenant.whatsapp_phone}
                 </span>
               </div>
+              {selectedTenantDetail.unit && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-gray-500 shrink-0">EB Meter</span>
+                  <span className="font-mono font-semibold text-[#0f172a] text-right">
+                    {formatUnitEbDisplay(
+                      selectedTenantDetail.unit.eb_rr_number,
+                      selectedTenantDetail.unit.eb_account_number
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">

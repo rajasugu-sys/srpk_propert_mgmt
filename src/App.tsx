@@ -89,6 +89,7 @@ import {
   buildDefaultWaterReference,
   calculateUnitBuildingShares,
   formatBillingMonthLabel,
+  formatUnitEbDisplay,
   getCurrentCycleMonthKey,
   getUnitDisplayName,
   getUnitOriginalName,
@@ -276,7 +277,9 @@ function recalculateOpenInvoices(
       total_payable_to_owner: totalPayableToOwner,
       amount_paid: cappedPaid,
       balance_due: balanceDue,
-      keb_account_id: unit?.eb_rr_number || inv.keb_account_id || '',
+      keb_account_id: unit
+        ? formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)
+        : inv.keb_account_id || '',
       water_reference: rebuiltWaterRef || inv.water_reference || '',
       motor_bill_amount: motorFromMaint,
       others_amount: othersFromMaint,

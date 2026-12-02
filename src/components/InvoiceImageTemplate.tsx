@@ -4,12 +4,14 @@ import {
   buildDefaultWaterReference,
   formatFullMonthYearLabel,
   formatINR,
+  formatUnitEbDisplay,
   getInvoiceBreakdown,
 } from '../utils/billingEngine';
 
 interface InvoiceImageTemplateProps {
   invoice: InvoiceRecord;
   ebAccountFallback?: string;
+  ebAccountNumberFallback?: string;
   waterRr1Fallback?: string;
   waterRr2Fallback?: string;
 }
@@ -37,6 +39,7 @@ const AMOUNT_CELL: React.CSSProperties = {
 export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
   invoice,
   ebAccountFallback = '',
+  ebAccountNumberFallback = '',
   waterRr1Fallback = '',
   waterRr2Fallback = '',
 }) => {
@@ -66,7 +69,14 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
           curr2: invoice.water_curr_2,
         });
 
-  const kebAccId = (invoice.keb_account_id || ebAccountFallback || '').trim();
+  const unitEbDisplay = formatUnitEbDisplay(
+    ebAccountFallback,
+    ebAccountNumberFallback
+  );
+  const kebAccId =
+    unitEbDisplay !== 'N/A'
+      ? unitEbDisplay
+      : (invoice.keb_account_id || '').trim();
 
   return (
     <div

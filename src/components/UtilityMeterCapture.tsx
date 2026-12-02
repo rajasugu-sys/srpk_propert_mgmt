@@ -21,6 +21,7 @@ import {
   formatBillingMonthLabel,
   formatFullMonthOnlyYearHeading,
   formatINR,
+  formatUnitEbDisplay,
   getFloorSortRank,
   getUnitDisplayName,
   getUnitOriginalName,
@@ -1057,11 +1058,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                     Electricity ({rowProp?.utility_provider || 'BESCOM'})
                                   </span>
                                 </div>
-                                <div className="text-[10px] font-mono text-slate-600 mt-0.5">
-                                  EB RR No:{' '}
-                                  <strong className="text-slate-800">
-                                    {rowUnit.eb_rr_number || '—'}
-                                  </strong>
+                                <div className="text-[10px] font-mono text-slate-700 mt-0.5 font-semibold">
+                                  {formatUnitEbDisplay(
+                                    rowUnit.eb_rr_number,
+                                    rowUnit.eb_account_number
+                                  )}
                                 </div>
                               </div>
 
@@ -1485,7 +1486,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                         <span className="text-[11px] font-bold text-[#0f172a] truncate">
                           {prop?.utility_provider || 'BESCOM'} ·{' '}
-                          <span className="font-mono">{unit.eb_rr_number}</span>
+                          <span className="font-mono">
+                            {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                          </span>
                         </span>
                       </div>
 

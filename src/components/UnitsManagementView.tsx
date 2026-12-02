@@ -91,6 +91,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
   const [unitType, setUnitType] = useState('2BHK');
   const [floor, setFloor] = useState('Ground Floor');
   const [ebRrNumber, setEbRrNumber] = useState('');
+  const [ebAccountNumber, setEbAccountNumber] = useState('');
   const [waterRrNumber, setWaterRrNumber] = useState('');
   const [waterRrNumber2, setWaterRrNumber2] = useState('');
   const [status, setStatus] = useState<UnitStatus>('VACANT');
@@ -217,6 +218,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setUnitType('2BHK');
     setFloor(floorOpts[0] || 'Ground Floor');
     setEbRrNumber('');
+    setEbAccountNumber('');
     setWaterRrNumber('');
     setWaterRrNumber2('');
     setStatus('VACANT');
@@ -231,6 +233,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
     setUnitType(unit.unit_type);
     setFloor(unit.floor);
     setEbRrNumber(unit.eb_rr_number);
+    setEbAccountNumber(unit.eb_account_number || '');
     setWaterRrNumber(unit.water_rr_number);
     setWaterRrNumber2(unit.water_rr_number2 || '');
     setStatus(unit.status);
@@ -271,6 +274,7 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
       unit_type: unitType.trim(),
       floor: floor.trim(),
       eb_rr_number: ebRrNumber.trim(),
+      eb_account_number: ebAccountNumber.trim() || undefined,
       water_rr_number: waterRrNumber.trim(),
       water_rr_number2: waterRrNumber2.trim() || undefined,
       base_rent: 0,
@@ -681,24 +685,48 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                               </div>
 
                               <div className="rounded-xl bg-gray-50 p-3 space-y-1.5 text-xs">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-gray-500">
-                                    EB RR ({property.utility_provider})
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="text-gray-500 shrink-0">
+                                    EB ({property.utility_provider})
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      copyValue(unit.eb_rr_number, `${unit.unit_id}-eb`)
-                                    }
-                                    className="inline-flex items-center gap-1 font-mono font-semibold text-[#0f172a] hover:text-[#489E44] cursor-pointer"
-                                  >
-                                    <span>{unit.eb_rr_number}</span>
-                                    {copiedKey === `${unit.unit_id}-eb` ? (
-                                      <Check className="w-3.5 h-3.5 text-[#489E44]" />
-                                    ) : (
-                                      <Copy className="w-3 h-3 text-gray-400" />
+                                  <div className="flex flex-wrap items-center justify-end gap-1.5 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        copyValue(unit.eb_rr_number, `${unit.unit_id}-eb`)
+                                      }
+                                      className="inline-flex items-center gap-1 font-mono font-semibold text-[#0f172a] hover:text-[#489E44] cursor-pointer"
+                                    >
+                                      <span>RR No: {unit.eb_rr_number}</span>
+                                      {copiedKey === `${unit.unit_id}-eb` ? (
+                                        <Check className="w-3.5 h-3.5 text-[#489E44]" />
+                                      ) : (
+                                        <Copy className="w-3 h-3 text-gray-400" />
+                                      )}
+                                    </button>
+                                    {unit.eb_account_number && (
+                                      <>
+                                        <span className="text-gray-300">|</span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            copyValue(
+                                              unit.eb_account_number || '',
+                                              `${unit.unit_id}-eb-acct`
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 font-mono font-semibold text-[#0f172a] hover:text-[#489E44] cursor-pointer"
+                                        >
+                                          <span>Acct ID: {unit.eb_account_number}</span>
+                                          {copiedKey === `${unit.unit_id}-eb-acct` ? (
+                                            <Check className="w-3.5 h-3.5 text-[#489E44]" />
+                                          ) : (
+                                            <Copy className="w-3 h-3 text-gray-400" />
+                                          )}
+                                        </button>
+                                      </>
                                     )}
-                                  </button>
+                                  </div>
                                 </div>
 
                                 <div className="flex items-center justify-between gap-2">
@@ -1068,18 +1096,32 @@ export const UnitsManagementView: React.FC<UnitsManagementViewProps> = ({
                 Tenancy Status defaults to VACANT and updates automatically when a tenant is onboarded or moved out.
               </p>
 
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Unit EB RR Number *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={ebRrNumber}
-                  onChange={(e) => setEbRrNumber(e.target.value)}
-                  placeholder="e.g., E4EH-88219"
-                  className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Unit EB RR Number *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={ebRrNumber}
+                    onChange={(e) => setEbRrNumber(e.target.value)}
+                    placeholder="e.g., E4EH-88219"
+                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    EB Account Number
+                  </label>
+                  <input
+                    type="text"
+                    value={ebAccountNumber}
+                    onChange={(e) => setEbAccountNumber(e.target.value)}
+                    placeholder="Enter BESCOM/EB Account ID"
+                    className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">

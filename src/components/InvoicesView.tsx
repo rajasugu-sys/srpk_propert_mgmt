@@ -39,6 +39,7 @@ import {
   formatBillingMonthLabel,
   formatFullMonthYearLabel,
   formatINR,
+  formatUnitEbDisplay,
   getInvoiceBreakdown,
   getUnitDisplayName,
   getUnitOriginalName,
@@ -163,7 +164,13 @@ async function renderInvoiceToCanvasBlob(
           prev2: invoice.water_prev_2,
           curr2: invoice.water_curr_2,
         });
-  const kebAccId = (invoice.keb_account_id || unit?.eb_rr_number || '').trim();
+  const unitEbDisplay = unit
+    ? formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)
+    : 'N/A';
+  const kebAccId =
+    unitEbDisplay !== 'N/A'
+      ? unitEbDisplay
+      : (invoice.keb_account_id || '').trim();
 
   type CanvasRow = {
     fullSpan?: boolean;
@@ -631,7 +638,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       balance_due: totalPayableToOwner,
       payment_status: 'Unpaid',
       is_locked: false,
-      keb_account_id: unit.eb_rr_number,
+      keb_account_id: formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number),
       water_reference: buildDefaultWaterReference({
         waterRr1: unit.water_rr_number,
         waterRr2: unit.water_rr_number2,
@@ -814,7 +821,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const isEbUnpaidBlockingClose = Boolean(
     editingInvoice &&
       (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
-      editEbCollectionMode === 'Unpaid'
+      editEbCollectionMode !== 'Paid to Owner' &&
+      editEbCollectionMode !== 'Paid Directly'
   );
 
   const handleSaveStatusUpdate = async (e: React.FormEvent) => {
@@ -825,10 +833,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (
       isInvoiceLockedStatus(editStatus) &&
       (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
-      editEbCollectionMode === 'Unpaid'
+      editEbCollectionMode !== 'Paid to Owner' &&
+      editEbCollectionMode !== 'Paid Directly'
     ) {
       setEditError(
-        'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+        'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
       );
       return;
     }
@@ -1410,6 +1419,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
                   exportInvoicesSummaryPdf({
                     invoices: filteredInvoices,
+                    units,
                     filterSummary: summaryParts.join('  |  '),
                     fileName: `SRKP-Invoices-${billingMonth}.pdf`,
                   });
@@ -1602,10 +1612,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                 disabled={isGeneratingImage}
                                 onClick={() => void handleShareInvoicePng(inv)}
                                 className="inline-flex items-center gap-1 rounded-lg bg-[#489E44] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer"
-                                title="Share Invoice PNG on WhatsApp"
+                                title="WhatsApp Invoice"
                               >
                                 <Share2 className="w-3 h-3" />
-                                <span>WhatsApp (PNG)</span>
+                                <span>WhatsApp Invoice</span>
                               </button>
                             </div>
                           </td>
@@ -1845,7 +1855,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[38px]"
                       >
                         <Share2 className="w-3.5 h-3.5" />
-                        <span>Share Invoice PNG on WhatsApp</span>
+                        <span>WhatsApp Invoice</span>
                       </button>
                     </div>
                   </article>
@@ -1918,11 +1928,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             prev2: editingInvoice.water_prev_2,
                             curr2: editingInvoice.water_curr_2,
                           });
-                    const kebAccIdText = (
-                      editingInvoice.keb_account_id ||
-                      editingUnit?.eb_rr_number ||
-                      ''
-                    ).trim();
+                    const unitEbText = editingUnit
+                      ? formatUnitEbDisplay(
+                          editingUnit.eb_rr_number,
+                          editingUnit.eb_account_number
+                        )
+                      : 'N/A';
+                    const kebAccIdText =
+                      unitEbText !== 'N/A'
+                        ? unitEbText
+                        : (editingInvoice.keb_account_id || '').trim();
 
                     return (
                       <div className="rounded-lg border border-gray-200 bg-white divide-y divide-gray-100 text-xs">
@@ -2011,13 +2026,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                   : 'Unpaid'
                               );
                               setEditError(
-                                'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+                                'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
                               );
                             }
                           } else {
                             setEditError((prev) =>
                               prev ===
-                              'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+                              'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
                                 ? null
                                 : prev
                             );
@@ -2103,6 +2118,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             />
                           )}
                         </div>
+                        {disabledByUnpaidEb && (
+                          <div className="mt-0.5 text-[10px] font-semibold text-red-600">
+                            (Pay EB bill first)
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -2111,7 +2131,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-900">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      Please mark the KEB (BESCOM) bill as paid before closing this invoice
+                      Cannot close invoice: Please mark the KEB (EB) bill as Paid first.
                     </span>
                   </div>
                 )}
@@ -2421,9 +2441,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 >
                   <Share2 className="w-4 h-4" />
                   <span>
-                    {isGeneratingImage
-                      ? 'Generating PNG...'
-                      : 'Share Invoice PNG on WhatsApp'}
+                    {isGeneratingImage ? 'Generating PNG...' : 'WhatsApp Invoice'}
                   </span>
                 </button>
 
@@ -2501,6 +2519,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <InvoiceImageTemplate
                   invoice={sharingInvoice}
                   ebAccountFallback={sharingUnit?.eb_rr_number || ''}
+                  ebAccountNumberFallback={sharingUnit?.eb_account_number || ''}
                   waterRr1Fallback={sharingUnit?.water_rr_number || ''}
                   waterRr2Fallback={sharingUnit?.water_rr_number2 || ''}
                 />
@@ -2523,7 +2542,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               >
                 <Share2 className="w-4 h-4" />
                 <span>
-                  {isGeneratingImage ? 'Generating...' : 'Share via WhatsApp (PNG)'}
+                  {isGeneratingImage ? 'Generating...' : 'WhatsApp Invoice'}
                 </span>
               </button>
 

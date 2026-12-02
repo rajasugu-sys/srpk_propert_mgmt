@@ -99,6 +99,18 @@ export function buildDefaultWaterReference(params: {
   return parts.join('');
 }
 
+export function formatUnitEbDisplay(
+  ebRrNumber?: string | null,
+  ebAccountNumber?: string | null
+): string {
+  const rr = String(ebRrNumber || '').trim();
+  const acct = String(ebAccountNumber || '').trim();
+  if (rr && acct) return `RR No: ${rr} | Acct ID: ${acct}`;
+  if (rr) return `RR No: ${rr}`;
+  if (acct) return `Acct ID: ${acct}`;
+  return 'N/A';
+}
+
 export function isInvoiceLockedStatus(status: InvoiceRecord['payment_status']): boolean {
   return status === 'Partially Paid & Closed' || status === 'Paid & Closed';
 }

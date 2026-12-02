@@ -56,6 +56,7 @@ import { MobileShellHeader } from './MobileShellHeader';
 const INVOICES_VIEW_MODE_KEY = 'srpk_invoices_view_mode_v1';
 type InvoiceViewMode = 'card' | 'table';
 type InvoiceSortKey =
+  | 'tenant'
   | 'unit'
   | 'month'
   | 'rent'
@@ -926,6 +927,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       const bb = getInvoiceBreakdown(b);
       let cmp = 0;
       switch (sortKey) {
+        case 'tenant':
+          cmp = (a.tenant_name || a.unit_name).localeCompare(
+            b.tenant_name || b.unit_name
+          );
+          break;
         case 'month':
           cmp = a.billing_month.localeCompare(b.billing_month);
           break;
@@ -1442,12 +1448,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           ) : activeDisplayMode === 'table' ? (
             <div className="rounded-2xl border border-gray-200 bg-white shadow-xs overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1080px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[1260px] border-separate border-spacing-0 text-left text-xs">
                   <thead>
                     <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
                       {(
                         [
-                          { key: 'unit', label: 'Unit / Tenant', align: 'left' },
+                          { key: 'tenant', label: 'Tenant', align: 'left' },
+                          { key: 'unit', label: 'House & Unit', align: 'left' },
                           { key: 'month', label: 'Month & Year', align: 'left' },
                           { key: 'rent', label: 'Rent', align: 'right' },
                           { key: 'water', label: 'Water', align: 'right' },
@@ -1465,10 +1472,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             ? ArrowUp
                             : ArrowDown
                           : ArrowUpDown;
+                        const stickyHeaderClasses =
+                          col.key === 'tenant'
+                            ? 'sticky left-0 z-30 bg-[#3E8E41] w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px]'
+                            : col.key === 'unit'
+                              ? 'sticky left-[145px] sm:left-[210px] z-30 bg-[#3E8E41] w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)]'
+                              : 'bg-[#3E8E41]';
                         return (
                           <th
                             key={col.key}
-                            className={`py-2.5 px-3 whitespace-nowrap ${
+                            className={`py-2.5 px-3 whitespace-nowrap ${stickyHeaderClasses} ${
                               col.align === 'right' ? 'text-right' : 'text-left'
                             }`}
                           >
@@ -1489,30 +1502,36 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           </th>
                         );
                       })}
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-[#3E8E41]">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
+                  <tbody className="[&_td]:border-b [&_td]:border-gray-100">
                     {filteredInvoices.map((inv) => {
                       const b = getInvoiceBreakdown(inv);
                       return (
                         <tr
                           key={inv.id}
-                          className="hover:bg-emerald-50/35 transition-colors align-middle"
+                          className="group hover:bg-slate-50 transition-colors align-middle"
                         >
-                          <td className="py-2.5 px-3">
-                            <div className="font-bold text-[#0f172a] whitespace-nowrap">
-                              {inv.unit_name} ({inv.floor})
+                          <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-2.5 px-3">
+                            <div className="min-w-0">
+                              <div className="font-bold text-[#0f172a] truncate">
+                                {inv.tenant_name || inv.unit_name}
+                              </div>
+                              <div className="text-[10px] text-slate-500 font-mono truncate">
+                                {inv.lease_type}
+                                {inv.whatsapp_phone ? ` · ${inv.whatsapp_phone}` : ''}
+                              </div>
                             </div>
-                            {inv.tenant_name &&
-                              inv.tenant_name.trim().toLowerCase() !==
-                                inv.unit_name.trim().toLowerCase() && (
-                                <div className="text-[11px] text-gray-600 truncate max-w-[170px]">
-                                  {inv.tenant_name}
-                                </div>
-                              )}
-                            <div className="text-[10px] text-[#3E8E41] truncate max-w-[170px]">
-                              {inv.property_name}
+                          </td>
+                          <td className="sticky left-[145px] sm:left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-2.5 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#3E8E41] truncate">
+                                {inv.property_name}
+                              </div>
+                              <div className="text-[11px] font-bold text-[#0f172a] truncate">
+                                {inv.unit_name} ({inv.floor})
+                              </div>
                             </div>
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap font-medium text-gray-700">
@@ -1650,10 +1669,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         }
                       );
                       return (
-                        <tr className="bg-emerald-50/90 border-t-2 border-[#3E8E41]/30 font-extrabold text-[#0f172a]">
-                          <td className="py-2.5 px-3 whitespace-nowrap" colSpan={2}>
+                        <tr className="bg-emerald-50 font-extrabold text-[#0f172a] [&_td]:border-t-2 [&_td]:border-[#3E8E41]/30">
+                          <td className="sticky left-0 z-20 bg-emerald-50 w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-2.5 px-3 whitespace-nowrap">
                             TOTAL ({filteredInvoices.length})
                           </td>
+                          <td className="sticky left-[145px] sm:left-[210px] z-20 bg-emerald-50 w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-2.5 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                            {billingMonth ? formatBillingMonthLabel(billingMonth) : 'All Units'}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap" />
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatINR(totals.rent)}
                           </td>

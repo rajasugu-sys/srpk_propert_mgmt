@@ -918,10 +918,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
         ) : isDesktopLayout ? (
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th className="py-3 px-4 whitespace-nowrap">
+                  <tr className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600 [&_th]:border-b [&_th]:border-slate-200">
+                    <th className="sticky left-0 z-30 bg-slate-50 w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-3 px-4 whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => toggleSort('name')}
@@ -931,7 +931,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('name')}
                       </button>
                     </th>
-                    <th className="py-3 px-3 whitespace-nowrap">
+                    <th className="sticky left-[145px] sm:left-[210px] z-30 bg-slate-50 w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-3 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
                       <button
                         type="button"
                         onClick={() => toggleSort('unit')}
@@ -941,8 +941,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('unit')}
                       </button>
                     </th>
-                    <th className="py-3 px-3 whitespace-nowrap">Contact</th>
-                    <th className="py-3 px-3 whitespace-nowrap">
+                    <th className="py-3 px-3 whitespace-nowrap bg-slate-50">Contact</th>
+                    <th className="py-3 px-3 whitespace-nowrap bg-slate-50">
                       <button
                         type="button"
                         onClick={() => toggleSort('leaseType')}
@@ -952,7 +952,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('leaseType')}
                       </button>
                     </th>
-                    <th className="py-3 px-3 text-right whitespace-nowrap">
+                    <th className="py-3 px-3 text-right whitespace-nowrap bg-slate-50">
                       <button
                         type="button"
                         onClick={() => toggleSort('amount')}
@@ -962,7 +962,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('amount')}
                       </button>
                     </th>
-                    <th className="py-3 px-3 whitespace-nowrap">
+                    <th className="py-3 px-3 whitespace-nowrap bg-slate-50">
                       <button
                         type="button"
                         onClick={() => toggleSort('leaseEnd')}
@@ -972,7 +972,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('leaseEnd')}
                       </button>
                     </th>
-                    <th className="py-3 px-3 whitespace-nowrap">
+                    <th className="py-3 px-3 whitespace-nowrap bg-slate-50">
                       <button
                         type="button"
                         onClick={() => toggleSort('status')}
@@ -982,10 +982,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         {renderSortIcon('status')}
                       </button>
                     </th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Actions</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap bg-slate-50">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="[&_td]:border-b [&_td]:border-slate-100 [&_tr:last-child_td]:border-b-0">
                   {sortedVisibleTenants.map((tenant) => {
                     const property = properties.find(
                       (p) => p.property_id === tenant.property_id
@@ -1034,35 +1034,37 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                     return (
                       <tr
                         key={tenant.id}
-                        className="hover:bg-slate-50/80 transition-colors align-middle"
+                        className="group hover:bg-slate-50 transition-colors align-middle"
                       >
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="flex items-center gap-2.5">
+                        <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-3 px-4">
+                          <div className="flex items-center gap-2.5 min-w-0">
                             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-[#3E8E41] font-bold text-[11px]">
                               {getInitials(tenant.full_name)}
                             </div>
                             <div className="min-w-0">
-                              <div className="font-bold text-slate-900">
+                              <div className="font-bold text-slate-900 truncate">
                                 {tenant.full_name}
                               </div>
-                              <div className="text-[10px] font-mono text-slate-400">
+                              <div className="text-[10px] font-mono text-slate-400 truncate">
                                 {tenant.id}
                               </div>
                             </div>
                           </div>
                         </td>
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          <div className="font-semibold text-slate-900">
-                            {property?.property_name || tenant.property_id}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
-                          </div>
-                          {unit && (
-                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                              {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                        <td className="sticky left-[145px] sm:left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-3 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 truncate">
+                              {property?.property_name || tenant.property_id}
                             </div>
-                          )}
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
+                            </div>
+                            {unit && (
+                              <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+                                {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           <div className="font-mono text-slate-900">

@@ -35,6 +35,7 @@ import {
   formatBillingMonthLabel,
   formatINR,
   formatWhatsAppPnLReport,
+  getRecentBillingMonthOptions,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
 import { exportExpensesSummaryPdf } from '../utils/expensePdfExport';
@@ -151,14 +152,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [editError, setEditError] = useState<string | null>(null);
 
   const monthOptions = useMemo(() => {
-    const set = new Set<string>(['2026-12', '2026-11', '2026-10', billingMonth]);
+    const extra: string[] = [billingMonth];
     invoices.forEach((inv) => {
-      if (inv.billing_month) set.add(inv.billing_month);
+      if (inv.billing_month) extra.push(inv.billing_month);
     });
     expenses.forEach((exp) => {
-      if (exp.month) set.add(exp.month);
+      if (exp.month) extra.push(exp.month);
     });
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
+    return getRecentBillingMonthOptions(extra, 6);
   }, [invoices, expenses, billingMonth]);
 
   const monthInvoices = useMemo(

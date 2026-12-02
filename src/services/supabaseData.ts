@@ -25,6 +25,7 @@ import {
   formatFloorLabel,
   formatUnitEbDisplay,
   fromSqlBillingMonth,
+  getDefaultBillingMonthKey,
   getFloorSortRank,
   getUnitDisplayName,
   isInvoiceLockedStatus,
@@ -451,7 +452,7 @@ export function mapTenantRow(
       0,
     common_eb_mode: resolvedCommonEbMode,
     fixed_common_eb_amount: resolvedFixedCommonEb,
-    water_charge: toNum(t.water_charge, 45),
+    water_charge: toNum(t.water_charge, 0.25),
     initial_water_reading_1:
       tenantMeta?.initial_water_reading_1 ??
       prevTenant?.initial_water_reading_1 ??
@@ -516,12 +517,12 @@ export function mapUtilityRow(
         : computedNet;
 
   const waterRate =
-    activeUnitTenant?.water_charge ??
-    prevReading?.water_rate ??
     utilityMeta?.water_rate ??
+    prevReading?.water_rate ??
+    activeUnitTenant?.water_charge ??
     (netUnits > 0 && toNum(r.water_calculated_amount, 0) > 0
-      ? Math.round(toNum(r.water_calculated_amount, 0) / netUnits)
-      : 45);
+      ? Number((toNum(r.water_calculated_amount, 0) / netUnits).toFixed(2))
+      : 0.25);
 
   const dbWaterAmt = toNum(r.water_calculated_amount, 0);
   const resolvedWaterBill =
@@ -841,7 +842,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     const waterPrev2 = invMeta?.water_prev_2 ?? readingObj?.prev_reading_2 ?? 0;
     const waterCurr2 = invMeta?.water_curr_2 ?? readingObj?.curr_reading_2 ?? 0;
     const waterRate =
-      invMeta?.water_rate ?? tenantObj?.water_charge ?? readingObj?.water_rate ?? 45;
+      invMeta?.water_rate ?? tenantObj?.water_charge ?? readingObj?.water_rate ?? 0.25;
     const waterNetUnits =
       invMeta?.water_net_units ??
       readingObj?.net_consumption ??
@@ -866,38 +867,44 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     const tenantCleaningFee =
       invMeta?.tenant_cleaning_fee ?? tenantObj?.monthly_maintenance_charge ?? 0;
 
-    const shareCalc = houseMaint
-      ? calculateUnitBuildingShares({
-          houseId,
-          commonEbTotal: houseMaint.common_eb_amount,
-          totalHouseMaintenance: houseMaint.total_house_maintenance,
-          units,
-          tenants,
-          targetUnitId: inv.property_id,
-        })
-      : null;
+    const shareCalc = calculateUnitBuildingShares({
+      houseId,
+      commonEbTotal: houseMaint?.common_eb_amount ?? 0,
+      totalHouseMaintenance: houseMaint?.total_house_maintenance ?? 0,
+      units,
+      tenants,
+      targetUnitId: inv.property_id,
+    });
 
-    const computedBldgShare =
-      shareCalc && isUnitOccupied ? shareCalc.buildingMaintenanceShare : 0;
-    const bldgShare =
-      toNum(inv.maintenance_share, 0) > 0
+    const isOpenActiveInvoice =
+      !isLocked &&
+      status === 'Unpaid' &&
+      monthStr >= getDefaultBillingMonthKey();
+
+    const computedBldgShare = isUnitOccupied
+      ? shareCalc.buildingMaintenanceShare
+      : 0;
+    const bldgShare = isOpenActiveInvoice
+      ? computedBldgShare
+      : toNum(inv.maintenance_share, 0) > 0
         ? toNum(inv.maintenance_share, 0)
         : invMeta?.building_maintenance_share !== undefined
           ? toNum(invMeta.building_maintenance_share, 0)
           : computedBldgShare;
 
-    const computedMotorShare =
-      shareCalc && isUnitOccupied ? shareCalc.motorBillAmount : 0;
-    const motorBillAmount =
-      invMeta?.motor_bill_amount !== undefined
+    const computedMotorShare = isUnitOccupied ? shareCalc.motorBillAmount : 0;
+    const motorBillAmount = isOpenActiveInvoice
+      ? computedMotorShare
+      : invMeta?.motor_bill_amount !== undefined
         ? toNum(invMeta.motor_bill_amount, 0)
         : bldgShare > 0
           ? Math.min(bldgShare, computedMotorShare)
           : 0;
 
     const carriedForward = toNum(invMeta?.carried_forward_balance, 0);
-    const othersAmount =
-      invMeta?.others_amount !== undefined
+    const othersAmount = isOpenActiveInvoice
+      ? Math.max(0, bldgShare - motorBillAmount) + carriedForward
+      : invMeta?.others_amount !== undefined
         ? toNum(invMeta.others_amount, 0)
         : Math.max(0, bldgShare - motorBillAmount) + carriedForward;
 
@@ -926,15 +933,19 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
         : ebCollectionMode === 'Paid to Owner';
     const ebPaidDate = invMeta?.eb_paid_date ?? null;
 
-    const totalBillValue =
-      invMeta?.total_bill_value !== undefined && toNum(invMeta.total_bill_value, 0) > 0
+    const computedBillValue =
+      rentAmount +
+      tenantCleaningFee +
+      bldgShare +
+      waterAmount +
+      ebAmount +
+      carriedForward;
+
+    const totalBillValue = isOpenActiveInvoice
+      ? computedBillValue
+      : invMeta?.total_bill_value !== undefined && toNum(invMeta.total_bill_value, 0) > 0
         ? toNum(invMeta.total_bill_value, 0)
-        : rentAmount +
-          tenantCleaningFee +
-          bldgShare +
-          waterAmount +
-          ebAmount +
-          carriedForward;
+        : computedBillValue;
 
     const computedPayable =
       rentAmount +
@@ -944,8 +955,9 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       (ebPaidToOwner ? ebAmount : 0) +
       carriedForward;
 
-    const totalPayable =
-      toNum(inv.total_payable, 0) > 0
+    const totalPayable = isOpenActiveInvoice
+      ? computedPayable
+      : toNum(inv.total_payable, 0) > 0
         ? toNum(inv.total_payable, 0)
         : invMeta?.total_payable_to_owner !== undefined &&
             toNum(invMeta.total_payable_to_owner, 0) > 0
@@ -958,8 +970,9 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
         : status === 'Paid & Closed'
           ? totalPayable
           : 0;
-    const balanceDue =
-      invMeta?.balance_due !== undefined
+    const balanceDue = isOpenActiveInvoice
+      ? Math.max(0, totalPayable - amountPaid)
+      : invMeta?.balance_due !== undefined
         ? toNum(invMeta.balance_due, 0)
         : status === 'Paid & Closed'
           ? 0
@@ -1234,7 +1247,7 @@ export async function upsertTenantToSupabase(
       tenant.lease_type === 'Lease' ? tenant.lease_deposit : tenant.security_deposit,
       0
     ),
-    water_charge: toNum(tenant.water_charge, 45),
+    water_charge: toNum(tenant.water_charge, 0.25),
     is_active: Boolean(tenant.is_active),
     move_out_date: tenant.move_out_date || null,
     deductions: tenant.deductions || [],
@@ -1418,7 +1431,10 @@ export async function upsertUtilityReadingsToSupabase(
     const activeTenant = tenants.find(
       (t) => t.unit_id === r.unit_id && t.is_active
     );
-    const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
+    const rate =
+      r.water_rate !== undefined && Number.isFinite(Number(r.water_rate))
+        ? Number(r.water_rate)
+        : activeTenant?.water_charge ?? 0.25;
     const netUnits =
       Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
       Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
@@ -1502,7 +1518,10 @@ export async function upsertUtilityReadingsToSupabase(
   );
   readings.forEach((r) => {
     const activeTenant = tenants.find((t) => t.unit_id === r.unit_id && t.is_active);
-    const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
+    const rate =
+      r.water_rate !== undefined && Number.isFinite(Number(r.water_rate))
+        ? Number(r.water_rate)
+        : activeTenant?.water_charge ?? 0.25;
     const netUnits =
       Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
       Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
@@ -1553,7 +1572,7 @@ function toInvoiceMetaEntry(invoice: InvoiceRecord): InvoiceMetaEntry {
     water_prev_2: toNum(invoice.water_prev_2, 0),
     water_curr_2: toNum(invoice.water_curr_2, 0),
     water_net_units: toNum(invoice.water_net_units, 0),
-    water_rate: toNum(invoice.water_rate, 45),
+    water_rate: toNum(invoice.water_rate, 0.25),
     water_amount: toNum(invoice.water_amount, 0),
     rent_amount: toNum(invoice.rent_amount, 0),
     carried_forward_balance: toNum(invoice.carried_forward_balance, 0),

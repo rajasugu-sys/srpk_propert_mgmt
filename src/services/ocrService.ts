@@ -32,6 +32,11 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+export function isGeminiOcrConfigured(): boolean {
+  const env = (import.meta.env || {}) as Record<string, string | undefined>;
+  return Boolean((env.VITE_GEMINI_API_KEY || '').trim());
+}
+
 export async function extractBillOrMeterWithGemini(
   file: File,
   mode: 'eb_bill' | 'common_eb' | 'water_meter'
@@ -40,9 +45,7 @@ export async function extractBillOrMeterWithGemini(
   const apiKey = (env.VITE_GEMINI_API_KEY || '').trim();
 
   if (!apiKey) {
-    throw new Error(
-      'Gemini OCR requires VITE_GEMINI_API_KEY to be set in environment variables. Enter the amount manually if unavailable.'
-    );
+    throw new Error('OCR skipped because Gemini API key is not configured.');
   }
 
   const imageBase64 = await fileToBase64(file);

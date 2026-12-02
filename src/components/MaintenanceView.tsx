@@ -23,9 +23,14 @@ import {
   computeHouseCommonEbSplit,
   formatBillingMonthLabel,
   formatINR,
+  getRecentBillingMonthOptions,
 } from '../utils/billingEngine';
 import { uploadBillScreenshot } from '../lib/supabase';
-import { EbOcrResult, extractBillOrMeterWithGemini } from '../services/ocrService';
+import {
+  EbOcrResult,
+  extractBillOrMeterWithGemini,
+  isGeminiOcrConfigured,
+} from '../services/ocrService';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
 import { MobileShellHeader } from './MobileShellHeader';
 
@@ -172,40 +177,45 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     setOcrMessage(null);
 
     try {
-      const [uploadRes, ocrRes] = await Promise.allSettled([
-        uploadBillScreenshot(file, `common-eb/${billingMonth}/${selectedPropertyId}`),
-        extractBillOrMeterWithGemini(file, 'common_eb') as Promise<EbOcrResult>,
+      const shouldRunOcr = isGeminiOcrConfigured();
+      const [uploadRes, ocrRes] = await Promise.all([
+        uploadBillScreenshot(file, `common-eb/${billingMonth}/${selectedPropertyId}`)
+          .then((url) => ({ ok: true as const, url }))
+          .catch((err) => ({ ok: false as const, err })),
+        shouldRunOcr
+          ? (extractBillOrMeterWithGemini(file, 'common_eb') as Promise<EbOcrResult>)
+              .then((res) => ({ ok: true as const, res }))
+              .catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
       ]);
 
       let statusNote = '';
-      if (uploadRes.status === 'fulfilled') {
-        setEbReceiptUrl(uploadRes.value);
-        statusNote = 'Receipt uploaded to Supabase Storage';
+      if (uploadRes.ok) {
+        setEbReceiptUrl(uploadRes.url);
+        statusNote = '✓ Receipt uploaded to Supabase Storage';
       } else {
         setOcrError(
-          formatErrorMessage(uploadRes.reason, 'Failed uploading receipt to Supabase Storage.')
+          formatErrorMessage(
+            uploadRes.err,
+            'Failed uploading receipt to Supabase Storage.'
+          )
         );
       }
 
-      if (ocrRes.status === 'fulfilled') {
-        const result = ocrRes.value;
+      if (ocrRes.ok) {
+        const result = ocrRes.res;
         if (typeof result.bill_amount === 'number' && !Number.isNaN(result.bill_amount)) {
           setCommonEbAmount(String(result.bill_amount));
           setOcrMessage(
-            `${statusNote ? `${statusNote} · ` : ''}Gemini OCR extracted ${formatINR(result.bill_amount)} (${result.confidence} confidence)${
+            `${statusNote ? `${statusNote} · ` : ''}OCR extracted ${formatINR(result.bill_amount)}${
               result.rr_number ? ` · RR: ${result.rr_number}` : ''
             }`
           );
         } else if (statusNote) {
-          setOcrMessage(`${statusNote}. Enter amount manually if OCR missed it.`);
-        } else {
-          setOcrError('Could not detect a payable amount from the uploaded Common EB bill.');
+          setOcrMessage(statusNote);
         }
-      } else {
-        if (statusNote) {
-          setOcrMessage(`${statusNote}.`);
-        }
-        setOcrError(formatErrorMessage(ocrRes.reason, 'OCR extraction failed.'));
+      } else if (statusNote) {
+        setOcrMessage(statusNote);
       }
     } finally {
       setIsScanningOcr(false);
@@ -289,9 +299,14 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             onChange={(e) => onChangeBillingMonth(e.target.value)}
             className="rounded-xl bg-white/20 border border-white/30 px-2.5 py-1.5 text-xs font-bold text-white"
           >
-            <option value="2026-12" className="text-[#0f172a]">Dec 2026</option>
-            <option value="2026-11" className="text-[#0f172a]">Nov 2026</option>
-            <option value="2026-10" className="text-[#0f172a]">Oct 2026</option>
+            {getRecentBillingMonthOptions(
+              [billingMonth, ...houseMaintenanceBills.map((b) => b.billing_month)],
+              6
+            ).map((m) => (
+              <option key={m} value={m} className="text-[#0f172a]">
+                {formatBillingMonthLabel(m)}
+              </option>
+            ))}
           </select>
         }
       />

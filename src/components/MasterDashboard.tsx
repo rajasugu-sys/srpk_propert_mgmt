@@ -1440,7 +1440,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               <div className="flex justify-between">
                 <span className="text-gray-500">Water Rate</span>
                 <span className="font-mono font-semibold text-[#0f172a]">
-                  ₹{selectedTenantDetail.tenant.water_charge} / unit
+                  ₹{selectedTenantDetail.tenant.water_charge} / L
                 </span>
               </div>
               <div className="flex justify-between">

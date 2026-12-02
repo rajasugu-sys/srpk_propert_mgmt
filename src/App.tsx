@@ -90,9 +90,11 @@ import {
   calculateUnitBuildingShares,
   formatBillingMonthLabel,
   formatUnitEbDisplay,
-  getCurrentCycleMonthKey,
+  getDefaultBillingMonthKey,
+  getRecentBillingMonthOptions,
   getUnitDisplayName,
   getUnitOriginalName,
+  isInvoiceLockedStatus,
   isInvoiceProtectedFromAutoSync,
   resolveEbCollectionMode,
 } from './utils/billingEngine';
@@ -121,7 +123,7 @@ function recalculateOpenInvoices(
   state: EstateDataset,
   filterFn: (inv: InvoiceRecord) => boolean
 ): { nextInvoices: InvoiceRecord[]; updatedInvoices: InvoiceRecord[] } {
-  const currentCycleMonth = getCurrentCycleMonthKey();
+  const currentCycleMonth = getDefaultBillingMonthKey();
   const updatedInvoices: InvoiceRecord[] = [];
   const nextInvoices = state.invoices.map((inv) => {
     if (isInvoiceProtectedFromAutoSync(inv, currentCycleMonth)) {
@@ -157,18 +159,15 @@ function recalculateOpenInvoices(
       ? unit.status === 'OCCUPIED'
       : Boolean(tenant?.is_active);
     const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
-    const shareCalc = houseMaint
-      ? calculateUnitBuildingShares({
-          houseId: inv.property_id,
-          commonEbTotal: houseMaint.common_eb_amount,
-          totalHouseMaintenance: bldgTotal,
-          units: state.units,
-          tenants: state.tenants,
-          targetUnitId: inv.unit_id,
-        })
-      : null;
-    const bldgShare =
-      shareCalc && isUnitOccupied ? shareCalc.buildingMaintenanceShare : 0;
+    const shareCalc = calculateUnitBuildingShares({
+      houseId: inv.property_id,
+      commonEbTotal: houseMaint?.common_eb_amount ?? 0,
+      totalHouseMaintenance: bldgTotal,
+      units: state.units,
+      tenants: state.tenants,
+      targetUnitId: inv.unit_id,
+    });
+    const bldgShare = isUnitOccupied ? shareCalc.buildingMaintenanceShare : 0;
     const bldgItems = houseMaint
       ? [
           {
@@ -182,7 +181,7 @@ function recalculateOpenInvoices(
         ]
       : [];
 
-    const waterRate = tenant?.water_charge ?? reading?.water_rate ?? inv.water_rate;
+    const waterRate = reading?.water_rate ?? tenant?.water_charge ?? inv.water_rate;
     const prev1 = reading?.prev_reading_1 ?? inv.water_prev_1;
     const curr1 = reading?.curr_reading_1 ?? inv.water_curr_1;
     const prev2 = reading?.prev_reading_2 ?? inv.water_prev_2;
@@ -233,8 +232,7 @@ function recalculateOpenInvoices(
     const cappedPaid = Math.min(inv.amount_paid, totalPayableToOwner);
     const balanceDue = Math.max(0, totalPayableToOwner - cappedPaid);
 
-    const motorFromMaint =
-      shareCalc && isUnitOccupied ? shareCalc.motorBillAmount : 0;
+    const motorFromMaint = isUnitOccupied ? shareCalc.motorBillAmount : 0;
     const othersFromMaint = Math.max(0, bldgShare - motorFromMaint) + carriedForward;
 
     const rebuiltWaterRef = buildDefaultWaterReference({
@@ -304,7 +302,7 @@ function AppContent() {
   const [hasLoadedFromSupabase, setHasLoadedFromSupabase] = useState(false);
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [billingMonth, setBillingMonth] = useState<string>(() =>
-    getCurrentCycleMonthKey()
+    getDefaultBillingMonthKey()
   );
   const [selectedPropertyId, setSelectedPropertyId] = useState<string>('ALL');
 
@@ -1114,7 +1112,7 @@ function AppContent() {
     updatedTenant: TenantRecord
   ): Promise<boolean> => {
     const prevState = datasetRef.current;
-    const currentCycleMonth = getCurrentCycleMonthKey();
+    const currentCycleMonth = getDefaultBillingMonthKey();
 
     const res = await runVerifiedMutation(
       async () => {
@@ -1168,7 +1166,7 @@ function AppContent() {
         };
         const { updatedInvoices } = recalculateOpenInvoices(
           tempState,
-          (inv) => inv.tenant_id === savedTenant.id
+          (inv) => inv.property_id === savedTenant.property_id
         );
         const savedInvoices: InvoiceRecord[] = [];
         for (const inv of updatedInvoices) {
@@ -1380,7 +1378,8 @@ function AppContent() {
   // OLTP Mutation Handlers — Utility Meter Readings & EB
   const handleSaveUtilityReading = async (
     reading: UtilityReading,
-    _isNew: boolean
+    _isNew: boolean,
+    options?: { silent?: boolean }
   ): Promise<boolean> => {
     const prevState = datasetRef.current;
 
@@ -1455,13 +1454,15 @@ function AppContent() {
       utilityReadings: res.result.nextReadings,
       invoices: res.result.nextInvoices,
     }));
-    setFeedbackBanner({
-      type: 'success',
-      message:
-        res.result.syncedCount > 0
-          ? `Meter reading saved and synced to ${res.result.syncedCount} unpaid/upcoming invoice(s).`
-          : 'Meter reading saved to Supabase.',
-    });
+    if (!options?.silent) {
+      setFeedbackBanner({
+        type: 'success',
+        message:
+          res.result.syncedCount > 0
+            ? `Meter reading saved and synced to ${res.result.syncedCount} unpaid/upcoming invoice(s).`
+            : 'Meter reading saved to Supabase.',
+      });
+    }
     return true;
   };
 
@@ -1572,6 +1573,21 @@ function AppContent() {
   const handleUpdateInvoice = async (
     updatedInvoice: InvoiceRecord
   ): Promise<boolean> => {
+    const ebAmt = Number(updatedInvoice.eb_amount || 0);
+    const ebMode = resolveEbCollectionMode(updatedInvoice);
+    if (
+      isInvoiceLockedStatus(updatedInvoice.payment_status) &&
+      ebAmt > 0 &&
+      ebMode === 'Unpaid'
+    ) {
+      setFeedbackBanner({
+        type: 'error',
+        message:
+          'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.',
+      });
+      return false;
+    }
+
     const prevState = datasetRef.current;
 
     const res = await runVerifiedMutation(
@@ -1731,14 +1747,14 @@ function AppContent() {
   );
 
   const monthSelectOptions = useMemo(() => {
-    const set = new Set<string>(['2026-12', '2026-11', '2026-10', billingMonth]);
+    const extra: string[] = [billingMonth];
     dataset.invoices.forEach((inv) => {
-      if (inv.billing_month) set.add(inv.billing_month);
+      if (inv.billing_month) extra.push(inv.billing_month);
     });
     (dataset.expenses || []).forEach((exp) => {
-      if (exp.month) set.add(exp.month);
+      if (exp.month) extra.push(exp.month);
     });
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
+    return getRecentBillingMonthOptions(extra, 6);
   }, [dataset.invoices, dataset.expenses, billingMonth]);
 
   if (!authResolved) {

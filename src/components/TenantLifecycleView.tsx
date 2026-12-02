@@ -160,7 +160,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [commonEbMode, setCommonEbMode] = useState<CommonEbMode>('shared');
   const [fixedCommonEbAmount, setFixedCommonEbAmount] = useState('0');
 
-  const [waterCharge, setWaterCharge] = useState('45.00');
+  const [waterCharge, setWaterCharge] = useState('0.25');
   const [initWater1, setInitWater1] = useState('0');
   const [initWater2, setInitWater2] = useState('0');
   const [onboardAgreement, setOnboardAgreement] = useState<TenantAgreementFile | null>(
@@ -249,7 +249,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setMonthlyMaintCharge('1000');
     setCommonEbMode('shared');
     setFixedCommonEbAmount('0');
-    setWaterCharge('45.00');
+    setWaterCharge('0.25');
     setInitWater1(String(targetUnit?.last_water_reading_1 || 0));
     setInitWater2(String(targetUnit?.last_water_reading_2 || 0));
     setOnboardAgreement(null);
@@ -1079,7 +1079,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                             {tenant.lease_type}
                           </span>
                           <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                            Water ₹{tenant.water_charge}/u · Clean{' '}
+                            Water ₹{tenant.water_charge}/L · Clean{' '}
                             {formatINR(tenant.monthly_maintenance_charge)}
                           </div>
                           {resolveTenantCommonEbMode(tenant) !== 'shared' && (
@@ -1383,7 +1383,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                             <div className="flex justify-between gap-2">
                               <span>Cleaning Fee · Water</span>
                               <span className="font-mono font-semibold text-[#0f172a]">
-                                {formatINR(tenant.monthly_maintenance_charge)} · ₹{tenant.water_charge}/u
+                                {formatINR(tenant.monthly_maintenance_charge)} · ₹{tenant.water_charge}/L
                               </span>
                             </div>
                             {unit && (
@@ -1806,7 +1806,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                 <>
                   <div>
                     <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Water Charge Rate (INR per unit) *
+                      Water Charge Rate (INR per Liter) *
                     </label>
                     <input
                       type="number"
@@ -2287,7 +2287,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Water Charge Rate (INR per unit)
+                  Water Charge Rate (INR per Liter)
                 </label>
                 <input
                   type="number"

@@ -1,12 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
   Check,
+  Download,
   Droplets,
   ExternalLink,
+  FileSpreadsheet,
   Gauge,
   Loader2,
+  Printer,
   X,
   Zap,
 } from 'lucide-react';
@@ -23,13 +26,22 @@ import {
   formatINR,
   formatUnitEbDisplay,
   getFloorSortRank,
+  getRecentBillingMonthOptions,
   getUnitDisplayName,
   getUnitOriginalName,
 } from '../utils/billingEngine';
+import {
+  buildWaterReadingFileName,
+  exportWaterReadingSheetPdf,
+  renderWaterReadingSheetPngBlob,
+  WaterReadingExportPayload,
+  WaterReadingRegisterGroup,
+} from '../utils/waterReadingExport';
 import { uploadMeterReadingScreenshot } from '../lib/supabase';
 import {
   EbOcrResult,
   extractBillOrMeterWithGemini,
+  isGeminiOcrConfigured,
   WaterMeterOcrResult,
 } from '../services/ocrService';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
@@ -48,7 +60,8 @@ interface UtilityMeterCaptureProps {
   initialUnitId?: string | null;
   onSaveUtilityReading?: (
     reading: UtilityReading,
-    isNew: boolean
+    isNew: boolean,
+    options?: { silent?: boolean }
   ) => Promise<boolean> | boolean | void;
   onSaveUtilityReadingsBatch?: (
     readings: UtilityReading[]
@@ -65,6 +78,7 @@ interface UnitMeterDraft {
   currReading1: string;
   prevReading2: string;
   currReading2: string;
+  waterRate: string;
   waterScreenshotUrl: string;
   isDirty: boolean;
   ebOcrNote: string | null;
@@ -75,13 +89,22 @@ interface UnitMeterDraft {
 function buildInitialDraftForUnit(
   unit: Unit,
   billingMonth: string,
-  utilityReadings: UtilityReading[]
+  utilityReadings: UtilityReading[],
+  tenants: TenantRecord[] = []
 ): UnitMeterDraft {
   const existing = utilityReadings.find(
     (r) => r.unit_id === unit.unit_id && r.billing_month === billingMonth
   );
+  const activeTenant =
+    (unit.current_tenant_id
+      ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active)
+      : undefined) ||
+    tenants.find((t) => t.unit_id === unit.unit_id && t.is_active) ||
+    null;
 
   if (existing) {
+    const resolvedRate =
+      existing.water_rate ?? activeTenant?.water_charge ?? 0.25;
     return {
       ebPrevReading: String(existing.eb_prev_reading ?? 0),
       ebCurrReading: String(existing.eb_curr_reading ?? 0),
@@ -91,6 +114,7 @@ function buildInitialDraftForUnit(
       currReading1: String(existing.curr_reading_1),
       prevReading2: String(existing.prev_reading_2),
       currReading2: String(existing.curr_reading_2),
+      waterRate: String(resolvedRate),
       waterScreenshotUrl: existing.water_screenshot_url || '',
       isDirty: false,
       ebOcrNote: null,
@@ -108,6 +132,8 @@ function buildInitialDraftForUnit(
   const prev2 =
     priorReadings[0]?.curr_reading_2 ?? unit.last_water_reading_2 ?? 0;
   const ebPrev = priorReadings[0]?.eb_curr_reading ?? 0;
+  const defaultRate =
+    activeTenant?.water_charge ?? priorReadings[0]?.water_rate ?? 0.25;
 
   return {
     ebPrevReading: String(ebPrev),
@@ -118,6 +144,7 @@ function buildInitialDraftForUnit(
     currReading1: String(prev1),
     prevReading2: String(prev2),
     currReading2: String(prev2),
+    waterRate: String(defaultRate),
     waterScreenshotUrl: '',
     isDirty: false,
     ebOcrNote: null,
@@ -154,9 +181,29 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
   const [highlightedUnitId, setHighlightedUnitId] = useState<string | null>(
     initialUnitId || null
   );
+  const [unitAutoSaveState, setUnitAutoSaveState] = useState<
+    Record<string, 'idle' | 'saving' | 'saved' | 'error'>
+  >({});
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [isExportingPng, setIsExportingPng] = useState(false);
+  const [generalMeterDrafts, setGeneralMeterDrafts] = useState<
+    Record<string, { opening: string; closing: string }>
+  >({});
 
   const unitCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastMonthRef = useRef<string>(billingMonth);
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const debounceTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      Object.values(debounceTimersRef.current).forEach((timerId) => {
+        window.clearTimeout(timerId);
+      });
+      debounceTimersRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     if (initialUnitId) {
@@ -175,10 +222,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     }
   }, [initialUnitId, units]);
 
-  // Seed / refresh clean drafts when billingMonth, units, or utilityReadings change
+  // Seed / refresh clean drafts when billingMonth, units, tenants, or utilityReadings change
   useEffect(() => {
     const monthChanged = lastMonthRef.current !== billingMonth;
     lastMonthRef.current = billingMonth;
+
+    if (monthChanged) {
+      Object.values(debounceTimersRef.current).forEach((timerId) => {
+        window.clearTimeout(timerId);
+      });
+      debounceTimersRef.current = {};
+      setUnitAutoSaveState({});
+    }
 
     setDrafts((prevDrafts) => {
       const next: Record<string, UnitMeterDraft> = {};
@@ -190,7 +245,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           next[unit.unit_id] = buildInitialDraftForUnit(
             unit,
             billingMonth,
-            utilityReadings
+            utilityReadings,
+            tenants
           );
         }
       });
@@ -201,7 +257,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       setGlobalError(null);
       setSavedToast(null);
     }
-  }, [units, utilityReadings, billingMonth]);
+  }, [units, utilityReadings, tenants, billingMonth]);
 
   const propertyUnits = useMemo(() => {
     const base =
@@ -235,11 +291,193 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
   );
 
   const monthOptions = useMemo(() => {
-    const defaults = ['2026-12', '2026-11', '2026-10'];
-    return defaults.includes(billingMonth)
-      ? defaults
-      : [billingMonth, ...defaults];
-  }, [billingMonth]);
+    const extra = [
+      billingMonth,
+      ...utilityReadings.map((r) => r.billing_month),
+    ];
+    return getRecentBillingMonthOptions(extra, 6);
+  }, [billingMonth, utilityReadings]);
+
+  const resolveActiveTenantForUnit = useCallback(
+    (unit: Unit): TenantRecord | null =>
+      (unit.current_tenant_id
+        ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active)
+        : undefined) ||
+      tenants.find((t) => t.unit_id === unit.unit_id && t.is_active) ||
+      null,
+    [tenants]
+  );
+
+  const readingMapForMonth = useMemo(() => {
+    const map = new Map<string, UtilityReading>();
+    utilityReadings.forEach((r) => {
+      if (r.billing_month === billingMonth) {
+        map.set(r.unit_id, r);
+      }
+    });
+    return map;
+  }, [utilityReadings, billingMonth]);
+
+  const flushAutoSave = useCallback(
+    async (unitId: string) => {
+      if (isReadOnly) return;
+      const pendingTimer = debounceTimersRef.current[unitId];
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        delete debounceTimersRef.current[unitId];
+      }
+
+      const unit = units.find((u) => u.unit_id === unitId);
+      if (!unit) return;
+      const draft = draftsRef.current[unitId];
+      if (!draft || !draft.isDirty) return;
+
+      const existing = readingMapForMonth.get(unit.unit_id) || null;
+      const activeTenant = resolveActiveTenantForUnit(unit);
+      const hasMeter2 = Boolean(unit.water_rr_number2);
+
+      const parsedRate = Number(draft.waterRate);
+      const waterRate =
+        draft.waterRate.trim() !== '' && Number.isFinite(parsedRate) && parsedRate >= 0
+          ? parsedRate
+          : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
+
+      const prev1Num = Number(draft.prevReading1) || 0;
+      const curr1Num = Number(draft.currReading1) || 0;
+      const prev2Num = hasMeter2 ? Number(draft.prevReading2) || 0 : 0;
+      const curr2Num = hasMeter2 ? Number(draft.currReading2) || 0 : 0;
+
+      if (curr1Num < prev1Num) {
+        setDrafts((prev) => ({
+          ...prev,
+          [unitId]: {
+            ...(prev[unitId] || draft),
+            errorMsg: `Water Meter #1 closing (${curr1Num}) cannot be less than opening (${prev1Num}).`,
+          },
+        }));
+        setUnitAutoSaveState((prev) => ({ ...prev, [unitId]: 'error' }));
+        return;
+      }
+      if (hasMeter2 && curr2Num < prev2Num) {
+        setDrafts((prev) => ({
+          ...prev,
+          [unitId]: {
+            ...(prev[unitId] || draft),
+            errorMsg: `Water Meter #2 closing (${curr2Num}) cannot be less than opening (${prev2Num}).`,
+          },
+        }));
+        setUnitAutoSaveState((prev) => ({ ...prev, [unitId]: 'error' }));
+        return;
+      }
+
+      const netConsumption =
+        Math.max(0, curr1Num - prev1Num) +
+        (hasMeter2 ? Math.max(0, curr2Num - prev2Num) : 0);
+      const waterBillAmount = Math.round(netConsumption * waterRate);
+
+      const snapshot = {
+        ebPrevReading: draft.ebPrevReading,
+        ebCurrReading: draft.ebCurrReading,
+        ebBillAmount: draft.ebBillAmount,
+        prevReading1: draft.prevReading1,
+        currReading1: draft.currReading1,
+        prevReading2: draft.prevReading2,
+        currReading2: draft.currReading2,
+        waterRate: draft.waterRate,
+        ebScreenshotUrl: draft.ebScreenshotUrl,
+        waterScreenshotUrl: draft.waterScreenshotUrl,
+      };
+
+      const rec: UtilityReading = {
+        id:
+          existing?.id ||
+          `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
+        property_id: unit.property_id,
+        unit_id: unit.unit_id,
+        tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+        billing_month: billingMonth,
+        eb_prev_reading: Math.max(0, Number(draft.ebPrevReading) || 0),
+        eb_curr_reading: Math.max(0, Number(draft.ebCurrReading) || 0),
+        eb_bill_amount: Math.max(0, Number(draft.ebBillAmount) || 0),
+        eb_screenshot_url:
+          draft.ebScreenshotUrl || existing?.eb_screenshot_url || '',
+        eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+        prev_reading_1: prev1Num,
+        curr_reading_1: curr1Num,
+        prev_reading_2: prev2Num,
+        curr_reading_2: curr2Num,
+        net_consumption: netConsumption,
+        water_rate: waterRate,
+        water_bill_amount: waterBillAmount,
+        water_screenshot_url:
+          draft.waterScreenshotUrl || existing?.water_screenshot_url || '',
+        captured_at: new Date().toISOString(),
+      };
+
+      setUnitAutoSaveState((prev) => ({ ...prev, [unitId]: 'saving' }));
+      let ok = true;
+      if (onSaveUtilityReading) {
+        const res = await onSaveUtilityReading(rec, !existing, { silent: true });
+        ok = res !== false;
+      } else if (onSaveUtilityReadingsBatch) {
+        const res = await onSaveUtilityReadingsBatch([rec]);
+        ok = res !== false;
+      }
+
+      if (!ok) {
+        setUnitAutoSaveState((prev) => ({ ...prev, [unitId]: 'error' }));
+        return;
+      }
+
+      setDrafts((prev) => {
+        const latest = prev[unitId];
+        if (!latest) return prev;
+        const stillMatchesSnapshot =
+          latest.ebPrevReading === snapshot.ebPrevReading &&
+          latest.ebCurrReading === snapshot.ebCurrReading &&
+          latest.ebBillAmount === snapshot.ebBillAmount &&
+          latest.prevReading1 === snapshot.prevReading1 &&
+          latest.currReading1 === snapshot.currReading1 &&
+          latest.prevReading2 === snapshot.prevReading2 &&
+          latest.currReading2 === snapshot.currReading2 &&
+          latest.waterRate === snapshot.waterRate &&
+          latest.ebScreenshotUrl === snapshot.ebScreenshotUrl &&
+          latest.waterScreenshotUrl === snapshot.waterScreenshotUrl;
+        return {
+          ...prev,
+          [unitId]: {
+            ...latest,
+            isDirty: stillMatchesSnapshot ? false : true,
+            errorMsg: null,
+          },
+        };
+      });
+      setUnitAutoSaveState((prev) => ({ ...prev, [unitId]: 'saved' }));
+    },
+    [
+      isReadOnly,
+      units,
+      readingMapForMonth,
+      resolveActiveTenantForUnit,
+      billingMonth,
+      onSaveUtilityReading,
+      onSaveUtilityReadingsBatch,
+    ]
+  );
+
+  const scheduleAutoSave = useCallback(
+    (unitId: string) => {
+      if (isReadOnly) return;
+      const existingTimer = debounceTimersRef.current[unitId];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+      }
+      debounceTimersRef.current[unitId] = window.setTimeout(() => {
+        void flushAutoSave(unitId);
+      }, 1200);
+    },
+    [isReadOnly, flushAutoSave]
+  );
 
   const updateDraft = (
     unit: Unit,
@@ -249,7 +487,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     setDrafts((prev) => {
       const base =
         prev[unit.unit_id] ||
-        buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
+        buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants);
       return {
         ...prev,
         [unit.unit_id]: {
@@ -260,6 +498,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         },
       };
     });
+    if (markDirty) {
+      setUnitAutoSaveState((prev) =>
+        prev[unit.unit_id] === 'saving'
+          ? prev
+          : { ...prev, [unit.unit_id]: 'idle' }
+      );
+      scheduleAutoSave(unit.unit_id);
+    }
     setGlobalError(null);
   };
 
@@ -284,56 +530,47 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     updateDraft(unit, { errorMsg: null, ebOcrNote: null }, false);
 
     try {
-      const [uploadRes, ocrRes] = await Promise.allSettled([
-        uploadMeterReadingScreenshot(file, `unit-eb/${billingMonth}/${unit.unit_id}`),
-        extractBillOrMeterWithGemini(file, 'eb_bill') as Promise<EbOcrResult>,
+      const shouldRunOcr = isGeminiOcrConfigured();
+      const [uploadRes, ocrRes] = await Promise.all([
+        uploadMeterReadingScreenshot(file, `unit-eb/${billingMonth}/${unit.unit_id}`)
+          .then((url) => ({ ok: true as const, url }))
+          .catch((err) => ({ ok: false as const, err })),
+        shouldRunOcr
+          ? (extractBillOrMeterWithGemini(file, 'eb_bill') as Promise<EbOcrResult>)
+              .then((res) => ({ ok: true as const, res }))
+              .catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
       ]);
 
       const patch: Partial<UnitMeterDraft> = {};
-      let uploadNote = '';
       let uploadErrorMsg: string | null = null;
 
-      if (uploadRes.status === 'fulfilled') {
-        patch.ebScreenshotUrl = uploadRes.value;
-        uploadNote = 'Screenshot uploaded to meter-readings';
+      if (uploadRes.ok) {
+        patch.ebScreenshotUrl = uploadRes.url;
+        patch.ebOcrNote = '✓ Photo Uploaded';
       } else {
         uploadErrorMsg = formatErrorMessage(
-          uploadRes.reason,
-          'Failed uploading EB screenshot to "meter-readings" bucket.'
+          uploadRes.err,
+          'Failed uploading EB photo to "meter-readings" bucket.'
         );
       }
 
-      if (ocrRes.status === 'fulfilled') {
-        const res = ocrRes.value;
+      if (ocrRes.ok) {
+        const res = ocrRes.res;
         if (typeof res.bill_amount === 'number' && !Number.isNaN(res.bill_amount)) {
           patch.ebBillAmount = String(res.bill_amount);
-          patch.ebOcrNote = `${uploadNote ? `${uploadNote} · ` : ''}Gemini OCR: ${formatINR(
-            res.bill_amount
-          )} (${res.confidence} confidence)${res.rr_number ? ` · RR: ${res.rr_number}` : ''}`;
-        } else {
-          patch.ebOcrNote = uploadNote
-            ? `${uploadNote}. Enter EB amount manually if OCR missed it.`
-            : null;
-          if (!uploadNote && !uploadErrorMsg) {
-            patch.errorMsg = 'Could not detect EB bill amount from image.';
-          }
+          patch.ebOcrNote = `✓ Photo Uploaded · OCR: ${formatINR(res.bill_amount)}${
+            res.rr_number ? ` · RR: ${res.rr_number}` : ''
+          }`;
         }
-      } else {
-        if (uploadNote) {
-          patch.ebOcrNote = `${uploadNote}.`;
-        }
-        const ocrErr = formatErrorMessage(ocrRes.reason, 'EB OCR failed.');
-        patch.errorMsg = uploadErrorMsg ? `${uploadErrorMsg} (${ocrErr})` : ocrErr;
       }
 
-      if (uploadErrorMsg && !patch.errorMsg) {
+      if (uploadErrorMsg) {
         patch.errorMsg = uploadErrorMsg;
+        setGlobalError(uploadErrorMsg);
       }
 
       updateDraft(unit, patch, Boolean(patch.ebBillAmount || patch.ebScreenshotUrl));
-      if (uploadErrorMsg) {
-        setGlobalError(uploadErrorMsg);
-      }
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
@@ -362,57 +599,54 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     updateDraft(unit, { errorMsg: null, waterOcrNote: null }, false);
 
     try {
-      const [uploadRes, ocrRes] = await Promise.allSettled([
+      const shouldRunOcr = isGeminiOcrConfigured();
+      const [uploadRes, ocrRes] = await Promise.all([
         uploadMeterReadingScreenshot(
           file,
           `water-meter/${billingMonth}/${unit.unit_id}-m${meterIndex}`
-        ),
-        extractBillOrMeterWithGemini(file, 'water_meter') as Promise<WaterMeterOcrResult>,
+        )
+          .then((url) => ({ ok: true as const, url }))
+          .catch((err) => ({ ok: false as const, err })),
+        shouldRunOcr
+          ? (
+              extractBillOrMeterWithGemini(
+                file,
+                'water_meter'
+              ) as Promise<WaterMeterOcrResult>
+            )
+              .then((res) => ({ ok: true as const, res }))
+              .catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
       ]);
 
       const patch: Partial<UnitMeterDraft> = {};
-      let uploadNote = '';
       let uploadErrorMsg: string | null = null;
 
-      if (uploadRes.status === 'fulfilled') {
-        patch.waterScreenshotUrl = uploadRes.value;
-        uploadNote = 'Photo uploaded to meter-readings';
+      if (uploadRes.ok) {
+        patch.waterScreenshotUrl = uploadRes.url;
+        patch.waterOcrNote = '✓ Photo Uploaded';
       } else {
         uploadErrorMsg = formatErrorMessage(
-          uploadRes.reason,
+          uploadRes.err,
           'Failed uploading water meter photo to "meter-readings" bucket.'
         );
       }
 
-      if (ocrRes.status === 'fulfilled') {
-        const res = ocrRes.value;
+      if (ocrRes.ok) {
+        const res = ocrRes.res;
         if (typeof res.meter_reading === 'number' && !Number.isNaN(res.meter_reading)) {
           if (meterIndex === 1) {
             patch.currReading1 = String(res.meter_reading);
           } else {
             patch.currReading2 = String(res.meter_reading);
           }
-          patch.waterOcrNote = `${uploadNote ? `${uploadNote} · ` : ''}Meter #${meterIndex} OCR: ${
-            res.meter_reading
-          } (${res.confidence} confidence)`;
-        } else {
-          patch.waterOcrNote = uploadNote
-            ? `${uploadNote}. Enter meter reading manually if OCR missed it.`
-            : null;
-          if (!uploadNote && !uploadErrorMsg) {
-            patch.errorMsg = `Could not extract numeric reading for Water Meter #${meterIndex}.`;
-          }
+          patch.waterOcrNote = `✓ Photo Uploaded · Meter #${meterIndex}: ${res.meter_reading}`;
         }
-      } else {
-        if (uploadNote) {
-          patch.waterOcrNote = `${uploadNote}.`;
-        }
-        const ocrErr = formatErrorMessage(ocrRes.reason, 'Water meter OCR failed.');
-        patch.errorMsg = uploadErrorMsg ? `${uploadErrorMsg} (${ocrErr})` : ocrErr;
       }
 
-      if (uploadErrorMsg && !patch.errorMsg) {
+      if (uploadErrorMsg) {
         patch.errorMsg = uploadErrorMsg;
+        setGlobalError(uploadErrorMsg);
       }
 
       updateDraft(
@@ -420,24 +654,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         patch,
         Boolean(patch.currReading1 || patch.currReading2 || patch.waterScreenshotUrl)
       );
-      if (uploadErrorMsg) {
-        setGlobalError(uploadErrorMsg);
-      }
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
     }
   };
-
-  const readingMapForMonth = useMemo(() => {
-    const map = new Map<string, UtilityReading>();
-    utilityReadings.forEach((r) => {
-      if (r.billing_month === billingMonth) {
-        map.set(r.unit_id, r);
-      }
-    });
-    return map;
-  }, [utilityReadings, billingMonth]);
 
   const dirtyUnits = useMemo(
     () =>
@@ -466,17 +687,24 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     const recordsToSave: UtilityReading[] = [];
 
     for (const unit of unitsToSave) {
+      const pendingTimer = debounceTimersRef.current[unit.unit_id];
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        delete debounceTimersRef.current[unit.unit_id];
+      }
+
       const draft =
         drafts[unit.unit_id] ||
-        buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
+        buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants);
       const existing = readingMapForMonth.get(unit.unit_id) || null;
-      const activeTenant = unit.current_tenant_id
-        ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) || null
-        : null;
+      const activeTenant = resolveActiveTenantForUnit(unit);
 
       const hasMeter2 = Boolean(unit.water_rr_number2);
+      const parsedRate = Number(draft.waterRate);
       const waterRate =
-        activeTenant?.water_charge ?? existing?.water_rate ?? 45;
+        draft.waterRate.trim() !== '' && Number.isFinite(parsedRate) && parsedRate >= 0
+          ? parsedRate
+          : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
 
       const prev1Num = Number(draft.prevReading1) || 0;
       const curr1Num = Number(draft.currReading1) || 0;
@@ -486,14 +714,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       if (curr1Num < prev1Num) {
         invalidUnits.push({
           unit,
-          message: `Water Meter #1 current (${curr1Num}) cannot be less than previous (${prev1Num}).`,
+          message: `Water Meter #1 closing (${curr1Num}) cannot be less than opening (${prev1Num}).`,
         });
         continue;
       }
       if (hasMeter2 && curr2Num < prev2Num) {
         invalidUnits.push({
           unit,
-          message: `Water Meter #2 current (${curr2Num}) cannot be less than previous (${prev2Num}).`,
+          message: `Water Meter #2 closing (${curr2Num}) cannot be less than opening (${prev2Num}).`,
         });
         continue;
       }
@@ -592,6 +820,12 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         return next;
       });
 
+      const nextStatus: Record<string, 'saved'> = {};
+      recordsToSave.forEach((rec) => {
+        nextStatus[rec.unit_id] = 'saved';
+      });
+      setUnitAutoSaveState((prev) => ({ ...prev, ...nextStatus }));
+
       const totalEb = recordsToSave.reduce((sum, r) => sum + r.eb_bill_amount, 0);
       const totalWater = recordsToSave.reduce(
         (sum, r) => sum + r.water_bill_amount,
@@ -625,18 +859,25 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
 
   const handleSaveSingleUnit = async (unit: Unit) => {
     if (isReadOnly || isSavingReadings) return;
+    const pendingTimer = debounceTimersRef.current[unit.unit_id];
+    if (pendingTimer) {
+      window.clearTimeout(pendingTimer);
+      delete debounceTimersRef.current[unit.unit_id];
+    }
     setGlobalError(null);
     setSavedToast(null);
     const draft =
       drafts[unit.unit_id] ||
-      buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
+      buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants);
     const existing = readingMapForMonth.get(unit.unit_id) || null;
-    const activeTenant = unit.current_tenant_id
-      ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) || null
-      : null;
+    const activeTenant = resolveActiveTenantForUnit(unit);
 
     const hasMeter2 = Boolean(unit.water_rr_number2);
-    const waterRate = activeTenant?.water_charge ?? existing?.water_rate ?? 45;
+    const parsedRate = Number(draft.waterRate);
+    const waterRate =
+      draft.waterRate.trim() !== '' && Number.isFinite(parsedRate) && parsedRate >= 0
+        ? parsedRate
+        : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
     const prev1Num = Number(draft.prevReading1) || 0;
     const curr1Num = Number(draft.currReading1) || 0;
     const prev2Num = hasMeter2 ? Number(draft.prevReading2) || 0 : 0;
@@ -646,7 +887,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       updateDraft(
         unit,
         {
-          errorMsg: `Water Meter #1 current (${curr1Num}) cannot be less than previous (${prev1Num}).`,
+          errorMsg: `Water Meter #1 closing (${curr1Num}) cannot be less than opening (${prev1Num}).`,
         },
         false
       );
@@ -721,6 +962,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           errorMsg: null,
         },
       }));
+      setUnitAutoSaveState((prev) => ({ ...prev, [unit.unit_id]: 'saved' }));
       setSavedToast(
         `Saved ${displayUnitName} for ${formatBillingMonthLabel(billingMonth)} (EB: ${formatINR(
           rec.eb_bill_amount
@@ -731,6 +973,217 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       setIsSavingReadings(false);
     }
   };
+
+  const selectedHouseObj = useMemo(
+    () =>
+      selectedPropertyId === 'ALL'
+        ? null
+        : properties.find((p) => p.property_id === selectedPropertyId) || null,
+    [properties, selectedPropertyId]
+  );
+
+  const exportGeneralMeterConfigs = useMemo(() => {
+    const targetHouses =
+      selectedPropertyId === 'ALL'
+        ? properties
+        : selectedHouseObj
+          ? [selectedHouseObj]
+          : [];
+    const items: Array<{ key: string; label: string; rr: string }> = [];
+    targetHouses.forEach((h) => {
+      if (h.water_rr_number && h.water_rr_number.trim()) {
+        items.push({
+          key: `${h.property_id}:gen1`,
+          label: `${h.property_name} — General Water Meter`,
+          rr: h.water_rr_number.trim(),
+        });
+      }
+      if (h.water_rr_number2 && h.water_rr_number2.trim()) {
+        items.push({
+          key: `${h.property_id}:gen2`,
+          label: `${h.property_name} — General Water Meter #2`,
+          rr: h.water_rr_number2.trim(),
+        });
+      }
+    });
+    return items;
+  }, [properties, selectedPropertyId, selectedHouseObj]);
+
+  const waterExportPayload = useMemo<WaterReadingExportPayload>(() => {
+    let totalLiters = 0;
+    let totalAmount = 0;
+    const groups: WaterReadingRegisterGroup[] = [];
+
+    filteredUnits.forEach((unit) => {
+      const prop = properties.find((p) => p.property_id === unit.property_id);
+      const draft =
+        drafts[unit.unit_id] ||
+        buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants);
+      const existing = readingMapForMonth.get(unit.unit_id) || null;
+      const activeTenant = resolveActiveTenantForUnit(unit);
+      const parsedRate = Number(draft.waterRate);
+      const rate =
+        draft.waterRate.trim() !== '' && Number.isFinite(parsedRate) && parsedRate >= 0
+          ? parsedRate
+          : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
+
+      const p1 = Number(draft.prevReading1) || 0;
+      const c1 = Number(draft.currReading1) || 0;
+      const l1 = Math.max(0, c1 - p1);
+      const amt1 = Math.round(l1 * rate);
+
+      const hasM2 = Boolean(unit.water_rr_number2);
+      const p2 = hasM2 ? Number(draft.prevReading2) || 0 : 0;
+      const c2 = hasM2 ? Number(draft.currReading2) || 0 : 0;
+      const l2 = hasM2 ? Math.max(0, c2 - p2) : 0;
+      const amt2 = hasM2 ? Math.round(l2 * rate) : 0;
+
+      totalLiters += l1 + l2;
+      totalAmount += amt1 + amt2;
+
+      const tenantOrVacant = getUnitDisplayName(
+        unit,
+        tenants,
+        `${getUnitOriginalName(unit) || unit.unit_name} (Vacant)`
+      );
+      const unitDetails = [
+        selectedPropertyId === 'ALL' ? prop?.property_name : null,
+        unit.floor,
+        getUnitOriginalName(unit) &&
+        getUnitOriginalName(unit).toLowerCase() !== tenantOrVacant.toLowerCase()
+          ? getUnitOriginalName(unit)
+          : unit.unit_type,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const meters: WaterReadingRegisterGroup['meters'] = [
+        {
+          meterSlNo: unit.water_rr_number || 'N/A',
+          opening: p1,
+          closing: c1,
+          totalLiters: l1,
+          amount: amt1,
+        },
+      ];
+      if (hasM2) {
+        meters.push({
+          meterSlNo: unit.water_rr_number2 || 'N/A',
+          opening: p2,
+          closing: c2,
+          totalLiters: l2,
+          amount: amt2,
+        });
+      }
+
+      groups.push({
+        unitHeader: `${tenantOrVacant} (${unitDetails})`,
+        meters,
+      });
+    });
+
+    exportGeneralMeterConfigs.forEach((gm) => {
+      const gmDraft = generalMeterDrafts[gm.key];
+      const hasValues =
+        gmDraft &&
+        gmDraft.opening.trim() !== '' &&
+        gmDraft.closing.trim() !== '';
+      const openVal = hasValues ? Number(gmDraft.opening) : null;
+      const closeVal = hasValues ? Number(gmDraft.closing) : null;
+      const gmLiters =
+        openVal !== null &&
+        closeVal !== null &&
+        Number.isFinite(openVal) &&
+        Number.isFinite(closeVal)
+          ? Math.max(0, closeVal - openVal)
+          : null;
+      const gmAmt = gmLiters !== null ? Math.round(gmLiters * 0.25) : null;
+      if (gmLiters !== null) totalLiters += gmLiters;
+      if (gmAmt !== null) totalAmount += gmAmt;
+
+      groups.push({
+        unitHeader: gm.label,
+        isGeneral: true,
+        meters: [
+          {
+            meterSlNo: gm.rr,
+            opening: openVal,
+            closing: closeVal,
+            totalLiters: gmLiters,
+            amount: gmAmt,
+          },
+        ],
+      });
+    });
+
+    return {
+      billingMonth,
+      houseTitle: selectedHouseObj?.property_name || 'All Houses',
+      groups,
+      totalLiters,
+      totalAmount,
+    };
+  }, [
+    filteredUnits,
+    properties,
+    drafts,
+    billingMonth,
+    utilityReadings,
+    tenants,
+    readingMapForMonth,
+    resolveActiveTenantForUnit,
+    selectedPropertyId,
+    selectedHouseObj,
+    exportGeneralMeterConfigs,
+    generalMeterDrafts,
+  ]);
+
+  const handleDownloadWaterReadingPng = async () => {
+    if (isExportingPng) return;
+    setIsExportingPng(true);
+    try {
+      const blob = await renderWaterReadingSheetPngBlob(waterExportPayload);
+      if (!blob) {
+        setGlobalError('Could not generate Water Reading PNG. Please retry.');
+        return;
+      }
+      const fileName = buildWaterReadingFileName(
+        billingMonth,
+        waterExportPayload.houseTitle,
+        'png'
+      );
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setSavedToast(`Downloaded ${fileName}`);
+    } finally {
+      setIsExportingPng(false);
+    }
+  };
+
+  const handleDownloadWaterReadingPdf = () => {
+    exportWaterReadingSheetPdf(waterExportPayload);
+    const fileName = buildWaterReadingFileName(
+      billingMonth,
+      waterExportPayload.houseTitle,
+      'pdf'
+    );
+    setSavedToast(`Downloaded ${fileName}`);
+  };
+
+  const anyUnitAutoSaving = useMemo(
+    () => Object.values(unitAutoSaveState).some((st) => st === 'saving'),
+    [unitAutoSaveState]
+  );
+  const anyUnitAutoSaved = useMemo(
+    () => Object.values(unitAutoSaveState).some((st) => st === 'saved'),
+    [unitAutoSaveState]
+  );
 
   const ctaLabel =
     dirtyUnits.length > 0
@@ -819,20 +1272,43 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           </div>
         )}
 
-        {/* Status Summary Strip */}
-        <div className="flex items-center justify-between px-1 text-[11px] text-gray-500">
-          <span>
-            Showing <strong className="text-[#0f172a]">{filteredUnits.length}</strong>{' '}
-            unit{filteredUnits.length === 1 ? '' : 's'}
-          </span>
-          <span className="font-semibold">
-            <span className="text-[#3E8E41]">
-              {filteredUnits.length - pendingUnits.length} saved
+        {/* Status Summary Strip + Export Water Reading */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span>
+              Showing <strong className="text-[#0f172a]">{filteredUnits.length}</strong>{' '}
+              unit{filteredUnits.length === 1 ? '' : 's'}
             </span>
-            {pendingUnits.length > 0 && (
-              <span className="text-amber-600"> · {pendingUnits.length} pending</span>
-            )}
-          </span>
+            <span className="font-semibold">
+              <span className="text-[#3E8E41]">
+                {filteredUnits.length - pendingUnits.length} saved
+              </span>
+              {pendingUnits.length > 0 && (
+                <span className="text-amber-600"> · {pendingUnits.length} pending</span>
+              )}
+            </span>
+            {anyUnitAutoSaving ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-700">
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                <span>Saving...</span>
+              </span>
+            ) : anyUnitAutoSaved && dirtyUnits.length === 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                <Check className="w-2.5 h-2.5" />
+                <span>Saved ✓</span>
+              </span>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            disabled={filteredUnits.length === 0}
+            onClick={() => setShowExportModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-[#0f172a] hover:bg-slate-50 disabled:opacity-50 cursor-pointer shadow-2xs"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#3E8E41]" />
+            <span>Export Water Reading</span>
+          </button>
         </div>
 
         {globalError && (
@@ -877,6 +1353,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                 <span className="text-[11px] font-bold text-slate-800">
                   {filteredUnits.length} unit{filteredUnits.length === 1 ? '' : 's'}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setShowExportModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-white px-3 py-1.5 text-[11px] font-bold text-[#0f172a] hover:bg-slate-100 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#3E8E41]" />
+                  <span>Export Water Reading</span>
+                </button>
                 {!isReadOnly && (
                   <button
                     type="button"
@@ -935,7 +1419,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
 
                     const rowHasMeter2 = Boolean(rowUnit.water_rr_number2);
                     const rowWaterRate =
-                      rowTenant?.water_charge ?? rowExisting?.water_rate ?? 45;
+                      rowTenant?.water_charge ?? rowExisting?.water_rate ?? 0.25;
 
                     const ebPrev = Math.max(0, Number(rowDraft.ebPrevReading) || 0);
                     const ebCurr = Math.max(0, Number(rowDraft.ebCurrReading) || 0);
@@ -951,8 +1435,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                     const c2 = rowHasMeter2 ? Number(rowDraft.currReading2) || 0 : 0;
                     const liters1 = Math.max(0, c1 - p1);
                     const liters2 = Math.max(0, c2 - p2);
-                    const cost1 = Math.round(liters1 * rowWaterRate);
-                    const cost2 = Math.round(liters2 * rowWaterRate);
 
                     const isEbBusy = ocrBusyKey === `${rowUnit.unit_id}:eb`;
                     const isW1Busy = ocrBusyKey === `${rowUnit.unit_id}:w1`;
@@ -975,14 +1457,38 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       tenants,
                       'Empty House'
                     );
-                    const rowStatusLabel = rowDraft.isDirty
-                      ? 'Modified'
-                      : rowExisting
-                        ? 'Saved'
-                        : 'Pending';
 
                     return (
                       <React.Fragment key={rowUnit.unit_id}>
+                        {(() => {
+                          const rowDraftRateParsed = Number(rowDraft.waterRate);
+                          const effectiveRate =
+                            rowDraft.waterRate.trim() !== '' &&
+                            Number.isFinite(rowDraftRateParsed) &&
+                            rowDraftRateParsed >= 0
+                              ? rowDraftRateParsed
+                              : rowWaterRate;
+                          const rowAutoState =
+                            unitAutoSaveState[rowUnit.unit_id] || 'idle';
+                          const effectiveCost1 = Math.round(
+                            liters1 * effectiveRate
+                          );
+                          const effectiveCost2 = Math.round(
+                            liters2 * effectiveRate
+                          );
+                          const effectiveStatusLabel =
+                            rowAutoState === 'saving'
+                              ? 'Saving...'
+                              : rowAutoState === 'saved' && !rowDraft.isDirty
+                                ? 'Saved ✓'
+                                : rowDraft.isDirty
+                                  ? 'Modified'
+                                  : rowExisting
+                                    ? 'Saved ✓'
+                                    : 'Pending';
+
+                          return (
+                            <>
                         {/* Yellow Sub-Header Row per Unit */}
                         <tr
                           onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
@@ -1010,20 +1516,23 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                   EB: {formatINR(rowEbAmount)} ({ebNetUnits} kWh)
                                 </span>
                                 <span className="rounded bg-white/85 px-1.5 py-0.5 text-[10px] font-mono font-bold text-[#3E8E41]">
-                                  Water: {formatINR(cost1 + cost2)} ({liters1 + liters2} u)
+                                  Water: {formatINR(effectiveCost1 + effectiveCost2)} (
+                                  {(liters1 + liters2).toLocaleString('en-IN')} L)
                                 </span>
                               </div>
                               <div className="flex items-center gap-2 shrink-0">
                                 <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                    rowDraft.isDirty
-                                      ? 'bg-amber-700 text-white'
-                                      : rowExisting
-                                        ? 'bg-[#3E8E41] text-white'
-                                        : 'bg-slate-700 text-white'
+                                    rowAutoState === 'saving'
+                                      ? 'bg-amber-600 text-white'
+                                      : rowDraft.isDirty
+                                        ? 'bg-amber-700 text-white'
+                                        : rowAutoState === 'saved' || rowExisting
+                                          ? 'bg-[#3E8E41] text-white'
+                                          : 'bg-slate-700 text-white'
                                   }`}
                                 >
-                                  {rowStatusLabel}
+                                  {effectiveStatusLabel}
                                 </span>
                                 {!isReadOnly && (
                                   <button
@@ -1092,16 +1601,22 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                   </label>
                                 )}
                                 {ebImgUrl && (
-                                  <a
-                                    href={ebImgUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
-                                    title="View EB Bill Photo"
-                                  >
-                                    <span>View Photo</span>
-                                    <ExternalLink className="w-2.5 h-2.5" />
-                                  </a>
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                                      <Check className="w-2.5 h-2.5" />
+                                      <span>Photo Uploaded</span>
+                                    </span>
+                                    <a
+                                      href={ebImgUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                      title="View EB Bill Photo"
+                                    >
+                                      <span>View Photo</span>
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                    </a>
+                                  </div>
                                 )}
                               </div>
                             </div>
@@ -1115,6 +1630,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               disabled={isReadOnly}
                               value={rowDraft.ebPrevReading}
                               onClick={(e) => e.stopPropagation()}
+                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(rowUnit, {
                                   ebPrevReading: e.target.value,
@@ -1132,6 +1648,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               disabled={isReadOnly}
                               value={rowDraft.ebCurrReading}
                               onClick={(e) => e.stopPropagation()}
+                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(rowUnit, {
                                   ebCurrReading: e.target.value,
@@ -1156,6 +1673,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                 disabled={isReadOnly}
                                 value={rowDraft.ebBillAmount}
                                 onClick={(e) => e.stopPropagation()}
+                                onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                                 onChange={(e) =>
                                   updateDraft(rowUnit, {
                                     ebBillAmount: e.target.value,
@@ -1184,8 +1702,29 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                     </span>
                                   </span>
                                 </div>
-                                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                                  {rowUnit.floor} {rowUnit.unit_type} · Rate: ₹{rowWaterRate}/u
+                                <div
+                                  className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-600"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <span>
+                                    {rowUnit.floor} {rowUnit.unit_type} · Rate: ₹
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min={0}
+                                    aria-label={`${rowDisplayTitle} Water Rate per Liter`}
+                                    disabled={isReadOnly}
+                                    value={rowDraft.waterRate}
+                                    onBlur={() => void flushAutoSave(rowUnit.unit_id)}
+                                    onChange={(e) =>
+                                      updateDraft(rowUnit, {
+                                        waterRate: e.target.value,
+                                      })
+                                    }
+                                    className="w-16 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono text-[11px] font-bold text-[#0f172a] focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                                  />
+                                  <span>/L</span>
                                 </div>
                               </div>
 
@@ -1201,7 +1740,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                       <Camera className="w-3 h-3 text-[#489E44]" />
                                     )}
                                     <span>
-                                      {isW1Busy ? 'Scanning...' : 'Upload Water Photo'}
+                                      {isW1Busy ? 'Uploading...' : 'Upload Water Photo'}
                                     </span>
                                     <input
                                       type="file"
@@ -1215,16 +1754,22 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                   </label>
                                 )}
                                 {waterImgUrl && (
-                                  <a
-                                    href={waterImgUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
-                                    title="View Water Meter Photo"
-                                  >
-                                    <span>View Photo</span>
-                                    <ExternalLink className="w-2.5 h-2.5" />
-                                  </a>
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                                      <Check className="w-2.5 h-2.5" />
+                                      <span>Photo Uploaded</span>
+                                    </span>
+                                    <a
+                                      href={waterImgUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                      title="View Water Meter Photo"
+                                    >
+                                      <span>View Photo</span>
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                    </a>
+                                  </div>
                                 )}
                               </div>
                             </div>
@@ -1238,6 +1783,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               disabled={isReadOnly}
                               value={rowDraft.prevReading1}
                               onClick={(e) => e.stopPropagation()}
+                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(rowUnit, {
                                   prevReading1: e.target.value,
@@ -1255,6 +1801,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               disabled={isReadOnly}
                               value={rowDraft.currReading1}
                               onClick={(e) => e.stopPropagation()}
+                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(rowUnit, {
                                   currReading1: e.target.value,
@@ -1264,10 +1811,10 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             />
                           </td>
                           <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
-                            {liters1} u
+                            {liters1.toLocaleString('en-IN')} L
                           </td>
                           <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
-                            {formatINR(cost1)}
+                            {formatINR(effectiveCost1)}
                           </td>
                         </tr>
 
@@ -1322,6 +1869,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                 disabled={isReadOnly}
                                 value={rowDraft.prevReading2}
                                 onClick={(e) => e.stopPropagation()}
+                                onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                                 onChange={(e) =>
                                   updateDraft(rowUnit, {
                                     prevReading2: e.target.value,
@@ -1339,6 +1887,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                 disabled={isReadOnly}
                                 value={rowDraft.currReading2}
                                 onClick={(e) => e.stopPropagation()}
+                                onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                                 onChange={(e) =>
                                   updateDraft(rowUnit, {
                                     currReading2: e.target.value,
@@ -1348,15 +1897,15 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               />
                             </td>
                             <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
-                              {liters2} u
+                              {liters2.toLocaleString('en-IN')} L
                             </td>
                             <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
-                              {formatINR(cost2)}
+                              {formatINR(effectiveCost2)}
                             </td>
                           </tr>
                         )}
 
-                        {/* Inline OCR / Validation Feedback Row */}
+                        {/* Inline Photo / Validation Feedback Row */}
                         {(rowDraft.ebOcrNote ||
                           rowDraft.waterOcrNote ||
                           rowDraft.errorMsg) && (
@@ -1380,6 +1929,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             </td>
                           </tr>
                         )}
+                            </>
+                          );
+                        })()}
                       </React.Fragment>
                     );
                   })}
@@ -1401,11 +1953,21 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
               const existing = readingMapForMonth.get(unit.unit_id) || null;
               const draft =
                 drafts[unit.unit_id] ||
-                buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
+                buildInitialDraftForUnit(
+                  unit,
+                  billingMonth,
+                  utilityReadings,
+                  tenants
+                );
 
               const hasMeter2 = Boolean(unit.water_rr_number2);
+              const parsedMobileRate = Number(draft.waterRate);
               const waterRate =
-                activeTenant?.water_charge ?? existing?.water_rate ?? 45;
+                draft.waterRate.trim() !== '' &&
+                Number.isFinite(parsedMobileRate) &&
+                parsedMobileRate >= 0
+                  ? parsedMobileRate
+                  : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
 
               const prev1Num = Number(draft.prevReading1) || 0;
               const curr1Num = Number(draft.currReading1) || 0;
@@ -1421,17 +1983,26 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
               const isW1Busy = ocrBusyKey === `${unit.unit_id}:w1`;
               const isW2Busy = ocrBusyKey === `${unit.unit_id}:w2`;
               const isHighlighted = highlightedUnitId === unit.unit_id;
+              const autoState = unitAutoSaveState[unit.unit_id] || 'idle';
 
-              const statusLabel = draft.isDirty
-                ? 'Modified'
-                : existing
-                  ? 'Saved'
-                  : 'Pending';
-              const statusClasses = draft.isDirty
-                ? 'bg-amber-50 text-amber-700 border-amber-200'
-                : existing
-                  ? 'bg-emerald-50 text-[#3E8E41] border-emerald-200'
-                  : 'bg-gray-100 text-gray-600 border-gray-200';
+              const statusLabel =
+                autoState === 'saving'
+                  ? 'Saving...'
+                  : autoState === 'saved' && !draft.isDirty
+                    ? 'Saved ✓'
+                    : draft.isDirty
+                      ? 'Modified'
+                      : existing
+                        ? 'Saved ✓'
+                        : 'Pending';
+              const statusClasses =
+                autoState === 'saving'
+                  ? 'bg-amber-50 text-amber-700 border-amber-200'
+                  : draft.isDirty
+                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                    : autoState === 'saved' || existing
+                      ? 'bg-emerald-50 text-[#3E8E41] border-emerald-200'
+                      : 'bg-gray-100 text-gray-600 border-gray-200';
 
               return (
                 <div
@@ -1522,6 +2093,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           inputMode="numeric"
                           disabled={isReadOnly}
                           value={draft.ebPrevReading}
+                          onBlur={() => void flushAutoSave(unit.unit_id)}
                           onChange={(e) =>
                             updateDraft(unit, { ebPrevReading: e.target.value })
                           }
@@ -1538,6 +2110,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           inputMode="numeric"
                           disabled={isReadOnly}
                           value={draft.ebCurrReading}
+                          onBlur={() => void flushAutoSave(unit.unit_id)}
                           onChange={(e) =>
                             updateDraft(unit, { ebCurrReading: e.target.value })
                           }
@@ -1564,15 +2137,21 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           Unit EB Bill Amount (INR)
                         </label>
                         {(draft.ebScreenshotUrl || existing?.eb_screenshot_url) && (
-                          <a
-                            href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
-                          >
-                            <span>View EB Bill</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                              <Check className="w-2.5 h-2.5" />
+                              <span>Photo Uploaded</span>
+                            </span>
+                            <a
+                              href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
+                            >
+                              <span>View Photo</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          </div>
                         )}
                       </div>
                       <input
@@ -1581,6 +2160,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         inputMode="numeric"
                         disabled={isReadOnly}
                         value={draft.ebBillAmount}
+                        onBlur={() => void flushAutoSave(unit.unit_id)}
                         onChange={(e) =>
                           updateDraft(unit, { ebBillAmount: e.target.value })
                         }
@@ -1604,9 +2184,23 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           Water Sub-Meters
                         </span>
                       </div>
-                      <span className="text-[11px] font-mono font-semibold text-gray-600">
-                        ₹{waterRate}/unit
-                      </span>
+                      <div className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-gray-600">
+                        <span>Rate: ₹</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={0}
+                          aria-label="Water Rate per Liter"
+                          disabled={isReadOnly}
+                          value={draft.waterRate}
+                          onBlur={() => void flushAutoSave(unit.unit_id)}
+                          onChange={(e) =>
+                            updateDraft(unit, { waterRate: e.target.value })
+                          }
+                          className="w-16 rounded-lg border border-gray-200 bg-white px-1.5 py-0.5 text-right text-xs font-mono font-bold text-[#0f172a] disabled:bg-gray-100"
+                        />
+                        <span>/L</span>
+                      </div>
                     </div>
 
                     {/* Meter #1 */}
@@ -1622,7 +2216,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             ) : (
                               <Camera className="w-3 h-3 text-[#489E44]" />
                             )}
-                            <span>{isW1Busy ? 'Reading...' : 'Photo OCR'}</span>
+                            <span>{isW1Busy ? 'Uploading...' : 'Upload Photo'}</span>
                             <input
                               type="file"
                               accept="image/*"
@@ -1636,7 +2230,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                            Previous
+                            Opening
                           </label>
                           <input
                             type="number"
@@ -1644,6 +2238,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             inputMode="numeric"
                             disabled={isReadOnly}
                             value={draft.prevReading1}
+                            onBlur={() => void flushAutoSave(unit.unit_id)}
                             onChange={(e) =>
                               updateDraft(unit, { prevReading1: e.target.value })
                             }
@@ -1652,7 +2247,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         </div>
                         <div>
                           <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                            Current
+                            Closing
                           </label>
                           <input
                             type="number"
@@ -1660,6 +2255,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             inputMode="numeric"
                             disabled={isReadOnly}
                             value={draft.currReading1}
+                            onBlur={() => void flushAutoSave(unit.unit_id)}
                             onChange={(e) =>
                               updateDraft(unit, { currReading1: e.target.value })
                             }
@@ -1683,7 +2279,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               ) : (
                                 <Camera className="w-3 h-3 text-[#489E44]" />
                               )}
-                              <span>{isW2Busy ? 'Reading...' : 'Photo OCR'}</span>
+                              <span>{isW2Busy ? 'Uploading...' : 'Photo #2'}</span>
                               <input
                                 type="file"
                                 accept="image/*"
@@ -1697,7 +2293,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         <div className="grid grid-cols-2 gap-2">
                           <div>
                             <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                              Previous #2
+                              Opening #2
                             </label>
                             <input
                               type="number"
@@ -1705,6 +2301,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               inputMode="numeric"
                               disabled={isReadOnly}
                               value={draft.prevReading2}
+                              onBlur={() => void flushAutoSave(unit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(unit, { prevReading2: e.target.value })
                               }
@@ -1713,7 +2310,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           </div>
                           <div>
                             <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                              Current #2
+                              Closing #2
                             </label>
                             <input
                               type="number"
@@ -1721,6 +2318,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               inputMode="numeric"
                               disabled={isReadOnly}
                               value={draft.currReading2}
+                              onBlur={() => void flushAutoSave(unit.unit_id)}
                               onChange={(e) =>
                                 updateDraft(unit, { currReading2: e.target.value })
                               }
@@ -1734,19 +2332,25 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                     {/* Live Auto-Calculated Consumption & INR Total */}
                     <div className="flex items-center justify-between rounded-xl border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-xs">
                       <span className="font-mono text-gray-700 tabular-nums">
-                        {netConsumption} units × ₹{waterRate}
+                        {netConsumption.toLocaleString('en-IN')} L × ₹{waterRate}/L
                       </span>
                       <div className="flex items-center gap-2">
                         {(draft.waterScreenshotUrl || existing?.water_screenshot_url) && (
-                          <a
-                            href={draft.waterScreenshotUrl || existing?.water_screenshot_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
-                          >
-                            <span>Photo</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="inline-flex items-center gap-0.5 rounded bg-white border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                              <Check className="w-2.5 h-2.5" />
+                              <span>Photo Uploaded</span>
+                            </span>
+                            <a
+                              href={draft.waterScreenshotUrl || existing?.water_screenshot_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
+                            >
+                              <span>View Photo</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          </div>
                         )}
                         <span className="font-mono font-bold text-[#3E8E41] tabular-nums">
                           {formatINR(waterBillAmount)}
@@ -1806,7 +2410,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           {u?.unit_name || r.unit_id}
                         </div>
                         <div className="text-gray-500 font-mono mt-0.5 tabular-nums">
-                          EB: {formatINR(r.eb_bill_amount)} · Water: {r.net_consumption}u
+                          EB: {formatINR(r.eb_bill_amount)} · Water:{' '}
+                          {r.net_consumption.toLocaleString('en-IN')} L
                         </div>
                       </div>
                       <span className="font-mono font-bold text-[#3E8E41] tabular-nums">
@@ -1839,6 +2444,232 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Export Water Reading Sheet Modal (Register Format) */}
+      {showExportModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/60 backdrop-blur-xs p-2 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="water-export-modal-title"
+        >
+          <div className="w-[96vw] max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl border border-gray-200 bg-white p-4 sm:p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-gray-100 print:hidden">
+              <div>
+                <div className="text-xs font-mono font-semibold text-[#3E8E41]">
+                  {waterExportPayload.houseTitle} ·{' '}
+                  {formatBillingMonthLabel(billingMonth)}
+                </div>
+                <h3
+                  id="water-export-modal-title"
+                  className="text-base font-bold text-[#0f172a] mt-0.5"
+                >
+                  Water Reading Register Sheet
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExportModal(false)}
+                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 cursor-pointer"
+                aria-label="Close water reading export"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {exportGeneralMeterConfigs.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 space-y-2 print:hidden">
+                <div className="text-[11px] font-bold text-amber-900">
+                  Optional General Meter Readings (Included at bottom of sheet)
+                </div>
+                <div className="space-y-2">
+                  {exportGeneralMeterConfigs.map((gm) => {
+                    const val = generalMeterDrafts[gm.key] || {
+                      opening: '',
+                      closing: '',
+                    };
+                    return (
+                      <div
+                        key={gm.key}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center text-xs"
+                      >
+                        <div className="sm:col-span-6 font-semibold text-[#0f172a]">
+                          {gm.label}{' '}
+                          <span className="font-mono text-slate-600">
+                            (SL: {gm.rr})
+                          </span>
+                        </div>
+                        <div className="sm:col-span-3">
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="Opening"
+                            value={val.opening}
+                            onChange={(e) =>
+                              setGeneralMeterDrafts((prev) => ({
+                                ...prev,
+                                [gm.key]: {
+                                  opening: e.target.value,
+                                  closing: prev[gm.key]?.closing || '',
+                                },
+                              }))
+                            }
+                            className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-right font-mono text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="Closing"
+                            value={val.closing}
+                            onChange={(e) =>
+                              setGeneralMeterDrafts((prev) => ({
+                                ...prev,
+                                [gm.key]: {
+                                  opening: prev[gm.key]?.opening || '',
+                                  closing: e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-right font-mono text-xs"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Exact Register Table Preview */}
+            <div className="overflow-x-auto border border-slate-800 bg-white">
+              <div className="bg-[#FFFF00] border-b border-slate-800 px-3 py-2 text-center text-sm font-extrabold text-[#0f172a]">
+                {formatFullMonthOnlyYearHeading(billingMonth)} Water Reading
+                {waterExportPayload.houseTitle &&
+                waterExportPayload.houseTitle !== 'All Houses'
+                  ? ` — ${waterExportPayload.houseTitle}`
+                  : ''}
+              </div>
+              <table className="w-full min-w-[560px] border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-100 border-b border-slate-800 font-bold text-[#0f172a]">
+                    <th className="py-2 px-3 text-left border-r border-slate-400">
+                      Floor Details
+                    </th>
+                    <th className="py-2 px-3 text-right border-r border-slate-400">
+                      Opening
+                    </th>
+                    <th className="py-2 px-3 text-right border-r border-slate-400">
+                      Closing
+                    </th>
+                    <th className="py-2 px-3 text-right border-r border-slate-400">
+                      Total Liters
+                    </th>
+                    <th className="py-2 px-3 text-right">Amount (₹)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {waterExportPayload.groups.map((grp, gIdx) => (
+                    <React.Fragment key={`${grp.unitHeader}-${gIdx}`}>
+                      <tr
+                        className={`border-b border-slate-700 ${
+                          grp.isGeneral ? 'bg-[#FDE047]' : 'bg-[#FEF08A]'
+                        }`}
+                      >
+                        <td
+                          colSpan={5}
+                          className="py-1.5 px-3 text-left font-extrabold text-[#0f172a]"
+                        >
+                          {grp.unitHeader}
+                        </td>
+                      </tr>
+                      {grp.meters.map((m, mIdx) => (
+                        <tr
+                          key={`${grp.unitHeader}-${m.meterSlNo}-${mIdx}`}
+                          className="bg-white border-b border-slate-300"
+                        >
+                          <td className="py-1.5 px-3 border-r border-slate-300 text-slate-900">
+                            Meter SL. No.{' '}
+                            <span className="font-mono font-bold">
+                              {m.meterSlNo}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3 border-r border-slate-300 text-right font-mono tabular-nums">
+                            {m.opening !== null
+                              ? Math.round(m.opening).toLocaleString('en-IN')
+                              : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 border-r border-slate-300 text-right font-mono tabular-nums font-semibold">
+                            {m.closing !== null
+                              ? Math.round(m.closing).toLocaleString('en-IN')
+                              : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 border-r border-slate-300 text-right font-mono tabular-nums font-bold">
+                            {m.totalLiters !== null
+                              ? `${Math.round(m.totalLiters).toLocaleString('en-IN')} L`
+                              : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 text-right font-mono tabular-nums font-bold text-[#166534]">
+                            {m.amount !== null ? formatINR(m.amount) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-slate-800 font-extrabold text-[#0f172a]">
+                    <td className="py-2 px-3 bg-[#FFFF00] border-r border-slate-500">
+                      Total Consumption &amp; Water Charges
+                    </td>
+                    <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right">
+                      —
+                    </td>
+                    <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right">
+                      —
+                    </td>
+                    <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right font-mono tabular-nums">
+                      {waterExportPayload.totalLiters.toLocaleString('en-IN')} L
+                    </td>
+                    <td className="py-2 px-3 bg-[#FFC000] text-right font-mono tabular-nums">
+                      {formatINR(waterExportPayload.totalAmount)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 print:hidden">
+              <button
+                type="button"
+                disabled={isExportingPng}
+                onClick={() => void handleDownloadWaterReadingPng()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[42px]"
+              >
+                <Download className="w-4 h-4" />
+                <span>{isExportingPng ? 'Generating...' : 'Download PNG'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadWaterReadingPdf}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0f172a] px-4 py-2.5 text-xs font-bold text-white hover:bg-slate-800 cursor-pointer min-h-[42px]"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-gray-200 bg-white px-4 py-2.5 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[42px]"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Print Sheet</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

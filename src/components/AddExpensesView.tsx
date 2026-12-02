@@ -22,6 +22,7 @@ import {
   formatBillingMonthLabel,
   formatINR,
   formatWhatsAppPnLReport,
+  getRecentBillingMonthOptions,
   normalizeWhatsAppDigits,
 } from '../utils/billingEngine';
 import { safeUiText } from '../utils/errorFormat';
@@ -99,14 +100,14 @@ export const AddExpensesView: React.FC<AddExpensesViewProps> = ({
   const [copiedReport, setCopiedReport] = useState(false);
 
   const monthOptions = useMemo(() => {
-    const set = new Set<string>(['2026-12', '2026-11', '2026-10', billingMonth, selectedMonth]);
+    const extra: string[] = [billingMonth, selectedMonth];
     invoices.forEach((inv) => {
-      if (inv.billing_month) set.add(inv.billing_month);
+      if (inv.billing_month) extra.push(inv.billing_month);
     });
     expenses.forEach((exp) => {
-      if (exp.month) set.add(exp.month);
+      if (exp.month) extra.push(exp.month);
     });
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
+    return getRecentBillingMonthOptions(extra, 6);
   }, [invoices, expenses, billingMonth, selectedMonth]);
 
   const handleMonthChange = (nextMonth: string) => {

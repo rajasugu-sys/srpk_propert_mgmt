@@ -121,15 +121,51 @@ export function getCurrentCycleMonthKey(referenceDate: Date = new Date()): strin
   return `${y}-${m}`;
 }
 
+export function getDefaultBillingMonthKey(referenceDate: Date = new Date()): string {
+  const prev = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth() - 1,
+    1
+  );
+  const y = prev.getFullYear();
+  const m = String(prev.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+export function getRecentBillingMonthOptions(
+  extraMonths: Array<string | null | undefined> = [],
+  count = 6,
+  referenceDate: Date = new Date()
+): string[] {
+  const set = new Set<string>();
+  const total = Math.max(2, count);
+  for (let offset = 0; offset < total; offset += 1) {
+    const d = new Date(
+      referenceDate.getFullYear(),
+      referenceDate.getMonth() - offset,
+      1
+    );
+    const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    set.add(ym);
+  }
+  extraMonths.forEach((m) => {
+    const clean = String(m || '').trim();
+    if (/^\d{4}-\d{2}$/.test(clean)) {
+      set.add(clean);
+    }
+  });
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
+}
+
 export function isInvoiceProtectedFromAutoSync(
   inv: InvoiceRecord,
-  currentCycleMonth: string = getCurrentCycleMonthKey()
+  activeCycleMonth: string = getDefaultBillingMonthKey()
 ): boolean {
   if (inv.is_locked || isInvoiceLockedStatus(inv.payment_status)) return true;
   if (inv.payment_status !== 'Unpaid') return true;
   if ((inv.amount_paid || 0) > 0) return true;
   if (inv.paid_at && String(inv.paid_at).trim() !== '') return true;
-  if (inv.billing_month && inv.billing_month < currentCycleMonth) return true;
+  if (inv.billing_month && inv.billing_month < activeCycleMonth) return true;
   return false;
 }
 
@@ -287,7 +323,10 @@ export function computeHouseCommonEbSplit(params: {
   const additionalTotal = Math.max(0, totalMaint - commonEbTotal);
 
   const occupiedUnits = units.filter(
-    (u) => u.property_id === houseId && u.status === 'OCCUPIED'
+    (u) =>
+      u.property_id === houseId &&
+      (u.status === 'OCCUPIED' ||
+        tenants.some((t) => t.unit_id === u.unit_id && t.is_active))
   );
   const occupiedCount = occupiedUnits.length;
   const additionalPerUnit =
@@ -299,11 +338,15 @@ export function computeHouseCommonEbSplit(params: {
   let exemptCount = 0;
 
   const unitEntries = occupiedUnits.map((u) => {
-    const activeTenant = u.current_tenant_id
-      ? tenants.find((t) => t.id === u.current_tenant_id && t.is_active) ||
-        tenants.find((t) => t.id === u.current_tenant_id) ||
-        null
-      : tenants.find((t) => t.unit_id === u.unit_id && t.is_active) || null;
+    const activeTenant =
+      (u.current_tenant_id
+        ? tenants.find((t) => t.id === u.current_tenant_id && t.is_active)
+        : undefined) ||
+      tenants.find((t) => t.unit_id === u.unit_id && t.is_active) ||
+      (u.current_tenant_id
+        ? tenants.find((t) => t.id === u.current_tenant_id)
+        : undefined) ||
+      null;
     const mode = resolveTenantCommonEbMode(activeTenant);
     const fixedAmt =
       mode === 'fixed'
@@ -701,7 +744,7 @@ export function fromSqlBillingMonth(sqlDate: string | null | undefined): string 
   const clean = String(sqlDate || '').trim();
   const match = /^(\d{4}-\d{2})/.exec(clean);
   if (match) return match[1];
-  return getCurrentCycleMonthKey();
+  return getDefaultBillingMonthKey();
 }
 
 export function formatWhatsAppInvoiceMessage(
@@ -719,7 +762,7 @@ export function formatWhatsAppInvoiceMessage(
     `Tenant: *${inv.tenant_name}*`,
     `--------------------------------`,
     `• Monthly Rent: ${formatINR(breakdown.rent)}`,
-    `• Water Sub-Meter (${inv.water_net_units}u × ₹${inv.water_rate}): ${formatINR(breakdown.water)}`,
+    `• Water Sub-Meter (${inv.water_net_units.toLocaleString('en-IN')} L × ₹${inv.water_rate}/L): ${formatINR(breakdown.water)}`,
     `• Cleaning / Fixed Maint: ${formatINR(breakdown.cleaning)}`,
     `• Building Maint Share: ${formatINR(inv.building_maintenance_share)}`,
     ...(inv.carried_forward_balance > 0

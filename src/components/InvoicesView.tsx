@@ -35,16 +35,17 @@ import {
 } from '../types/estate';
 import {
   buildDefaultWaterReference,
+  buildWhatsAppInvoiceShareUrl,
   calculateUnitBuildingShares,
   formatBillingMonthLabel,
   formatFullMonthYearLabel,
   formatINR,
   formatUnitEbDisplay,
   getInvoiceBreakdown,
+  getRecentBillingMonthOptions,
   getUnitDisplayName,
   getUnitOriginalName,
   isInvoiceLockedStatus,
-  normalizeWhatsAppDigits,
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
@@ -481,9 +482,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       return { error: `Parent property missing for unit ${unit.unit_name}.` };
     }
 
-    const tenant = tenants.find(
-      (t) => t.id === unit.current_tenant_id && t.is_active
-    );
+    const tenant =
+      (unit.current_tenant_id
+        ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active)
+        : undefined) ||
+      tenants.find((t) => t.unit_id === unit.unit_id && t.is_active);
     if (!tenant) {
       return { error: `No active tenant found for ${unit.unit_name}.` };
     }
@@ -517,22 +520,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       occupiedCount,
       motorBillAmount,
       buildingMaintenanceShare: bldgShare,
-    } = houseMaint
-      ? calculateUnitBuildingShares({
-          houseId: unit.property_id,
-          commonEbTotal: houseMaint.common_eb_amount,
-          totalHouseMaintenance: bldgTotal,
-          units,
-          tenants,
-          targetUnitId: unit.unit_id,
-        })
-      : {
-          occupiedCount: units.filter(
-            (u) => u.property_id === unit.property_id && u.status === 'OCCUPIED'
-          ).length,
-          motorBillAmount: 0,
-          buildingMaintenanceShare: 0,
-        };
+    } = calculateUnitBuildingShares({
+      houseId: unit.property_id,
+      commonEbTotal: houseMaint?.common_eb_amount ?? 0,
+      totalHouseMaintenance: bldgTotal,
+      units,
+      tenants,
+      targetUnitId: unit.unit_id,
+    });
     const bldgItems = houseMaint
       ? [
           {
@@ -550,7 +545,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     const ebCollectionMode: EbCollectionMode = 'Unpaid';
     const ebPaidToOwner = false;
 
-    const waterRate = reading?.water_rate ?? tenant.water_charge ?? 45;
+    const waterRate = reading?.water_rate ?? tenant.water_charge ?? 0.25;
     const netWaterUnits = reading
       ? reading.net_consumption ||
         Math.max(0, (reading.curr_reading_1 || 0) - (reading.prev_reading_1 || 0)) +
@@ -1020,7 +1015,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       .trim()
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '');
-    return `Invoice-${safeTenant || 'Tenant'}.png`;
+    const safeMonth = formatBillingMonthLabel(invoice.billing_month)
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return `Invoice-${safeTenant || 'Tenant'}-${safeMonth || invoice.billing_month}.png`;
   };
 
   const captureInvoicePngBlob = async (
@@ -1106,35 +1104,32 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         return;
       }
 
-      const file = new File([captured.blob], captured.fileName, {
-        type: 'image/png',
-      });
-      const canNativeShareFiles =
-        typeof navigator !== 'undefined' &&
-        typeof navigator.share === 'function' &&
-        (!navigator.canShare || navigator.canShare({ files: [file] }));
+      // Download PNG image so user can attach immediately
+      triggerPngDownload(captured.blob, captured.fileName);
 
-      if (canNativeShareFiles) {
+      // Copy PNG image to clipboard if browser supports ClipboardItem
+      let copiedImage = false;
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === 'function' &&
+        typeof ClipboardItem !== 'undefined'
+      ) {
         try {
-          await navigator.share({
-            files: [file],
-            title: 'Rent Invoice',
-          });
-          setShareFeedback('Invoice PNG shared on WhatsApp.');
-          setGenSuccess(`Shared ${captured.fileName} via share sheet.`);
-          return;
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') {
-            return;
-          }
-          // Fall through cleanly to desktop download + WhatsApp redirect
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': captured.blob }),
+          ]);
+          copiedImage = true;
+        } catch {
+          copiedImage = false;
         }
       }
 
-      triggerPngDownload(captured.blob, captured.fileName);
-      const digits = normalizeWhatsAppDigits(inv.whatsapp_phone || '');
-      const waUrl =
-        digits.length >= 10 ? `https://wa.me/${digits}` : 'https://whatsapp.com';
+      // Open direct-to-tenant WhatsApp chat with encoded summary (no generic share sheet)
+      const waUrl = buildWhatsAppInvoiceShareUrl(
+        inv,
+        senderSignature || settings.merchant_name
+      );
       const waAnchor = document.createElement('a');
       waAnchor.href = waUrl;
       waAnchor.target = '_blank';
@@ -1143,13 +1138,24 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       waAnchor.click();
       document.body.removeChild(waAnchor);
 
-      const okMsg = 'Invoice PNG downloaded — attach and send in WhatsApp';
+      const okMsg = copiedImage
+        ? `${captured.fileName} downloaded & copied — paste or attach directly in ${inv.tenant_name}'s WhatsApp chat.`
+        : `${captured.fileName} downloaded — attach & send in ${inv.tenant_name}'s WhatsApp chat.`;
       setShareFeedback(okMsg);
       setGenSuccess(okMsg);
     } finally {
       setIsGeneratingImage(false);
     }
   };
+
+  const monthSelectOptions = useMemo(
+    () =>
+      getRecentBillingMonthOptions(
+        [billingMonth, ...invoices.map((i) => i.billing_month)],
+        6
+      ),
+    [billingMonth, invoices]
+  );
 
   return (
     <div>
@@ -1165,15 +1171,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               onChange={(e) => onChangeBillingMonth(e.target.value)}
               className="rounded-xl bg-white/15 border border-white/25 px-2.5 py-1.5 text-xs font-bold text-white cursor-pointer"
             >
-              <option value="2026-12" className="text-slate-900">
-                Dec 2026
-              </option>
-              <option value="2026-11" className="text-slate-900">
-                Nov 2026
-              </option>
-              <option value="2026-10" className="text-slate-900">
-                Oct 2026
-              </option>
+              {monthSelectOptions.map((m) => (
+                <option key={m} value={m} className="text-slate-900">
+                  {formatBillingMonthLabel(m)}
+                </option>
+              ))}
             </select>
           }
         />
@@ -1754,7 +1756,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       </div>
                       <div>
                         <div className="text-[10px] text-gray-500">
-                          Water ({inv.water_net_units}u)
+                          Water ({inv.water_net_units.toLocaleString('en-IN')} L)
                         </div>
                         <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
                           {formatINR(inv.water_amount)}
@@ -2352,8 +2354,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       activeModalInvoice.water_prev_2 > 0
                         ? ` | M2: ${activeModalInvoice.water_prev_2} → ${activeModalInvoice.water_curr_2}`
                         : ''}{' '}
-                      ({activeModalInvoice.water_net_units}u × ₹
-                      {activeModalInvoice.water_rate})
+                      ({activeModalInvoice.water_net_units.toLocaleString('en-IN')} L × ₹
+                      {activeModalInvoice.water_rate}/L)
                     </div>
                   </div>
                   <span className="font-mono tabular-nums font-semibold text-[#0f172a]">
@@ -2660,7 +2662,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   {printableInvoice.water_curr_2 > 0 || printableInvoice.water_prev_2 > 0
                     ? ` | M2: ${printableInvoice.water_prev_2}→${printableInvoice.water_curr_2}`
                     : ''}{' '}
-                  ({printableInvoice.water_net_units}u × ₹{printableInvoice.water_rate})
+                  ({printableInvoice.water_net_units.toLocaleString('en-IN')} L × ₹{printableInvoice.water_rate}/L)
                 </td>
                 <td className="border border-slate-300 py-2 px-3 text-right font-mono">
                   {formatINR(printableInvoice.water_amount)}

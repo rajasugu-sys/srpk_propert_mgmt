@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { useLayoutMode } from '../context/LayoutModeContext';
 import {
+  CommonEbMode,
   DeductionRow,
   InvoiceRecord,
   LeaseType,
@@ -38,6 +39,7 @@ import {
   getUnitOriginalName,
   monthsToYearsInput,
   normalizeWhatsAppDigits,
+  resolveTenantCommonEbMode,
   yearsToMonths,
 } from '../utils/billingEngine';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
@@ -154,6 +156,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [securityDeposit, setSecurityDeposit] = useState('100000');
   const [leaseDeposit, setLeaseDeposit] = useState('1200000');
   const [monthlyMaintCharge, setMonthlyMaintCharge] = useState('1000');
+  const [commonEbMode, setCommonEbMode] = useState<CommonEbMode>('shared');
+  const [fixedCommonEbAmount, setFixedCommonEbAmount] = useState('0');
 
   const [waterCharge, setWaterCharge] = useState('45.00');
   const [initWater1, setInitWater1] = useState('0');
@@ -182,6 +186,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [editTenureYears, setEditTenureYears] = useState('1');
   const [editLeaseEndDate, setEditLeaseEndDate] = useState('');
   const [editMaintCharge, setEditMaintCharge] = useState('0');
+  const [editCommonEbMode, setEditCommonEbMode] = useState<CommonEbMode>('shared');
+  const [editFixedCommonEbAmount, setEditFixedCommonEbAmount] = useState('0');
   const [editMonthlyRent, setEditMonthlyRent] = useState('0');
   const [editSecurityDeposit, setEditSecurityDeposit] = useState('0');
   const [editLeaseDeposit, setEditLeaseDeposit] = useState('0');
@@ -240,6 +246,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setSecurityDeposit('100000');
     setLeaseDeposit('1200000');
     setMonthlyMaintCharge('1000');
+    setCommonEbMode('shared');
+    setFixedCommonEbAmount('0');
     setWaterCharge('45.00');
     setInitWater1(String(targetUnit?.last_water_reading_1 || 0));
     setInitWater2(String(targetUnit?.last_water_reading_2 || 0));
@@ -506,6 +514,13 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
         setOnboardError('Enter a valid Monthly Maintenance Charge (0 or more).');
         return;
       }
+      if (commonEbMode === 'fixed') {
+        const fixedEbVal = Number(fixedCommonEbAmount);
+        if (!Number.isFinite(fixedEbVal) || fixedEbVal < 0) {
+          setOnboardError('Enter a valid Fixed Common EB Amount (0 or more).');
+          return;
+        }
+      }
       if (leaseType === 'Lease') {
         if (!Number(leaseDeposit) || Number(leaseDeposit) <= 0) {
           setOnboardError('Enter a valid Lease Deposit amount.');
@@ -539,6 +554,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     const finalSecurityDeposit = leaseType === 'Lease' ? 0 : Number(securityDeposit) || 0;
     const finalLeaseDeposit = leaseType === 'Lease' ? Number(leaseDeposit) || 0 : 0;
     const finalMaintCharge = Math.max(0, Number(monthlyMaintCharge) || 0);
+    const finalFixedCommonEb =
+      commonEbMode === 'fixed'
+        ? Math.max(0, Math.round(Number(fixedCommonEbAmount) || 0))
+        : 0;
     const finalTenure = yearsToMonths(Number(tenureYears) || 1);
     const finalEndDate =
       leaseEndDate || calculateLeaseEndDate(moveInDate, finalTenure);
@@ -559,6 +578,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       security_deposit: finalSecurityDeposit,
       lease_deposit: finalLeaseDeposit,
       monthly_maintenance_charge: finalMaintCharge,
+      common_eb_mode: commonEbMode,
+      fixed_common_eb_amount: finalFixedCommonEb,
       water_charge: rate,
       initial_water_reading_1: r1,
       initial_water_reading_2: r2,
@@ -615,6 +636,11 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
         calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 12)
     );
     setEditMaintCharge(String(tenant.monthly_maintenance_charge));
+    const resolvedEbMode = resolveTenantCommonEbMode(tenant);
+    setEditCommonEbMode(resolvedEbMode);
+    setEditFixedCommonEbAmount(
+      String(resolvedEbMode === 'fixed' ? tenant.fixed_common_eb_amount ?? 0 : 0)
+    );
     setEditMonthlyRent(String(tenant.monthly_rent));
     setEditSecurityDeposit(String(tenant.security_deposit));
     setEditLeaseDeposit(String(tenant.lease_deposit));
@@ -653,6 +679,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       setEditError('Enter a valid Water Charge rate (0 or more).');
       return;
     }
+    const fixedEbVal = Number(editFixedCommonEbAmount);
+    if (
+      editCommonEbMode === 'fixed' &&
+      (!Number.isFinite(fixedEbVal) || fixedEbVal < 0)
+    ) {
+      setEditError('Enter a valid Fixed Common EB Amount (0 or more).');
+      return;
+    }
 
     const updated: TenantRecord = {
       ...editingTenant,
@@ -664,6 +698,9 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
         editLeaseEndDate ||
         calculateLeaseEndDate(editingTenant.move_in_date, tenure),
       monthly_maintenance_charge: Math.round(maint),
+      common_eb_mode: editCommonEbMode,
+      fixed_common_eb_amount:
+        editCommonEbMode === 'fixed' ? Math.max(0, Math.round(fixedEbVal || 0)) : 0,
       water_charge: rate,
       monthly_rent:
         editingTenant.lease_type === 'Lease'
@@ -1039,6 +1076,14 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                             Water ₹{tenant.water_charge}/u · Clean{' '}
                             {formatINR(tenant.monthly_maintenance_charge)}
                           </div>
+                          {resolveTenantCommonEbMode(tenant) !== 'shared' && (
+                            <div className="text-[10px] font-semibold text-amber-700 mt-0.5">
+                              Common EB:{' '}
+                              {resolveTenantCommonEbMode(tenant) === 'exempt'
+                                ? 'Exempt (₹0)'
+                                : `Fixed ${formatINR(tenant.fixed_common_eb_amount || 0)}`}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                           {tenant.lease_type === 'Rental' ? (
@@ -1335,6 +1380,16 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                                 {formatINR(tenant.monthly_maintenance_charge)} · ₹{tenant.water_charge}/u
                               </span>
                             </div>
+                            {resolveTenantCommonEbMode(tenant) !== 'shared' && (
+                              <div className="flex justify-between gap-2">
+                                <span>Common EB (Motor)</span>
+                                <span className="font-mono font-semibold text-amber-700">
+                                  {resolveTenantCommonEbMode(tenant) === 'exempt'
+                                    ? 'Exempt (₹0)'
+                                    : `Fixed ${formatINR(tenant.fixed_common_eb_amount || 0)}`}
+                                </span>
+                              </div>
+                            )}
                             {!tenant.is_active &&
                               tenant.final_refundable_amount !== undefined && (
                                 <div className="flex justify-between gap-2 pt-1 border-t border-gray-200 font-bold text-[#3E8E41]">
@@ -1680,6 +1735,55 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                       onChange={(e) => setMonthlyMaintCharge(e.target.value)}
                       className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono font-bold text-[#0f172a]"
                     />
+                  </div>
+
+                  <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2.5">
+                    <label className="block text-xs font-semibold text-gray-700">
+                      Common EB Mode (House Motor Split)
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-gray-200/80">
+                      {(
+                        [
+                          { id: 'shared', label: 'Shared' },
+                          { id: 'fixed', label: 'Fixed Amount' },
+                          { id: 'exempt', label: 'Exempt (No Charge)' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setCommonEbMode(opt.id);
+                            if (opt.id !== 'fixed') {
+                              setFixedCommonEbAmount('0');
+                            }
+                          }}
+                          className={`py-2 px-1.5 rounded-lg text-[11px] font-bold cursor-pointer leading-tight transition-colors ${
+                            commonEbMode === opt.id
+                              ? 'bg-white text-[#3E8E41] shadow-2xs'
+                              : 'text-gray-600 hover:text-[#0f172a]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {commonEbMode === 'fixed' && (
+                      <div>
+                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                          Fixed Common EB Amount (Rs.) *
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={fixedCommonEbAmount}
+                          onChange={(e) => setFixedCommonEbAmount(e.target.value)}
+                          className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-mono font-bold text-[#0f172a]"
+                        />
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -2074,6 +2178,55 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                   onChange={(e) => setEditMaintCharge(e.target.value)}
                   className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm font-mono font-bold text-[#0f172a]"
                 />
+              </div>
+
+              <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2.5">
+                <label className="block text-xs font-bold text-[#0f172a]">
+                  Common EB Mode (House Motor Split)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-gray-200/80">
+                  {(
+                    [
+                      { id: 'shared', label: 'Shared' },
+                      { id: 'fixed', label: 'Fixed Amount' },
+                      { id: 'exempt', label: 'Exempt (No Charge)' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setEditCommonEbMode(opt.id);
+                        if (opt.id !== 'fixed') {
+                          setEditFixedCommonEbAmount('0');
+                        }
+                      }}
+                      className={`py-2 px-1.5 rounded-lg text-[11px] font-bold cursor-pointer leading-tight transition-colors ${
+                        editCommonEbMode === opt.id
+                          ? 'bg-white text-[#3E8E41] shadow-2xs'
+                          : 'text-gray-600 hover:text-[#0f172a]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {editCommonEbMode === 'fixed' && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                      Fixed Common EB Amount (Rs.) *
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={editFixedCommonEbAmount}
+                      onChange={(e) => setEditFixedCommonEbAmount(e.target.value)}
+                      className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-mono font-bold text-[#0f172a]"
+                    />
+                  </div>
+                )}
               </div>
 
               {editingTenant.lease_type === 'Rental' ? (

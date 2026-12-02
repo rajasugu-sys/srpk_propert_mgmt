@@ -1,4 +1,5 @@
 import type {
+  CommonEbMode,
   EbCollectionMode,
   InvoiceRecord,
   PropertyHouse,
@@ -219,6 +220,163 @@ export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary
     ebModeLabel,
     ebPaidDateLabel,
     paidDateLabel,
+  };
+}
+
+export function resolveTenantCommonEbMode(
+  tenant?: Pick<TenantRecord, 'common_eb_mode'> | null
+): CommonEbMode {
+  if (
+    tenant?.common_eb_mode === 'fixed' ||
+    tenant?.common_eb_mode === 'exempt' ||
+    tenant?.common_eb_mode === 'shared'
+  ) {
+    return tenant.common_eb_mode;
+  }
+  return 'shared';
+}
+
+export interface HouseCommonEbSplitUnit {
+  unitId: string;
+  tenantId: string | null;
+  tenantName: string;
+  mode: CommonEbMode;
+  commonEbShare: number;
+  additionalShare: number;
+  totalShare: number;
+}
+
+export interface HouseCommonEbSplitSummary {
+  occupiedCount: number;
+  sharedCount: number;
+  fixedCount: number;
+  exemptCount: number;
+  fixedTotal: number;
+  remainingForShared: number;
+  sharedPerTenant: number;
+  additionalTotal: number;
+  additionalPerUnit: number;
+  byUnitId: Map<string, HouseCommonEbSplitUnit>;
+}
+
+export function computeHouseCommonEbSplit(params: {
+  houseId: string;
+  commonEbTotal: number;
+  totalHouseMaintenance: number;
+  units: Unit[];
+  tenants: TenantRecord[];
+}): HouseCommonEbSplitSummary {
+  const { houseId, units, tenants } = params;
+  const commonEbTotal = Math.max(0, Math.round(Number(params.commonEbTotal) || 0));
+  const totalMaint = Math.max(
+    commonEbTotal,
+    Math.round(Number(params.totalHouseMaintenance) || commonEbTotal)
+  );
+  const additionalTotal = Math.max(0, totalMaint - commonEbTotal);
+
+  const occupiedUnits = units.filter(
+    (u) => u.property_id === houseId && u.status === 'OCCUPIED'
+  );
+  const occupiedCount = occupiedUnits.length;
+  const additionalPerUnit =
+    occupiedCount > 0 ? Math.round(additionalTotal / occupiedCount) : 0;
+
+  let fixedTotal = 0;
+  let sharedCount = 0;
+  let fixedCount = 0;
+  let exemptCount = 0;
+
+  const unitEntries = occupiedUnits.map((u) => {
+    const activeTenant = u.current_tenant_id
+      ? tenants.find((t) => t.id === u.current_tenant_id && t.is_active) ||
+        tenants.find((t) => t.id === u.current_tenant_id) ||
+        null
+      : tenants.find((t) => t.unit_id === u.unit_id && t.is_active) || null;
+    const mode = resolveTenantCommonEbMode(activeTenant);
+    const fixedAmt =
+      mode === 'fixed'
+        ? Math.max(0, Math.round(Number(activeTenant?.fixed_common_eb_amount) || 0))
+        : 0;
+
+    if (mode === 'fixed') {
+      fixedTotal += fixedAmt;
+      fixedCount += 1;
+    } else if (mode === 'exempt') {
+      exemptCount += 1;
+    } else {
+      sharedCount += 1;
+    }
+
+    return {
+      unit: u,
+      tenant: activeTenant,
+      mode,
+      fixedAmt,
+    };
+  });
+
+  const remainingForShared = Math.max(0, commonEbTotal - fixedTotal);
+  const sharedPerTenant =
+    sharedCount > 0 ? Math.round(remainingForShared / sharedCount) : 0;
+
+  const byUnitId = new Map<string, HouseCommonEbSplitUnit>();
+
+  unitEntries.forEach(({ unit, tenant, mode, fixedAmt }) => {
+    const commonEbShare =
+      mode === 'exempt' ? 0 : mode === 'fixed' ? fixedAmt : sharedPerTenant;
+    byUnitId.set(unit.unit_id, {
+      unitId: unit.unit_id,
+      tenantId: tenant?.id ?? null,
+      tenantName: tenant?.full_name || unit.unit_name,
+      mode,
+      commonEbShare,
+      additionalShare: additionalPerUnit,
+      totalShare: commonEbShare + additionalPerUnit,
+    });
+  });
+
+  return {
+    occupiedCount,
+    sharedCount,
+    fixedCount,
+    exemptCount,
+    fixedTotal,
+    remainingForShared,
+    sharedPerTenant,
+    additionalTotal,
+    additionalPerUnit,
+    byUnitId,
+  };
+}
+
+export function calculateUnitBuildingShares(params: {
+  houseId: string;
+  commonEbTotal: number;
+  totalHouseMaintenance: number;
+  units: Unit[];
+  tenants: TenantRecord[];
+  targetUnitId: string;
+}): {
+  occupiedCount: number;
+  motorBillAmount: number;
+  additionalShare: number;
+  buildingMaintenanceShare: number;
+} {
+  const split = computeHouseCommonEbSplit(params);
+  const entry = split.byUnitId.get(params.targetUnitId);
+  if (!entry) {
+    return {
+      occupiedCount: split.occupiedCount,
+      motorBillAmount: 0,
+      additionalShare: 0,
+      buildingMaintenanceShare: 0,
+    };
+  }
+  return {
+    occupiedCount: split.occupiedCount,
+    motorBillAmount: entry.commonEbShare,
+    additionalShare: entry.additionalShare,
+    buildingMaintenanceShare: entry.totalShare,
   };
 }
 

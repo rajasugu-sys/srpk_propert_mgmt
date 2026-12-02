@@ -7,6 +7,7 @@ export type PaymentStatus =
   | 'Paid & Closed';
 export type UtilityProvider = 'BESCOM' | 'TNEB';
 export type EbCollectionMode = 'Unpaid' | 'Paid to Owner' | 'Paid Directly';
+export type CommonEbMode = 'shared' | 'fixed' | 'exempt';
 
 export interface PropertyHouse {
   property_id: string;
@@ -70,6 +71,8 @@ export interface TenantRecord {
   security_deposit: number; // deposit_paid
   lease_deposit: number; // 0 if Rental
   monthly_maintenance_charge: number;
+  common_eb_mode?: CommonEbMode;
+  fixed_common_eb_amount?: number;
   water_charge: number;
   initial_water_reading_1: number;
   initial_water_reading_2: number;

@@ -3,15 +3,11 @@ import {
   AlertCircle,
   Camera,
   Check,
-  ChevronLeft,
-  ChevronRight,
   Droplets,
   ExternalLink,
   Gauge,
-  Image as ImageIcon,
   Loader2,
-  Maximize2,
-  Minimize2,
+  X,
   Zap,
 } from 'lucide-react';
 import { useLayoutMode } from '../context/LayoutModeContext';
@@ -29,7 +25,7 @@ import {
   getUnitDisplayName,
   getUnitOriginalName,
 } from '../utils/billingEngine';
-import { uploadBillScreenshot } from '../lib/supabase';
+import { uploadMeterReadingScreenshot } from '../lib/supabase';
 import {
   EbOcrResult,
   extractBillOrMeterWithGemini,
@@ -157,8 +153,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
   const [highlightedUnitId, setHighlightedUnitId] = useState<string | null>(
     initialUnitId || null
   );
-  const [previewTab, setPreviewTab] = useState<'eb' | 'water'>('eb');
-  const [isImageExpanded, setIsImageExpanded] = useState(false);
 
   const unitCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastMonthRef = useRef<string>(billingMonth);
@@ -284,23 +278,28 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         [unit.unit_id]: { ...prev[unit.unit_id], eb: localUrl },
       };
     });
-    setPreviewTab('eb');
     const key = `${unit.unit_id}:eb`;
     setOcrBusyKey(key);
     updateDraft(unit, { errorMsg: null, ebOcrNote: null }, false);
 
     try {
       const [uploadRes, ocrRes] = await Promise.allSettled([
-        uploadBillScreenshot(file, `unit-eb/${billingMonth}/${unit.unit_id}`),
+        uploadMeterReadingScreenshot(file, `unit-eb/${billingMonth}/${unit.unit_id}`),
         extractBillOrMeterWithGemini(file, 'eb_bill') as Promise<EbOcrResult>,
       ]);
 
       const patch: Partial<UnitMeterDraft> = {};
       let uploadNote = '';
+      let uploadErrorMsg: string | null = null;
 
       if (uploadRes.status === 'fulfilled') {
         patch.ebScreenshotUrl = uploadRes.value;
-        uploadNote = 'Screenshot uploaded';
+        uploadNote = 'Screenshot uploaded to meter-readings';
+      } else {
+        uploadErrorMsg = formatErrorMessage(
+          uploadRes.reason,
+          'Failed uploading EB screenshot to "meter-readings" bucket.'
+        );
       }
 
       if (ocrRes.status === 'fulfilled') {
@@ -314,7 +313,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           patch.ebOcrNote = uploadNote
             ? `${uploadNote}. Enter EB amount manually if OCR missed it.`
             : null;
-          if (!uploadNote) {
+          if (!uploadNote && !uploadErrorMsg) {
             patch.errorMsg = 'Could not detect EB bill amount from image.';
           }
         }
@@ -322,15 +321,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         if (uploadNote) {
           patch.ebOcrNote = `${uploadNote}.`;
         }
-        patch.errorMsg = formatErrorMessage(
-          ocrRes.reason,
-          uploadRes.status === 'rejected'
-            ? formatErrorMessage(uploadRes.reason, 'EB upload & OCR failed.')
-            : 'EB OCR failed.'
-        );
+        const ocrErr = formatErrorMessage(ocrRes.reason, 'EB OCR failed.');
+        patch.errorMsg = uploadErrorMsg ? `${uploadErrorMsg} (${ocrErr})` : ocrErr;
+      }
+
+      if (uploadErrorMsg && !patch.errorMsg) {
+        patch.errorMsg = uploadErrorMsg;
       }
 
       updateDraft(unit, patch, Boolean(patch.ebBillAmount || patch.ebScreenshotUrl));
+      if (uploadErrorMsg) {
+        setGlobalError(uploadErrorMsg);
+      }
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
@@ -354,23 +356,31 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         [unit.unit_id]: { ...prev[unit.unit_id], water: localUrl },
       };
     });
-    setPreviewTab('water');
     const key = `${unit.unit_id}:w${meterIndex}`;
     setOcrBusyKey(key);
     updateDraft(unit, { errorMsg: null, waterOcrNote: null }, false);
 
     try {
       const [uploadRes, ocrRes] = await Promise.allSettled([
-        uploadBillScreenshot(file, `water-meter/${billingMonth}/${unit.unit_id}-m${meterIndex}`),
+        uploadMeterReadingScreenshot(
+          file,
+          `water-meter/${billingMonth}/${unit.unit_id}-m${meterIndex}`
+        ),
         extractBillOrMeterWithGemini(file, 'water_meter') as Promise<WaterMeterOcrResult>,
       ]);
 
       const patch: Partial<UnitMeterDraft> = {};
       let uploadNote = '';
+      let uploadErrorMsg: string | null = null;
 
       if (uploadRes.status === 'fulfilled') {
         patch.waterScreenshotUrl = uploadRes.value;
-        uploadNote = 'Photo uploaded';
+        uploadNote = 'Photo uploaded to meter-readings';
+      } else {
+        uploadErrorMsg = formatErrorMessage(
+          uploadRes.reason,
+          'Failed uploading water meter photo to "meter-readings" bucket.'
+        );
       }
 
       if (ocrRes.status === 'fulfilled') {
@@ -388,7 +398,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           patch.waterOcrNote = uploadNote
             ? `${uploadNote}. Enter meter reading manually if OCR missed it.`
             : null;
-          if (!uploadNote) {
+          if (!uploadNote && !uploadErrorMsg) {
             patch.errorMsg = `Could not extract numeric reading for Water Meter #${meterIndex}.`;
           }
         }
@@ -396,12 +406,12 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         if (uploadNote) {
           patch.waterOcrNote = `${uploadNote}.`;
         }
-        patch.errorMsg = formatErrorMessage(
-          ocrRes.reason,
-          uploadRes.status === 'rejected'
-            ? formatErrorMessage(uploadRes.reason, 'Water photo upload & OCR failed.')
-            : 'Water meter OCR failed.'
-        );
+        const ocrErr = formatErrorMessage(ocrRes.reason, 'Water meter OCR failed.');
+        patch.errorMsg = uploadErrorMsg ? `${uploadErrorMsg} (${ocrErr})` : ocrErr;
+      }
+
+      if (uploadErrorMsg && !patch.errorMsg) {
+        patch.errorMsg = uploadErrorMsg;
       }
 
       updateDraft(
@@ -409,6 +419,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         patch,
         Boolean(patch.currReading1 || patch.currReading2 || patch.waterScreenshotUrl)
       );
+      if (uploadErrorMsg) {
+        setGlobalError(uploadErrorMsg);
+      }
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
@@ -607,22 +620,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         return true;
       }),
     [utilityReadings, billingMonth, selectedPropertyId]
-  );
-
-  const activeDesktopUnit = useMemo(() => {
-    if (filteredUnits.length === 0) return null;
-    return (
-      filteredUnits.find((u) => u.unit_id === highlightedUnitId) ||
-      filteredUnits[0]
-    );
-  }, [filteredUnits, highlightedUnitId]);
-
-  const activeDesktopIndex = useMemo(
-    () =>
-      activeDesktopUnit
-        ? filteredUnits.findIndex((u) => u.unit_id === activeDesktopUnit.unit_id)
-        : -1,
-    [filteredUnits, activeDesktopUnit]
   );
 
   const handleSaveSingleUnit = async (unit: Unit) => {
@@ -838,9 +835,22 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         </div>
 
         {globalError && (
-          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{safeUiText(globalError)}</span>
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+              <span className="break-words">{safeUiText(globalError)}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGlobalError(null)}
+              className="p-0.5 rounded text-rose-500 hover:bg-rose-100 cursor-pointer shrink-0"
+              aria-label="Dismiss error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -851,806 +861,531 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           </div>
         )}
 
-        {/* Desktop Split-Screen Verification Workspace + Sortable Table vs. Mobile Cards */}
+        {/* Desktop Tabular Monthly Reading View vs. Mobile Cards */}
         {filteredUnits.length === 0 ? (
           <div className="rounded-2xl border border-gray-100 bg-gray-50 p-6 text-center text-xs text-gray-500">
             No units match the selected House / Floor filter.
           </div>
-        ) : isDesktopLayout && activeDesktopUnit ? (
-          (() => {
-            const unit = activeDesktopUnit;
-            const prop = properties.find((p) => p.property_id === unit.property_id);
-            const activeTenant = unit.current_tenant_id
-              ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) ||
-                null
-              : null;
-            const existing = readingMapForMonth.get(unit.unit_id) || null;
-            const draft =
-              drafts[unit.unit_id] ||
-              buildInitialDraftForUnit(unit, billingMonth, utilityReadings);
+        ) : isDesktopLayout ? (
+          <section className="rounded-xl border border-slate-400 bg-white overflow-hidden shadow-xs">
+            <div className="bg-[#FFFF00] border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-sm font-extrabold tracking-tight text-[#0f172a]">
+                {formatFullMonthOnlyYearHeading(billingMonth)} Water &amp; EB Reading
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span className="text-[11px] font-bold text-slate-800">
+                  {filteredUnits.length} unit{filteredUnits.length === 1 ? '' : 's'}
+                </span>
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    disabled={isSavingReadings}
+                    onClick={() => void handleSaveAll()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                    <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
+                  </button>
+                )}
+              </div>
+            </div>
 
-            const hasMeter2 = Boolean(unit.water_rr_number2);
-            const waterRate =
-              activeTenant?.water_charge ?? existing?.water_rate ?? 45;
-            const prev1Num = Number(draft.prevReading1) || 0;
-            const curr1Num = Number(draft.currReading1) || 0;
-            const prev2Num = hasMeter2 ? Number(draft.prevReading2) || 0 : 0;
-            const curr2Num = hasMeter2 ? Number(draft.currReading2) || 0 : 0;
-            const netConsumption =
-              Math.max(0, curr1Num - prev1Num) +
-              (hasMeter2 ? Math.max(0, curr2Num - prev2Num) : 0);
-            const waterBillAmount = Math.round(netConsumption * waterRate);
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[900px] border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-100 border-b border-slate-400 text-[11px] font-extrabold text-slate-900 uppercase tracking-wide">
+                    <th className="py-2.5 px-3 text-left border-r border-slate-300 w-[40%]">
+                      Meter &amp; Floor Details
+                    </th>
+                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
+                      Opening Reading
+                    </th>
+                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
+                      Closing Reading
+                    </th>
+                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
+                      Net Units
+                    </th>
+                    <th className="py-2.5 px-3 text-right w-[18%]">
+                      Bill Amount (₹)
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredUnits.map((rowUnit) => {
+                    const rowProp = properties.find(
+                      (p) => p.property_id === rowUnit.property_id
+                    );
+                    const rowTenant = rowUnit.current_tenant_id
+                      ? tenants.find(
+                          (t) =>
+                            t.id === rowUnit.current_tenant_id && t.is_active
+                        ) || null
+                      : null;
+                    const rowExisting =
+                      readingMapForMonth.get(rowUnit.unit_id) || null;
+                    const rowDraft =
+                      drafts[rowUnit.unit_id] ||
+                      buildInitialDraftForUnit(
+                        rowUnit,
+                        billingMonth,
+                        utilityReadings
+                      );
 
-            const isEbBusy = ocrBusyKey === `${unit.unit_id}:eb`;
-            const isW1Busy = ocrBusyKey === `${unit.unit_id}:w1`;
-            const isW2Busy = ocrBusyKey === `${unit.unit_id}:w2`;
+                    const rowHasMeter2 = Boolean(rowUnit.water_rr_number2);
+                    const rowWaterRate =
+                      rowTenant?.water_charge ?? rowExisting?.water_rate ?? 45;
 
-            const ebImageUrl =
-              localPreviews[unit.unit_id]?.eb ||
-              draft.ebScreenshotUrl ||
-              existing?.eb_screenshot_url ||
-              '';
-            const waterImageUrl =
-              localPreviews[unit.unit_id]?.water ||
-              draft.waterScreenshotUrl ||
-              existing?.water_screenshot_url ||
-              '';
-            const activeImageUrl =
-              previewTab === 'eb' ? ebImageUrl : waterImageUrl;
+                    const ebPrev = Math.max(0, Number(rowDraft.ebPrevReading) || 0);
+                    const ebCurr = Math.max(0, Number(rowDraft.ebCurrReading) || 0);
+                    const ebNetUnits = Math.max(0, ebCurr - ebPrev);
+                    const rowEbAmount = Math.max(
+                      0,
+                      Number(rowDraft.ebBillAmount) || 0
+                    );
 
-            const statusLabel = draft.isDirty
-              ? 'Modified'
-              : existing
-                ? 'Saved'
-                : 'Pending';
-            const statusClasses = draft.isDirty
-              ? 'bg-amber-50 text-amber-700 border-amber-200'
-              : existing
-                ? 'bg-emerald-50 text-[#3E8E41] border-emerald-200'
-                : 'bg-gray-100 text-gray-600 border-gray-200';
+                    const p1 = Number(rowDraft.prevReading1) || 0;
+                    const c1 = Number(rowDraft.currReading1) || 0;
+                    const p2 = rowHasMeter2 ? Number(rowDraft.prevReading2) || 0 : 0;
+                    const c2 = rowHasMeter2 ? Number(rowDraft.currReading2) || 0 : 0;
+                    const liters1 = Math.max(0, c1 - p1);
+                    const liters2 = Math.max(0, c2 - p2);
+                    const cost1 = Math.round(liters1 * rowWaterRate);
+                    const cost2 = Math.round(liters2 * rowWaterRate);
 
-            return (
-              <div className="space-y-6">
-                {/* Split-Screen Form: Left = Bill/Meter Screenshot Viewer | Right = Reading Entry & Verification */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                  {/* LEFT PANE: Bill / Meter Screenshot Viewer */}
-                  <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
-                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewTab('eb')}
-                          className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer transition-colors ${
-                            previewTab === 'eb'
-                              ? 'bg-white text-[#3E8E41] shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
+                    const isEbBusy = ocrBusyKey === `${rowUnit.unit_id}:eb`;
+                    const isW1Busy = ocrBusyKey === `${rowUnit.unit_id}:w1`;
+                    const isW2Busy = ocrBusyKey === `${rowUnit.unit_id}:w2`;
+
+                    const ebImgUrl =
+                      localPreviews[rowUnit.unit_id]?.eb ||
+                      rowDraft.ebScreenshotUrl ||
+                      rowExisting?.eb_screenshot_url ||
+                      '';
+                    const waterImgUrl =
+                      localPreviews[rowUnit.unit_id]?.water ||
+                      rowDraft.waterScreenshotUrl ||
+                      rowExisting?.water_screenshot_url ||
+                      '';
+
+                    const rowSelected = rowUnit.unit_id === highlightedUnitId;
+                    const rowDisplayTitle = getUnitDisplayName(
+                      rowUnit,
+                      tenants,
+                      'Empty House'
+                    );
+                    const rowStatusLabel = rowDraft.isDirty
+                      ? 'Modified'
+                      : rowExisting
+                        ? 'Saved'
+                        : 'Pending';
+
+                    return (
+                      <React.Fragment key={rowUnit.unit_id}>
+                        {/* Yellow Sub-Header Row per Unit */}
+                        <tr
+                          onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                          className={`cursor-pointer border-t border-b border-slate-400 transition-colors ${
+                            rowSelected
+                              ? 'bg-[#FACC15]'
+                              : 'bg-[#FEF08A] hover:bg-[#FDE047]'
                           }`}
                         >
-                          <Zap className="w-3.5 h-3.5 text-amber-500" />
-                          <span>BESCOM / TNEB Bill</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPreviewTab('water')}
-                          className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer transition-colors ${
-                            previewTab === 'water'
-                              ? 'bg-white text-[#3E8E41] shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <Droplets className="w-3.5 h-3.5 text-[#489E44]" />
-                          <span>Water Meter</span>
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {activeImageUrl && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setIsImageExpanded((v) => !v)}
-                              className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
-                              title={isImageExpanded ? 'Fit preview' : 'Expand preview'}
-                              aria-label="Toggle image zoom"
-                            >
-                              {isImageExpanded ? (
-                                <Minimize2 className="w-3.5 h-3.5" />
-                              ) : (
-                                <Maximize2 className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                            <a
-                              href={activeImageUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:text-[#3E8E41]"
-                            >
-                              <span>Open</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="p-4 space-y-3">
-                      {activeImageUrl ? (
-                        <div className="rounded-lg border border-slate-200 bg-slate-900/5 overflow-hidden flex items-center justify-center">
-                          <img
-                            src={activeImageUrl}
-                            alt={`${unit.unit_name} ${
-                              previewTab === 'eb'
-                                ? 'BESCOM/TNEB bill screenshot'
-                                : 'Water meter photo'
-                            }`}
-                            className={`w-full object-contain transition-all ${
-                              isImageExpanded ? 'max-h-[680px]' : 'max-h-[400px]'
-                            }`}
-                          />
-                        </div>
-                      ) : (
-                        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 py-14 px-6 text-center space-y-2.5">
-                          <ImageIcon className="w-9 h-9 text-slate-300 mx-auto" />
-                          <div className="text-xs font-bold text-slate-700">
-                            No {previewTab === 'eb' ? 'BESCOM / TNEB Bill' : 'Water Meter'}{' '}
-                            Screenshot Uploaded
-                          </div>
-                          <p className="text-[11px] text-slate-500 max-w-xs mx-auto leading-relaxed">
-                            Upload a photo or bill screenshot to inspect it side-by-side while verifying meter readings with Gemini OCR.
-                          </p>
-                        </div>
-                      )}
-
-                      {!isReadOnly && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <label className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap">
-                            {isEbBusy ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Camera className="w-3.5 h-3.5 text-[#489E44]" />
-                            )}
-                            <span>
-                              {isEbBusy ? 'Scanning EB Bill...' : 'Upload EB Bill (OCR)'}
-                            </span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => void handleEbScreenshotUpload(e, unit)}
-                              disabled={Boolean(ocrBusyKey)}
-                            />
-                          </label>
-
-                          <label className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
-                            {isW1Busy ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Camera className="w-3.5 h-3.5 text-[#489E44]" />
-                            )}
-                            <span>
-                              {isW1Busy ? 'Scanning Water...' : 'Upload Water Photo'}
-                            </span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => void handleWaterMeterPhoto(e, unit, 1)}
-                              disabled={Boolean(ocrBusyKey)}
-                            />
-                          </label>
-                        </div>
-                      )}
-
-                      {(draft.ebOcrNote || draft.waterOcrNote) && (
-                        <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-[11px] font-semibold text-[#3E8E41] space-y-1">
-                          {draft.ebOcrNote && <div>{safeUiText(draft.ebOcrNote)}</div>}
-                          {draft.waterOcrNote && (
-                            <div>{safeUiText(draft.waterOcrNote)}</div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* RIGHT PANE: Unit Verification & Reading Entry Form */}
-                  <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-                    {/* Unit Switcher & Identity Header */}
-                    <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <h3 className="text-base font-extrabold text-slate-900 truncate">
-                            {getUnitDisplayName(unit, tenants)} ({unit.unit_type})
-                          </h3>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${statusClasses}`}
-                          >
-                            {existing && !draft.isDirty && (
-                              <Check className="w-2.5 h-2.5" />
-                            )}
-                            <span>{statusLabel}</span>
-                          </span>
-                        </div>
-                        <div className="text-xs text-slate-500 mt-0.5">
-                          {prop?.property_name || unit.property_id} · {unit.floor}
-                          {getUnitOriginalName(unit) && unit.status === 'OCCUPIED'
-                            ? ` · ${getUnitOriginalName(unit)}`
-                            : ''}
-                          {' · '}Status:{' '}
-                          <strong className="text-slate-800">
-                            {activeTenant ? 'Occupied' : 'Vacant'}
-                          </strong>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={activeDesktopIndex <= 0}
-                          onClick={() => {
-                            if (activeDesktopIndex > 0) {
-                              setHighlightedUnitId(
-                                filteredUnits[activeDesktopIndex - 1].unit_id
-                              );
-                            }
-                          }}
-                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
-                          aria-label="Previous Unit"
-                        >
-                          <ChevronLeft className="w-4 h-4" />
-                        </button>
-                        <select
-                          aria-label="Select Unit to Verify"
-                          value={unit.unit_id}
-                          onChange={(e) => setHighlightedUnitId(e.target.value)}
-                          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 min-h-[34px]"
-                        >
-                          {filteredUnits.map((u) => (
-                            <option key={u.unit_id} value={u.unit_id}>
-                              {getUnitDisplayName(u, tenants)} ({u.floor})
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          disabled={
-                            activeDesktopIndex < 0 ||
-                            activeDesktopIndex >= filteredUnits.length - 1
-                          }
-                          onClick={() => {
-                            if (
-                              activeDesktopIndex >= 0 &&
-                              activeDesktopIndex < filteredUnits.length - 1
-                            ) {
-                              setHighlightedUnitId(
-                                filteredUnits[activeDesktopIndex + 1].unit_id
-                              );
-                            }
-                          }}
-                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
-                          aria-label="Next Unit"
-                        >
-                          <ChevronRight className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* EB Section */}
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <Zap className="w-4 h-4 text-amber-500" />
-                          <span className="text-xs font-bold text-slate-900">
-                            Electricity ({prop?.utility_provider || 'BESCOM'}) · RR:{' '}
-                            <span className="font-mono">{unit.eb_rr_number}</span>
-                          </span>
-                        </div>
-                        {ebImageUrl && (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewTab('eb')}
-                            className="text-[11px] font-semibold text-[#3E8E41] hover:underline cursor-pointer"
-                          >
-                            Show EB Screenshot ←
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            EB Prev Reading
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            inputMode="numeric"
-                            disabled={isReadOnly}
-                            value={draft.ebPrevReading}
-                            onChange={(e) =>
-                              updateDraft(unit, { ebPrevReading: e.target.value })
-                            }
-                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-700 min-h-[40px] disabled:bg-slate-100"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            EB Curr Reading
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            inputMode="numeric"
-                            disabled={isReadOnly}
-                            value={draft.ebCurrReading}
-                            onChange={(e) =>
-                              updateDraft(unit, { ebCurrReading: e.target.value })
-                            }
-                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums font-bold text-slate-900 min-h-[40px] disabled:bg-slate-100"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            Unit EB Bill Amount (INR)
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            inputMode="numeric"
-                            disabled={isReadOnly}
-                            value={draft.ebBillAmount}
-                            onChange={(e) =>
-                              updateDraft(unit, { ebBillAmount: e.target.value })
-                            }
-                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums font-bold text-slate-900 min-h-[40px] disabled:bg-slate-100"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Water Sub-Meters Section */}
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <Droplets className="w-4 h-4 text-[#489E44]" />
-                          <span className="text-xs font-bold text-slate-900">
-                            Water Sub-Meters (₹{waterRate}/unit)
-                          </span>
-                        </div>
-                        {waterImageUrl && (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewTab('water')}
-                            className="text-[11px] font-semibold text-[#3E8E41] hover:underline cursor-pointer"
-                          >
-                            Show Water Photo ←
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="space-y-2">
-                        <div className="text-[11px] font-mono font-semibold text-slate-600">
-                          Meter #1 ({unit.water_rr_number})
-                        </div>
-                        <div className="grid grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Previous Reading
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              inputMode="numeric"
-                              disabled={isReadOnly}
-                              value={draft.prevReading1}
-                              onChange={(e) =>
-                                updateDraft(unit, { prevReading1: e.target.value })
-                              }
-                              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-700 min-h-[40px] disabled:bg-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Current Reading
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              inputMode="numeric"
-                              disabled={isReadOnly}
-                              value={draft.currReading1}
-                              onChange={(e) =>
-                                updateDraft(unit, { currReading1: e.target.value })
-                              }
-                              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums font-bold text-slate-900 min-h-[40px] disabled:bg-slate-100"
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      {hasMeter2 && (
-                        <div className="space-y-2 pt-2 border-t border-slate-200/80">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-mono font-semibold text-slate-600">
-                              Meter #2 ({unit.water_rr_number2})
-                            </span>
-                            {!isReadOnly && (
-                              <label className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
-                                {isW2Busy ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Camera className="w-3 h-3 text-[#489E44]" />
+                          <td colSpan={5} className="px-3 py-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-xs font-extrabold text-[#0f172a] truncate">
+                                  {rowDisplayTitle}
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-700">
+                                  ({rowProp?.property_name || rowUnit.property_id}
+                                  {getUnitOriginalName(rowUnit)
+                                    ? ` · ${getUnitOriginalName(rowUnit)}`
+                                    : ''}
+                                  {' · '}
+                                  {rowUnit.floor} {rowUnit.unit_type})
+                                </span>
+                                <span className="rounded bg-white/85 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-800">
+                                  EB: {formatINR(rowEbAmount)} ({ebNetUnits} kWh)
+                                </span>
+                                <span className="rounded bg-white/85 px-1.5 py-0.5 text-[10px] font-mono font-bold text-[#3E8E41]">
+                                  Water: {formatINR(cost1 + cost2)} ({liters1 + liters2} u)
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                    rowDraft.isDirty
+                                      ? 'bg-amber-700 text-white'
+                                      : rowExisting
+                                        ? 'bg-[#3E8E41] text-white'
+                                        : 'bg-slate-700 text-white'
+                                  }`}
+                                >
+                                  {rowStatusLabel}
+                                </span>
+                                {!isReadOnly && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingReadings}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setHighlightedUnitId(rowUnit.unit_id);
+                                      void handleSaveSingleUnit(rowUnit);
+                                    }}
+                                    className="rounded border border-slate-700 bg-white px-2.5 py-0.5 text-[10px] font-bold text-[#0f172a] hover:bg-emerald-50 cursor-pointer disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
                                 )}
-                                <span>{isW2Busy ? 'Reading...' : 'Photo #2 OCR'}</span>
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  className="hidden"
-                                  onChange={(e) => void handleWaterMeterPhoto(e, unit, 2)}
-                                  disabled={Boolean(ocrBusyKey)}
-                                />
-                              </label>
-                            )}
-                          </div>
-                          <div className="grid grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                Previous #2
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                inputMode="numeric"
-                                disabled={isReadOnly}
-                                value={draft.prevReading2}
-                                onChange={(e) =>
-                                  updateDraft(unit, { prevReading2: e.target.value })
-                                }
-                                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-700 min-h-[40px] disabled:bg-slate-100"
-                              />
+                              </div>
                             </div>
-                            <div>
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                Current #2
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                inputMode="numeric"
-                                disabled={isReadOnly}
-                                value={draft.currReading2}
-                                onChange={(e) =>
-                                  updateDraft(unit, { currReading2: e.target.value })
-                                }
-                                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums font-bold text-slate-900 min-h-[40px] disabled:bg-slate-100"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs">
-                        <span className="font-mono text-slate-700 tabular-nums">
-                          Net Water: <strong>{netConsumption} units</strong> × ₹{waterRate}
-                        </span>
-                        <span className="font-mono text-sm font-extrabold text-[#3E8E41] tabular-nums">
-                          {formatINR(waterBillAmount)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {draft.errorMsg && (
-                      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
-                        {safeUiText(draft.errorMsg)}
-                      </div>
-                    )}
-
-                    {!isReadOnly && (
-                      <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
-                        <button
-                          type="button"
-                          disabled={isSavingReadings}
-                          onClick={() => void handleSaveAll()}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-60"
-                        >
-                          <Gauge className="w-4 h-4 text-[#489E44]" />
-                          <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSavingReadings}
-                          onClick={() => void handleSaveSingleUnit(unit)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-5 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap disabled:opacity-60"
-                        >
-                          <Check className="w-4 h-4" />
-                          <span>
-                            {isSavingReadings
-                              ? 'Saving...'
-                              : `Save ${getUnitDisplayName(unit, tenants)}`}
-                          </span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Desktop-Only Spreadsheet Monthly Water & EB Reading Summary Table */}
-                <section className="rounded-xl border border-slate-400 bg-white overflow-hidden shadow-xs">
-                  <div className="bg-[#FFFF00] border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-                    <div className="text-sm font-extrabold tracking-tight text-[#0f172a]">
-                      {formatFullMonthOnlyYearHeading(billingMonth)} Water &amp; EB Reading
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] font-bold text-slate-800">
-                        {filteredUnits.length} unit{filteredUnits.length === 1 ? '' : 's'}
-                      </span>
-                      {!isReadOnly && (
-                        <button
-                          type="button"
-                          disabled={isSavingReadings}
-                          onClick={() => void handleSaveAll()}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
-                        >
-                          <Check className="w-3.5 h-3.5 text-emerald-300" />
-                          <span>{isSavingReadings ? 'Saving...' : ctaLabel}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full min-w-[820px] border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-100 border-b border-slate-400 text-[11px] font-extrabold text-slate-900 uppercase tracking-wide">
-                          <th className="py-2.5 px-3 text-left border-r border-slate-300 w-[44%]">
-                            Floor Details
-                          </th>
-                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[13%]">
-                            Opening
-                          </th>
-                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[13%]">
-                            Closing
-                          </th>
-                          <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
-                            Total Liters
-                          </th>
-                          <th className="py-2.5 px-3 text-right w-[16%]">
-                            Usage Cost
-                          </th>
+                          </td>
                         </tr>
-                      </thead>
-                      <tbody>
-                        {filteredUnits.map((rowUnit) => {
-                          const rowProp = properties.find(
-                            (p) => p.property_id === rowUnit.property_id
-                          );
-                          const rowTenant = rowUnit.current_tenant_id
-                            ? tenants.find(
-                                (t) =>
-                                  t.id === rowUnit.current_tenant_id && t.is_active
-                              ) || null
-                            : null;
-                          const rowExisting =
-                            readingMapForMonth.get(rowUnit.unit_id) || null;
-                          const rowDraft =
-                            drafts[rowUnit.unit_id] ||
-                            buildInitialDraftForUnit(
-                              rowUnit,
-                              billingMonth,
-                              utilityReadings
-                            );
-                          const rowHasMeter2 = Boolean(rowUnit.water_rr_number2);
-                          const rowWaterRate =
-                            rowTenant?.water_charge ?? rowExisting?.water_rate ?? 45;
-                          const p1 = Number(rowDraft.prevReading1) || 0;
-                          const c1 = Number(rowDraft.currReading1) || 0;
-                          const p2 = rowHasMeter2 ? Number(rowDraft.prevReading2) || 0 : 0;
-                          const c2 = rowHasMeter2 ? Number(rowDraft.currReading2) || 0 : 0;
-                          const liters1 = Math.max(0, c1 - p1);
-                          const liters2 = Math.max(0, c2 - p2);
-                          const cost1 = Math.round(liters1 * rowWaterRate);
-                          const cost2 = Math.round(liters2 * rowWaterRate);
-                          const rowEbAmount = Math.max(
-                            0,
-                            Number(rowDraft.ebBillAmount) || 0
-                          );
-                          const rowSelected = rowUnit.unit_id === unit.unit_id;
-                          const rowDisplayTitle = getUnitDisplayName(
-                            rowUnit,
-                            tenants,
-                            'Empty House'
-                          );
-                          const rowStatusLabel = rowDraft.isDirty
-                            ? 'Modified'
-                            : rowExisting
-                              ? 'Saved'
-                              : 'Pending';
 
-                          return (
-                            <React.Fragment key={rowUnit.unit_id}>
-                              {/* Yellow Sub-Header Row per Unit */}
-                              <tr
-                                onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
-                                className={`cursor-pointer border-t border-b border-slate-400 transition-colors ${
-                                  rowSelected
-                                    ? 'bg-[#FACC15]'
-                                    : 'bg-[#FEF08A] hover:bg-[#FDE047]'
-                                }`}
-                              >
-                                <td colSpan={5} className="px-3 py-2">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <span className="text-xs font-extrabold text-[#0f172a] truncate">
-                                        {rowDisplayTitle}
-                                      </span>
-                                      <span className="text-[11px] font-semibold text-slate-700">
-                                        ({rowProp?.property_name || rowUnit.property_id}
-                                        {getUnitOriginalName(rowUnit)
-                                          ? ` · ${getUnitOriginalName(rowUnit)}`
-                                          : ''}
-                                        )
-                                      </span>
-                                      <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-800">
-                                        EB: {formatINR(rowEbAmount)}
-                                      </span>
-                                    </div>
-                                    <div className="flex items-center gap-2 shrink-0">
-                                      <span
-                                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                          rowDraft.isDirty
-                                            ? 'bg-amber-700 text-white'
-                                            : rowExisting
-                                              ? 'bg-[#3E8E41] text-white'
-                                              : 'bg-slate-700 text-white'
-                                        }`}
-                                      >
-                                        {rowStatusLabel}
-                                      </span>
-                                      {!isReadOnly && (
-                                        <button
-                                          type="button"
-                                          disabled={isSavingReadings}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setHighlightedUnitId(rowUnit.unit_id);
-                                            void handleSaveSingleUnit(rowUnit);
-                                          }}
-                                          className="rounded border border-slate-700 bg-white px-2 py-0.5 text-[10px] font-bold text-[#0f172a] hover:bg-emerald-50 cursor-pointer disabled:opacity-50"
-                                        >
-                                          Save
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                </td>
-                              </tr>
+                        {/* Prominent Electricity (BESCOM / EB) Data Row */}
+                        <tr
+                          onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                          className="bg-amber-50/40 border-b border-slate-200 hover:bg-amber-50/70"
+                        >
+                          <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                                  <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                  <span>
+                                    Electricity ({rowProp?.utility_provider || 'BESCOM'})
+                                  </span>
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-600 mt-0.5">
+                                  EB RR No:{' '}
+                                  <strong className="text-slate-800">
+                                    {rowUnit.eb_rr_number || '—'}
+                                  </strong>
+                                </div>
+                              </div>
 
-                              {/* White Data Row: Water Meter #1 */}
-                              <tr
-                                onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
-                                className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
+                              <div
+                                className="flex items-center gap-1.5 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
-                                  <div className="font-medium">
-                                    Meter SL. No.{' '}
+                                {!isReadOnly && (
+                                  <label className="inline-flex items-center gap-1 rounded-lg bg-[#0f172a] px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap">
+                                    {isEbBusy ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Camera className="w-3 h-3 text-emerald-300" />
+                                    )}
+                                    <span>
+                                      {isEbBusy ? 'Scanning...' : 'Upload EB Photo'}
+                                    </span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={(e) =>
+                                        void handleEbScreenshotUpload(e, rowUnit)
+                                      }
+                                      disabled={Boolean(ocrBusyKey)}
+                                    />
+                                  </label>
+                                )}
+                                {ebImgUrl && (
+                                  <a
+                                    href={ebImgUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                    title="View EB Bill Photo"
+                                  >
+                                    <span>View Photo</span>
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              inputMode="numeric"
+                              aria-label={`${rowDisplayTitle} EB Opening Reading`}
+                              disabled={isReadOnly}
+                              value={rowDraft.ebPrevReading}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                updateDraft(rowUnit, {
+                                  ebPrevReading: e.target.value,
+                                })
+                              }
+                              className="w-24 rounded-md border border-slate-200 bg-white px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              inputMode="numeric"
+                              aria-label={`${rowDisplayTitle} EB Closing Reading`}
+                              disabled={isReadOnly}
+                              value={rowDraft.ebCurrReading}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                updateDraft(rowUnit, {
+                                  ebCurrReading: e.target.value,
+                                })
+                              }
+                              className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                            />
+                          </td>
+                          <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-amber-800">
+                            {ebNetUnits} kWh
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <span className="text-[11px] font-mono font-bold text-slate-500">
+                                ₹
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                inputMode="numeric"
+                                aria-label={`${rowDisplayTitle} Unit EB Bill Amount`}
+                                disabled={isReadOnly}
+                                value={rowDraft.ebBillAmount}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  updateDraft(rowUnit, {
+                                    ebBillAmount: e.target.value,
+                                  })
+                                }
+                                className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-extrabold tabular-nums text-[#0f172a] focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                              />
+                            </div>
+                          </td>
+                        </tr>
+
+                        {/* White Data Row: Water Meter #1 */}
+                        <tr
+                          onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                          className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
+                        >
+                          <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="flex items-center gap-1.5 font-medium text-slate-900">
+                                  <Droplets className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
+                                  <span>
+                                    Water Meter #1 ·{' '}
                                     <span className="font-mono font-bold">
                                       {rowUnit.water_rr_number || 'N/A'}
-                                    </span>{' '}
-                                    ({rowUnit.floor} {rowUnit.unit_type})
-                                  </div>
-                                  <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                                    Rate: ₹{rowWaterRate}/u · EB RR:{' '}
-                                    {rowUnit.eb_rr_number || '—'}
-                                  </div>
-                                </td>
-                                <td className="py-1.5 px-2 border-r border-slate-200 text-right">
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    inputMode="numeric"
-                                    aria-label={`${rowDisplayTitle} Meter 1 Opening`}
-                                    disabled={isReadOnly}
-                                    value={rowDraft.prevReading1}
-                                    onClick={(e) => e.stopPropagation()}
-                                    onChange={(e) =>
-                                      updateDraft(rowUnit, {
-                                        prevReading1: e.target.value,
-                                      })
-                                    }
-                                    className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
-                                  />
-                                </td>
-                                <td className="py-1.5 px-2 border-r border-slate-200 text-right">
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    inputMode="numeric"
-                                    aria-label={`${rowDisplayTitle} Meter 1 Closing`}
-                                    disabled={isReadOnly}
-                                    value={rowDraft.currReading1}
-                                    onClick={(e) => e.stopPropagation()}
-                                    onChange={(e) =>
-                                      updateDraft(rowUnit, {
-                                        currReading1: e.target.value,
-                                      })
-                                    }
-                                    className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
-                                  />
-                                </td>
-                                <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
-                                  {liters1}
-                                </td>
-                                <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
-                                  {formatINR(cost1)}
-                                </td>
-                              </tr>
+                                    </span>
+                                  </span>
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                  {rowUnit.floor} {rowUnit.unit_type} · Rate: ₹{rowWaterRate}/u
+                                </div>
+                              </div>
 
-                              {/* Optional Water Meter #2 Data Row */}
-                              {rowHasMeter2 && (
-                                <tr
-                                  onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
-                                  className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
-                                >
-                                  <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
-                                    <div className="font-medium">
-                                      Meter SL. No.{' '}
-                                      <span className="font-mono font-bold">
-                                        {rowUnit.water_rr_number2}
-                                      </span>{' '}
-                                      ({rowUnit.floor} {rowUnit.unit_type} · Meter #2)
-                                    </div>
-                                  </td>
-                                  <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                              <div
+                                className="flex items-center gap-1.5 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {!isReadOnly && (
+                                  <label className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer whitespace-nowrap">
+                                    {isW1Busy ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Camera className="w-3 h-3 text-[#489E44]" />
+                                    )}
+                                    <span>
+                                      {isW1Busy ? 'Scanning...' : 'Upload Water Photo'}
+                                    </span>
                                     <input
-                                      type="number"
-                                      min={0}
-                                      inputMode="numeric"
-                                      aria-label={`${rowDisplayTitle} Meter 2 Opening`}
-                                      disabled={isReadOnly}
-                                      value={rowDraft.prevReading2}
-                                      onClick={(e) => e.stopPropagation()}
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
                                       onChange={(e) =>
-                                        updateDraft(rowUnit, {
-                                          prevReading2: e.target.value,
-                                        })
+                                        void handleWaterMeterPhoto(e, rowUnit, 1)
                                       }
-                                      className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
+                                      disabled={Boolean(ocrBusyKey)}
                                     />
-                                  </td>
-                                  <td className="py-1.5 px-2 border-r border-slate-200 text-right">
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      inputMode="numeric"
-                                      aria-label={`${rowDisplayTitle} Meter 2 Closing`}
-                                      disabled={isReadOnly}
-                                      value={rowDraft.currReading2}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onChange={(e) =>
-                                        updateDraft(rowUnit, {
-                                          currReading2: e.target.value,
-                                        })
-                                      }
-                                      className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
-                                    />
-                                  </td>
-                                  <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
-                                    {liters2}
-                                  </td>
-                                  <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
-                                    {formatINR(cost2)}
-                                  </td>
-                                </tr>
+                                  </label>
+                                )}
+                                {waterImgUrl && (
+                                  <a
+                                    href={waterImgUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                    title="View Water Meter Photo"
+                                  >
+                                    <span>View Photo</span>
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              inputMode="numeric"
+                              aria-label={`${rowDisplayTitle} Meter 1 Opening`}
+                              disabled={isReadOnly}
+                              value={rowDraft.prevReading1}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                updateDraft(rowUnit, {
+                                  prevReading1: e.target.value,
+                                })
+                              }
+                              className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              inputMode="numeric"
+                              aria-label={`${rowDisplayTitle} Meter 1 Closing`}
+                              disabled={isReadOnly}
+                              value={rowDraft.currReading1}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                updateDraft(rowUnit, {
+                                  currReading1: e.target.value,
+                                })
+                              }
+                              className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                            />
+                          </td>
+                          <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
+                            {liters1} u
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
+                            {formatINR(cost1)}
+                          </td>
+                        </tr>
+
+                        {/* Optional Water Meter #2 Data Row */}
+                        {rowHasMeter2 && (
+                          <tr
+                            onClick={() => setHighlightedUnitId(rowUnit.unit_id)}
+                            className="bg-white border-b border-slate-300 hover:bg-slate-50/70"
+                          >
+                            <td className="py-2 px-3 border-r border-slate-200 text-slate-900">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 font-medium text-slate-900">
+                                  <Droplets className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
+                                  <span>
+                                    Water Meter #2 ·{' '}
+                                    <span className="font-mono font-bold">
+                                      {rowUnit.water_rr_number2}
+                                    </span>
+                                  </span>
+                                </div>
+                                {!isReadOnly && (
+                                  <div onClick={(e) => e.stopPropagation()}>
+                                    <label className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer whitespace-nowrap">
+                                      {isW2Busy ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Camera className="w-3 h-3 text-[#489E44]" />
+                                      )}
+                                      <span>
+                                        {isW2Busy ? 'Scanning...' : 'Photo #2 OCR'}
+                                      </span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        className="hidden"
+                                        onChange={(e) =>
+                                          void handleWaterMeterPhoto(e, rowUnit, 2)
+                                        }
+                                        disabled={Boolean(ocrBusyKey)}
+                                      />
+                                    </label>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                              <input
+                                type="number"
+                                min={0}
+                                inputMode="numeric"
+                                aria-label={`${rowDisplayTitle} Meter 2 Opening`}
+                                disabled={isReadOnly}
+                                value={rowDraft.prevReading2}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  updateDraft(rowUnit, {
+                                    prevReading2: e.target.value,
+                                  })
+                                }
+                                className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:bg-white focus:outline-none disabled:bg-slate-100"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                              <input
+                                type="number"
+                                min={0}
+                                inputMode="numeric"
+                                aria-label={`${rowDisplayTitle} Meter 2 Closing`}
+                                disabled={isReadOnly}
+                                value={rowDraft.currReading2}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  updateDraft(rowUnit, {
+                                    currReading2: e.target.value,
+                                  })
+                                }
+                                className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                              />
+                            </td>
+                            <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-slate-900">
+                              {liters2} u
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-extrabold tabular-nums text-[#3E8E41]">
+                              {formatINR(cost2)}
+                            </td>
+                          </tr>
+                        )}
+
+                        {/* Inline OCR / Validation Feedback Row */}
+                        {(rowDraft.ebOcrNote ||
+                          rowDraft.waterOcrNote ||
+                          rowDraft.errorMsg) && (
+                          <tr className="bg-slate-50 border-b border-slate-300">
+                            <td colSpan={5} className="px-3 py-1.5 space-y-0.5">
+                              {rowDraft.ebOcrNote && (
+                                <div className="text-[11px] font-semibold text-[#3E8E41]">
+                                  {safeUiText(rowDraft.ebOcrNote)}
+                                </div>
                               )}
-                            </React.Fragment>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              </div>
-            );
-          })()
+                              {rowDraft.waterOcrNote && (
+                                <div className="text-[11px] font-semibold text-[#3E8E41]">
+                                  {safeUiText(rowDraft.waterOcrNote)}
+                                </div>
+                              )}
+                              {rowDraft.errorMsg && (
+                                <div className="text-[11px] font-semibold text-rose-700">
+                                  {safeUiText(rowDraft.errorMsg)}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
         ) : (
           <div className="space-y-3.5">
             {filteredUnits.map((unit) => {
@@ -1806,6 +1541,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-sm font-mono tabular-nums font-bold text-[#0f172a] min-h-[40px] disabled:bg-gray-100 disabled:text-gray-600"
                         />
                       </div>
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-mono">
+                      <span className="text-amber-900 font-semibold">EB Net Units</span>
+                      <span className="font-bold text-[#0f172a] tabular-nums">
+                        {Math.max(
+                          0,
+                          (Number(draft.ebCurrReading) || 0) -
+                            (Number(draft.ebPrevReading) || 0)
+                        )}{' '}
+                        kWh
+                      </span>
                     </div>
 
                     <div>
@@ -2070,6 +1817,27 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           </section>
         )}
       </div>
+
+      {/* Floating Upload/Save Error Toast for Mobile & Desktop */}
+      {globalError && (
+        <div
+          role="alert"
+          className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-sm z-50 flex items-start justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800 shadow-lg"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+            <span className="break-words">{safeUiText(globalError)}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setGlobalError(null)}
+            className="p-0.5 rounded text-rose-500 hover:bg-rose-100 cursor-pointer shrink-0"
+            aria-label="Dismiss toast"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Sticky Bottom Action Bar (Mobile only) */}
       {!isReadOnly && !isDesktopLayout && (

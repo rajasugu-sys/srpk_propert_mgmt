@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
+import { toBlob } from 'html-to-image';
 import {
   AlertTriangle,
   ArrowDown,
@@ -14,7 +14,6 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Lock,
-  MessageSquare,
   Pencil,
   Plus,
   Printer,
@@ -36,13 +35,15 @@ import {
 } from '../types/estate';
 import {
   buildDefaultWaterReference,
-  buildWhatsAppInvoiceShareUrl,
+  calculateUnitBuildingShares,
   formatBillingMonthLabel,
+  formatFullMonthYearLabel,
   formatINR,
   getInvoiceBreakdown,
   getUnitDisplayName,
   getUnitOriginalName,
   isInvoiceLockedStatus,
+  normalizeWhatsAppDigits,
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
@@ -102,6 +103,249 @@ function getStatusBadgeClasses(status: PaymentStatus): string {
     default:
       return 'bg-amber-50 text-amber-700 border-amber-200';
   }
+}
+
+function wrapCanvasLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [''];
+  const lines: string[] = [];
+  let current = words[0];
+  for (let i = 1; i < words.length; i++) {
+    const candidate = `${current} ${words[i]}`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = words[i];
+    }
+  }
+  lines.push(current);
+  return lines;
+}
+
+async function renderInvoiceToCanvasBlob(
+  invoice: InvoiceRecord,
+  unit: Unit | null
+): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+  const scale = 2;
+  const width = 400;
+  const col1Width = Math.round(width * 0.7);
+  const col2Width = width - col1Width;
+
+  const floorAndUnit =
+    `${invoice.floor || ''} ${invoice.unit_type || ''}`.trim() ||
+    invoice.unit_name;
+  const monthHeader = formatFullMonthYearLabel(invoice.billing_month);
+  const {
+    rent,
+    water,
+    cleaning,
+    motor,
+    others,
+    totalAmount,
+    eb,
+    paidDateLabel,
+  } = getInvoiceBreakdown(invoice);
+
+  const waterRef =
+    invoice.water_reference !== undefined && invoice.water_reference.trim() !== ''
+      ? invoice.water_reference.trim()
+      : buildDefaultWaterReference({
+          waterRr1: unit?.water_rr_number || '',
+          waterRr2: unit?.water_rr_number2 || '',
+          prev1: invoice.water_prev_1,
+          curr1: invoice.water_curr_1,
+          prev2: invoice.water_prev_2,
+          curr2: invoice.water_curr_2,
+        });
+  const kebAccId = (invoice.keb_account_id || unit?.eb_rr_number || '').trim();
+
+  type CanvasRow = {
+    fullSpan?: boolean;
+    left: string;
+    right?: string;
+    leftBg: string;
+    rightBg?: string;
+    leftColor?: string;
+    boldLeft?: boolean;
+    boldRight?: boolean;
+    fontSize?: number;
+  };
+
+  const rows: CanvasRow[] = [
+    {
+      fullSpan: true,
+      left: `${invoice.tenant_name}   ${floorAndUnit}`,
+      leftBg: '#FFFF00',
+      boldLeft: true,
+      fontSize: 14,
+    },
+    {
+      fullSpan: true,
+      left: monthHeader,
+      leftBg: '#FFFF00',
+      boldLeft: true,
+      fontSize: 13,
+    },
+    {
+      left: 'Rent',
+      right: formatINR(rent),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: `Water Bill${waterRef ? ` ${waterRef}` : ''}`,
+      right: formatINR(water),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: 'Maintenance (Cleaning)',
+      right: formatINR(cleaning),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: 'Motor Bill',
+      right: formatINR(motor),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: 'Others',
+      right: formatINR(others),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: 'Total Amount',
+      right: formatINR(totalAmount),
+      leftBg: '#FFFF00',
+      rightBg: '#FFC000',
+      boldLeft: true,
+      boldRight: true,
+    },
+    {
+      left: `KEB Acc ID: ${kebAccId || 'N/A'}`,
+      right: '',
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      leftColor: '#C00000',
+      boldLeft: true,
+    },
+    {
+      left: 'KEB (BESCOM) Bill',
+      right: formatINR(eb),
+      leftBg: '#FFFFFF',
+      rightBg: '#FFFFFF',
+      boldRight: true,
+    },
+    {
+      left: 'Paid Date',
+      right: paidDateLabel || '',
+      leftBg: '#FFFF00',
+      rightBg: '#FFC000',
+      boldLeft: true,
+      boldRight: true,
+    },
+  ];
+
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  if (!mCtx) return null;
+
+  const padX = 9;
+  const padY = 8;
+  const computedRows = rows.map((row) => {
+    const fSize = row.fontSize || 13;
+    const lineHeight = Math.round(fSize * 1.35);
+    mCtx.font = `${row.boldLeft ? '700' : '400'} ${fSize}px Arial, Helvetica, sans-serif`;
+    const maxW = (row.fullSpan ? width : col1Width) - padX * 2;
+    const leftLines = wrapCanvasLines(mCtx, row.left, maxW);
+    const height = Math.max(32, leftLines.length * lineHeight + padY * 2);
+    return { ...row, fSize, lineHeight, leftLines, height };
+  });
+
+  const padOuter = 8;
+  const totalTableHeight = computedRows.reduce((acc, r) => acc + r.height, 0);
+  const canvasWidth = (width + padOuter * 2) * scale;
+  const canvasHeight = (totalTableHeight + padOuter * 2) * scale;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasWidth;
+  canvas.height = canvasHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.scale(scale, scale);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width + padOuter * 2, totalTableHeight + padOuter * 2);
+
+  let y = padOuter;
+  const x0 = padOuter;
+
+  computedRows.forEach((row) => {
+    if (row.fullSpan) {
+      ctx.fillStyle = row.leftBg;
+      ctx.fillRect(x0, y, width, row.height);
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x0, y, width, row.height);
+
+      ctx.fillStyle = row.leftColor || '#000000';
+      ctx.font = `${row.boldLeft ? '700' : '400'} ${row.fSize}px Arial, Helvetica, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const totalTextH = row.leftLines.length * row.lineHeight;
+      let textY = y + (row.height - totalTextH) / 2 + row.lineHeight / 2;
+      row.leftLines.forEach((line) => {
+        ctx.fillText(line, x0 + width / 2, textY);
+        textY += row.lineHeight;
+      });
+    } else {
+      ctx.fillStyle = row.leftBg;
+      ctx.fillRect(x0, y, col1Width, row.height);
+      ctx.fillStyle = row.rightBg || '#FFFFFF';
+      ctx.fillRect(x0 + col1Width, y, col2Width, row.height);
+
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x0, y, col1Width, row.height);
+      ctx.strokeRect(x0 + col1Width, y, col2Width, row.height);
+
+      ctx.fillStyle = row.leftColor || '#000000';
+      ctx.font = `${row.boldLeft ? '700' : '400'} ${row.fSize}px Arial, Helvetica, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const totalTextH = row.leftLines.length * row.lineHeight;
+      let textY = y + (row.height - totalTextH) / 2 + row.lineHeight / 2;
+      row.leftLines.forEach((line) => {
+        ctx.fillText(line, x0 + col1Width / 2, textY);
+        textY += row.lineHeight;
+      });
+
+      if (row.right) {
+        ctx.fillStyle = '#000000';
+        ctx.font = `${row.boldRight ? '700' : '600'} ${row.fSize}px Arial, Helvetica, sans-serif`;
+        ctx.fillText(row.right, x0 + col1Width + col2Width / 2, y + row.height / 2);
+      }
+    }
+    y += row.height;
+  });
+
+  return new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), 'image/png');
+  });
 }
 
 export const InvoicesView: React.FC<InvoicesViewProps> = ({
@@ -261,15 +505,27 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       (m) =>
         m.property_id === unit.property_id && m.billing_month === billingMonth
     );
-    const occupiedCount = units.filter(
-      (u) => u.property_id === unit.property_id && u.status === 'OCCUPIED'
-    ).length;
-    const isOccupiedUnit = unit.status === 'OCCUPIED';
     const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
-    const bldgShare =
-      houseMaint && isOccupiedUnit && occupiedCount > 0
-        ? Math.round(bldgTotal / occupiedCount)
-        : 0;
+    const {
+      occupiedCount,
+      motorBillAmount,
+      buildingMaintenanceShare: bldgShare,
+    } = houseMaint
+      ? calculateUnitBuildingShares({
+          houseId: unit.property_id,
+          commonEbTotal: houseMaint.common_eb_amount,
+          totalHouseMaintenance: bldgTotal,
+          units,
+          tenants,
+          targetUnitId: unit.unit_id,
+        })
+      : {
+          occupiedCount: units.filter(
+            (u) => u.property_id === unit.property_id && u.status === 'OCCUPIED'
+          ).length,
+          motorBillAmount: 0,
+          buildingMaintenanceShare: 0,
+        };
     const bldgItems = houseMaint
       ? [
           {
@@ -329,10 +585,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       (ebPaidToOwner ? ebAmount : 0) +
       carriedForwardBalance;
 
-    const motorBillAmount =
-      houseMaint && isOccupiedUnit && occupiedCount > 0
-        ? Math.round(houseMaint.common_eb_amount / occupiedCount)
-        : 0;
     const othersAmount = Math.max(0, bldgShare - motorBillAmount) + carriedForwardBalance;
 
     const waterPrev1 = reading?.prev_reading_1 ?? unit.last_water_reading_1;
@@ -559,10 +811,27 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     );
   }, [editingInvoice, editingBreakdown, editEbCollectionMode]);
 
+  const isEbUnpaidBlockingClose = Boolean(
+    editingInvoice &&
+      (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
+      editEbCollectionMode === 'Unpaid'
+  );
+
   const handleSaveStatusUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingInvoice || editingInvoice.is_locked) return;
     setEditError(null);
+
+    if (
+      isInvoiceLockedStatus(editStatus) &&
+      (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
+      editEbCollectionMode === 'Unpaid'
+    ) {
+      setEditError(
+        'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+      );
+      return;
+    }
 
     let nextPaid = 0;
     if (editStatus === 'Unpaid') {
@@ -737,37 +1006,52 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     }, 80);
   };
 
-  const openShareImageModal = (invoice: InvoiceRecord) => {
-    setShareFeedback(null);
-    setSharingInvoiceId(invoice.id);
-  };
-
-  const captureInvoicePngBlob = async (): Promise<{
-    blob: Blob;
-    fileName: string;
-  } | null> => {
-    if (!invoiceCaptureRef.current || !sharingInvoice) return null;
-    if (document.fonts && document.fonts.ready) {
-      await document.fonts.ready;
-    }
-    const canvas = await html2canvas(invoiceCaptureRef.current, {
-      scale: 2,
-      backgroundColor: '#ffffff',
-      useCORS: true,
-      logging: false,
-    });
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/png')
-    );
-    if (!blob) return null;
-    const safeTenant = sharingInvoice.tenant_name
+  const buildInvoiceFileName = (invoice: InvoiceRecord): string => {
+    const safeTenant = (invoice.tenant_name || invoice.unit_name || 'Tenant')
       .trim()
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '');
-    const fileName = `${safeTenant || sharingInvoice.unit_name}_${
-      sharingInvoice.billing_month
-    }_Invoice.png`;
-    return { blob, fileName };
+    return `Invoice-${safeTenant || 'Tenant'}.png`;
+  };
+
+  const captureInvoicePngBlob = async (
+    targetInvoice?: InvoiceRecord
+  ): Promise<{
+    blob: Blob;
+    fileName: string;
+  } | null> => {
+    const inv = targetInvoice || sharingInvoice;
+    if (!inv) return null;
+    const fileName = buildInvoiceFileName(inv);
+    const targetUnit = units.find((u) => u.unit_id === inv.unit_id) || null;
+
+    if (invoiceCaptureRef.current && sharingInvoice?.id === inv.id) {
+      try {
+        if (document.fonts && document.fonts.ready) {
+          await document.fonts.ready;
+        }
+      } catch {
+        // Ignore font readiness issues
+      }
+      try {
+        const blob = await toBlob(invoiceCaptureRef.current, {
+          pixelRatio: 2,
+          backgroundColor: '#ffffff',
+          cacheBust: true,
+          skipFonts: true,
+          fontEmbedCSS: '',
+        });
+        if (blob) {
+          return { blob, fileName };
+        }
+      } catch {
+        // Fall through cleanly to Canvas 2D PNG renderer
+      }
+    }
+
+    const fallbackBlob = await renderInvoiceToCanvasBlob(inv, targetUnit);
+    if (!fallbackBlob) return null;
+    return { blob: fallbackBlob, fileName };
   };
 
   const triggerPngDownload = (blob: Blob, fileName: string) => {
@@ -781,35 +1065,38 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
-  const handleDownloadInvoicePng = async () => {
-    if (isGeneratingImage || !sharingInvoice) return;
+  const handleDownloadInvoicePng = async (targetInvoice?: InvoiceRecord) => {
+    const inv = targetInvoice || sharingInvoice;
+    if (isGeneratingImage || !inv) return;
     setIsGeneratingImage(true);
     setShareFeedback(null);
     try {
-      const captured = await captureInvoicePngBlob();
+      const captured = await captureInvoicePngBlob(inv);
       if (!captured) {
-        setShareFeedback('Could not generate invoice image. Please try again.');
+        setGenWarning('Could not generate invoice image. Please retry.');
         return;
       }
       triggerPngDownload(captured.blob, captured.fileName);
       setShareFeedback(`Saved ${captured.fileName}`);
-    } catch {
-      setShareFeedback('Could not render invoice PNG. Please retry.');
+      setGenSuccess(`Downloaded ${captured.fileName}`);
     } finally {
       setIsGeneratingImage(false);
     }
   };
 
-  const handleShareInvoicePng = async () => {
-    if (isGeneratingImage || !sharingInvoice) return;
+  const handleShareInvoicePng = async (targetInvoice?: InvoiceRecord) => {
+    const inv = targetInvoice || sharingInvoice;
+    if (isGeneratingImage || !inv) return;
     setIsGeneratingImage(true);
     setShareFeedback(null);
+    setGenWarning(null);
     try {
-      const captured = await captureInvoicePngBlob();
+      const captured = await captureInvoicePngBlob(inv);
       if (!captured) {
-        setShareFeedback('Could not generate invoice image. Please try again.');
+        setGenWarning('Could not generate invoice image. Please retry.');
         return;
       }
+
       const file = new File([captured.blob], captured.fileName, {
         type: 'image/png',
       });
@@ -822,26 +1109,34 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         try {
           await navigator.share({
             files: [file],
-            title: `${sharingInvoice.tenant_name} — ${formatBillingMonthLabel(
-              sharingInvoice.billing_month
-            )} Invoice`,
+            title: 'Rent Invoice',
           });
-          setShareFeedback('Invoice image shared.');
+          setShareFeedback('Invoice PNG shared on WhatsApp.');
+          setGenSuccess(`Shared ${captured.fileName} via share sheet.`);
           return;
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') {
             return;
           }
-          // Fall back to direct download if browser blocks file share
+          // Fall through cleanly to desktop download + WhatsApp redirect
         }
       }
 
       triggerPngDownload(captured.blob, captured.fileName);
-      setShareFeedback(
-        'PNG downloaded — attach this image directly in WhatsApp!'
-      );
-    } catch {
-      setShareFeedback('Could not share invoice image. Please try Download PNG.');
+      const digits = normalizeWhatsAppDigits(inv.whatsapp_phone || '');
+      const waUrl =
+        digits.length >= 10 ? `https://wa.me/${digits}` : 'https://whatsapp.com';
+      const waAnchor = document.createElement('a');
+      waAnchor.href = waUrl;
+      waAnchor.target = '_blank';
+      waAnchor.rel = 'noopener noreferrer';
+      document.body.appendChild(waAnchor);
+      waAnchor.click();
+      document.body.removeChild(waAnchor);
+
+      const okMsg = 'Invoice PNG downloaded — attach and send in WhatsApp';
+      setShareFeedback(okMsg);
+      setGenSuccess(okMsg);
     } finally {
       setIsGeneratingImage(false);
     }
@@ -1302,23 +1597,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                 <Printer className="w-3 h-3 text-gray-600" />
                                 <span>Print</span>
                               </button>
-                              <a
-                                href={buildWhatsAppInvoiceShareUrl(inv, effectiveSignature)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg bg-[#0f172a] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
-                                title="Share formatted message on WhatsApp"
-                              >
-                                <MessageSquare className="w-3 h-3 text-emerald-300" />
-                                <span>WhatsApp</span>
-                              </a>
                               <button
                                 type="button"
-                                onClick={() => openShareImageModal(inv)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-[#489E44] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#3E8E41] cursor-pointer"
+                                disabled={isGeneratingImage}
+                                onClick={() => void handleShareInvoicePng(inv)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#489E44] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer"
+                                title="Share Invoice PNG on WhatsApp"
                               >
-                                <ImageIcon className="w-3 h-3" />
-                                <span>PNG</span>
+                                <Share2 className="w-3 h-3" />
+                                <span>WhatsApp (PNG)</span>
                               </button>
                             </div>
                           </td>
@@ -1553,22 +1840,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => openShareImageModal(inv)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[38px]"
+                        disabled={isGeneratingImage}
+                        onClick={() => void handleShareInvoicePng(inv)}
+                        className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[38px]"
                       >
-                        <ImageIcon className="w-3.5 h-3.5" />
-                        <span>Share PNG</span>
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Share Invoice PNG on WhatsApp</span>
                       </button>
-
-                      <a
-                        href={buildWhatsAppInvoiceShareUrl(inv, effectiveSignature)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 min-h-[38px]"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5 text-emerald-300" />
-                        <span>Send WhatsApp Bill</span>
-                      </a>
                     </div>
                   </article>
                 );
@@ -1723,7 +2001,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           setEditEbCollectionMode(mode);
                           if (mode === 'Unpaid') {
                             setEditEbPaidDate('');
+                            if (
+                              (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
+                              isInvoiceLockedStatus(editStatus)
+                            ) {
+                              setEditStatus(
+                                (Number(editAmountPaid) || 0) > 0
+                                  ? 'Partially Paid'
+                                  : 'Unpaid'
+                              );
+                              setEditError(
+                                'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+                              );
+                            }
                           } else {
+                            setEditError((prev) =>
+                              prev ===
+                              'Please mark the KEB (BESCOM) bill as paid before closing this invoice'
+                                ? null
+                                : prev
+                            );
                             setEditEbPaidDate((prev) =>
                               prev.trim() ? prev : new Date().toISOString().slice(0, 10)
                             );
@@ -1771,32 +2068,53 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   Invoice Payment Status
                 </label>
                 <div className="grid grid-cols-2 gap-2">
-                  {ALL_STATUSES.map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => {
-                        setEditStatus(st);
-                        if (st === 'Unpaid') setEditAmountPaid('0');
-                        if (st === 'Paid & Closed') {
-                          setEditAmountPaid(String(editPreviewTotalPayable));
-                        }
-                      }}
-                      className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
-                        editStatus === st
-                          ? 'border-[#489E44] bg-emerald-50 text-[#3E8E41]'
-                          : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span>{st}</span>
-                        {isInvoiceLockedStatus(st) && (
-                          <Lock className="w-3.5 h-3.5 text-gray-500 shrink-0" />
-                        )}
-                      </div>
-                    </button>
-                  ))}
+                  {ALL_STATUSES.map((st) => {
+                    const isClosedOption = isInvoiceLockedStatus(st);
+                    const disabledByUnpaidEb =
+                      isClosedOption && isEbUnpaidBlockingClose;
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        disabled={disabledByUnpaidEb}
+                        onClick={() => {
+                          if (disabledByUnpaidEb) return;
+                          setEditStatus(st);
+                          if (st === 'Unpaid') setEditAmountPaid('0');
+                          if (st === 'Paid & Closed') {
+                            setEditAmountPaid(String(editPreviewTotalPayable));
+                          }
+                        }}
+                        className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors ${
+                          disabledByUnpaidEb
+                            ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed opacity-60'
+                            : editStatus === st
+                              ? 'border-[#489E44] bg-emerald-50 text-[#3E8E41] cursor-pointer'
+                              : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span>{st}</span>
+                          {isClosedOption && (
+                            <Lock
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                disabledByUnpaidEb ? 'text-gray-400' : 'text-gray-500'
+                              }`}
+                            />
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
+                {isEbUnpaidBlockingClose && (
+                  <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-900">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Please mark the KEB (BESCOM) bill as paid before closing this invoice
+                    </span>
+                  </div>
+                )}
               </div>
 
               {(editStatus === 'Partially Paid' ||
@@ -2093,42 +2411,42 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 )}
               </div>
 
-              {/* Non-Editable Image Share, WhatsApp & Print Actions */}
+              {/* Single Unified PNG WhatsApp Share, Download & Print Actions */}
               <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5 space-y-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    const target = activeModalInvoice;
-                    setViewingInvoiceId(null);
-                    openShareImageModal(target);
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer min-h-[42px]"
+                  disabled={isGeneratingImage}
+                  onClick={() => void handleShareInvoicePng(activeModalInvoice)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[42px]"
                 >
-                  <ImageIcon className="w-4 h-4" />
-                  <span>Generate &amp; Share PNG Invoice</span>
+                  <Share2 className="w-4 h-4" />
+                  <span>
+                    {isGeneratingImage
+                      ? 'Generating PNG...'
+                      : 'Share Invoice PNG on WhatsApp'}
+                  </span>
                 </button>
 
-                <a
-                  href={buildWhatsAppInvoiceShareUrl(
-                    activeModalInvoice,
-                    effectiveSignature
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2.5 text-xs font-bold text-white hover:bg-slate-800 min-h-[42px]"
-                >
-                  <MessageSquare className="w-4 h-4 text-emerald-300" />
-                  <span>Send Formatted WhatsApp</span>
-                </a>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isGeneratingImage}
+                    onClick={() => void handleDownloadInvoicePng(activeModalInvoice)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 disabled:opacity-60 cursor-pointer min-h-[40px]"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#489E44]" />
+                    <span>Download PNG</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => triggerPrint(activeModalInvoice.id)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[40px]"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Print Invoice</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerPrint(activeModalInvoice.id)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[40px]"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Invoice</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2166,14 +2484,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               </button>
             </div>
 
-            <div className="overflow-x-auto rounded-xl border border-gray-200 bg-gray-50 p-3 flex justify-center">
+            <div className="overflow-x-auto rounded-xl border border-gray-200 bg-gray-50 p-2 sm:p-3 flex justify-center">
               <div
                 ref={invoiceCaptureRef}
                 style={{
+                  width: '416px',
+                  maxWidth: '100%',
+                  overflow: 'visible',
                   backgroundColor: '#FFFFFF',
                   color: '#000000',
                   display: 'inline-block',
                   padding: '8px',
+                  boxSizing: 'border-box',
                 }}
               >
                 <InvoiceImageTemplate
@@ -2200,7 +2522,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#489E44] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[44px]"
               >
                 <Share2 className="w-4 h-4" />
-                <span>{isGeneratingImage ? 'Generating...' : 'Share Image (WhatsApp)'}</span>
+                <span>
+                  {isGeneratingImage ? 'Generating...' : 'Share via WhatsApp (PNG)'}
+                </span>
               </button>
 
               <button
@@ -2402,6 +2726,27 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               {new Date(printableInvoice.generated_at).toLocaleDateString('en-IN')}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Floating PNG Share / Generation Confirmation Toast */}
+      {genSuccess && (
+        <div
+          role="status"
+          className="fixed bottom-20 lg:bottom-6 right-4 left-4 sm:left-auto sm:max-w-sm z-50 flex items-center justify-between gap-2.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-[#3E8E41] shadow-lg print:hidden"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-[#489E44] shrink-0" />
+            <span className="break-words">{safeUiText(genSuccess)}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setGenSuccess(null)}
+            className="p-0.5 rounded text-emerald-700 hover:bg-emerald-100 cursor-pointer shrink-0"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </div>

@@ -16,9 +16,14 @@ import {
   AdditionalChargeItem,
   HouseMaintenanceBill,
   PropertyHouse,
+  TenantRecord,
   Unit,
 } from '../types/estate';
-import { formatBillingMonthLabel, formatINR } from '../utils/billingEngine';
+import {
+  computeHouseCommonEbSplit,
+  formatBillingMonthLabel,
+  formatINR,
+} from '../utils/billingEngine';
 import { uploadBillScreenshot } from '../lib/supabase';
 import { EbOcrResult, extractBillOrMeterWithGemini } from '../services/ocrService';
 import { formatErrorMessage, safeUiText } from '../utils/errorFormat';
@@ -27,6 +32,7 @@ import { MobileShellHeader } from './MobileShellHeader';
 interface MaintenanceViewProps {
   properties: PropertyHouse[];
   units: Unit[];
+  tenants?: TenantRecord[];
   houseMaintenanceBills: HouseMaintenanceBill[];
   billingMonth: string;
   initialPropertyId?: string | null;
@@ -42,6 +48,7 @@ interface MaintenanceViewProps {
 export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   properties,
   units,
+  tenants = [],
   houseMaintenanceBills,
   billingMonth,
   initialPropertyId,
@@ -127,19 +134,26 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     return Math.round(eb + extra);
   }, [commonEbAmount, additionalCharges]);
 
-  const houseUnitCount = useMemo(
+  const houseSplitSummary = useMemo(
     () =>
-      units.filter(
-        (u) => u.property_id === selectedPropertyId && u.status === 'OCCUPIED'
-      ).length,
-    [units, selectedPropertyId]
+      computeHouseCommonEbSplit({
+        houseId: selectedPropertyId,
+        commonEbTotal: Number(commonEbAmount) || 0,
+        totalHouseMaintenance,
+        units,
+        tenants,
+      }),
+    [selectedPropertyId, commonEbAmount, totalHouseMaintenance, units, tenants]
   );
 
-  const perUnitShare = useMemo(
-    () =>
-      houseUnitCount > 0 ? Math.round(totalHouseMaintenance / houseUnitCount) : 0,
-    [totalHouseMaintenance, houseUnitCount]
-  );
+  const houseUnitCount = houseSplitSummary.occupiedCount;
+  const hasCustomCommonEbRules =
+    houseSplitSummary.fixedCount > 0 || houseSplitSummary.exemptCount > 0;
+  const perUnitShare = hasCustomCommonEbRules
+    ? houseSplitSummary.sharedPerTenant + houseSplitSummary.additionalPerUnit
+    : houseUnitCount > 0
+      ? Math.round(totalHouseMaintenance / houseUnitCount)
+      : 0;
 
   const handleUploadCommonEbScreenshot = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -574,19 +588,45 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             </div>
           )}
 
-          {/* Equal Per-Unit Share Card */}
+          {/* Per-Unit Share Card (honors Shared / Fixed / Exempt Common EB rules) */}
           <div className="rounded-2xl border border-emerald-100 bg-emerald-50/70 p-4 flex items-center justify-between gap-2">
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-bold text-[#0f172a]">
-                Equal Per-Unit Share
+                {hasCustomCommonEbRules
+                  ? 'Shared Tenant Share (Custom EB Rules)'
+                  : 'Equal Per-Unit Share'}
               </div>
-              <div className="text-[11px] text-gray-600 font-mono mt-0.5">
-                {formatINR(totalHouseMaintenance)} ÷ {houseUnitCount} occupied unit
-                {houseUnitCount === 1 ? '' : 's'}
-              </div>
+              {hasCustomCommonEbRules ? (
+                <div className="text-[11px] text-gray-600 font-mono mt-0.5 space-y-0.5">
+                  <div>
+                    Shared EB: {formatINR(houseSplitSummary.sharedPerTenant)}/u (
+                    {houseSplitSummary.sharedCount} shared
+                    {houseSplitSummary.fixedCount > 0
+                      ? `, ${houseSplitSummary.fixedCount} fixed (${formatINR(houseSplitSummary.fixedTotal)})`
+                      : ''}
+                    {houseSplitSummary.exemptCount > 0
+                      ? `, ${houseSplitSummary.exemptCount} exempt`
+                      : ''}
+                    )
+                  </div>
+                  {houseSplitSummary.additionalTotal > 0 && (
+                    <div>
+                      + Add&apos;l Bldg: {formatINR(houseSplitSummary.additionalPerUnit)}/u (
+                      {houseUnitCount} occ)
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px] text-gray-600 font-mono mt-0.5">
+                  {formatINR(totalHouseMaintenance)} ÷ {houseUnitCount} occupied unit
+                  {houseUnitCount === 1 ? '' : 's'}
+                </div>
+              )}
             </div>
-            <div className="text-lg font-extrabold text-[#3E8E41] font-mono">
-              {formatINR(perUnitShare)}/u
+            <div className="text-lg font-extrabold text-[#3E8E41] font-mono shrink-0">
+              {houseSplitSummary.sharedCount > 0 || !hasCustomCommonEbRules
+                ? `${formatINR(perUnitShare)}/u`
+                : 'Custom'}
             </div>
           </div>
 
@@ -640,17 +680,23 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {monthBills.map((bill) => {
                       const prop = properties.find((p) => p.property_id === bill.property_id);
-                      const unitCount = units.filter(
-                        (u) =>
-                          u.property_id === bill.property_id &&
-                          u.status === 'OCCUPIED'
-                      ).length;
+                      const billSplit = computeHouseCommonEbSplit({
+                        houseId: bill.property_id,
+                        commonEbTotal: bill.common_eb_amount,
+                        totalHouseMaintenance: bill.total_house_maintenance,
+                        units,
+                        tenants,
+                      });
+                      const unitCount = billSplit.occupiedCount;
+                      const billHasCustom =
+                        billSplit.fixedCount > 0 || billSplit.exemptCount > 0;
                       const extraTotal = bill.additional_charges.reduce(
                         (sum, item) => sum + (Number(item.charge_amount) || 0),
                         0
                       );
-                      const unitShare =
-                        unitCount > 0
+                      const unitShare = billHasCustom
+                        ? billSplit.sharedPerTenant + billSplit.additionalPerUnit
+                        : unitCount > 0
                           ? Math.round(bill.total_house_maintenance / unitCount)
                           : 0;
                       const isSelected = bill.property_id === selectedPropertyId;
@@ -678,7 +724,9 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                             {formatINR(bill.total_house_maintenance)}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-bold text-[#3E8E41] whitespace-nowrap">
-                            {formatINR(unitShare)}/u ({unitCount} occ)
+                            {billHasCustom
+                              ? `${formatINR(unitShare)}/u (shared)`
+                              : `${formatINR(unitShare)}/u (${unitCount} occ)`}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <button
@@ -705,13 +753,19 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
               ) : (
                 monthBills.map((bill) => {
                   const prop = properties.find((p) => p.property_id === bill.property_id);
-                  const unitCount = units.filter(
-                    (u) =>
-                      u.property_id === bill.property_id &&
-                      u.status === 'OCCUPIED'
-                  ).length;
-                  const unitShare =
-                    unitCount > 0
+                  const billSplit = computeHouseCommonEbSplit({
+                    houseId: bill.property_id,
+                    commonEbTotal: bill.common_eb_amount,
+                    totalHouseMaintenance: bill.total_house_maintenance,
+                    units,
+                    tenants,
+                  });
+                  const unitCount = billSplit.occupiedCount;
+                  const billHasCustom =
+                    billSplit.fixedCount > 0 || billSplit.exemptCount > 0;
+                  const unitShare = billHasCustom
+                    ? billSplit.sharedPerTenant + billSplit.additionalPerUnit
+                    : unitCount > 0
                       ? Math.round(bill.total_house_maintenance / unitCount)
                       : 0;
                   const isSelected = bill.property_id === selectedPropertyId;
@@ -732,7 +786,9 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                             {prop?.property_name || bill.property_id}
                           </div>
                           <div className="text-[11px] text-gray-500 font-mono mt-0.5">
-                            {formatINR(unitShare)}/unit ({unitCount} occupied)
+                            {billHasCustom
+                              ? `Shared: ${formatINR(unitShare)}/u (${unitCount} occ · custom EB)`
+                              : `${formatINR(unitShare)}/unit (${unitCount} occupied)`}
                           </div>
                         </div>
                       </div>

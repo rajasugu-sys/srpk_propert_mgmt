@@ -18,15 +18,20 @@ const FONT_STACK = 'Arial, Helvetica, sans-serif';
 
 const CELL_BASE: React.CSSProperties = {
   border: '1px solid #000000',
-  padding: '8px 10px',
+  padding: '7px 9px',
   textAlign: 'center',
   verticalAlign: 'middle',
   fontFamily: FONT_STACK,
-  fontSize: '14px',
+  fontSize: '13px',
   lineHeight: '1.35',
   color: '#000000',
   backgroundColor: '#FFFFFF',
   boxSizing: 'border-box',
+};
+
+const AMOUNT_CELL: React.CSSProperties = {
+  ...CELL_BASE,
+  whiteSpace: 'nowrap',
 };
 
 export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
@@ -66,7 +71,9 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
   return (
     <div
       style={{
-        width: '440px',
+        width: '400px',
+        maxWidth: '100%',
+        overflow: 'visible',
         backgroundColor: '#FFFFFF',
         color: '#000000',
         fontFamily: FONT_STACK,
@@ -86,8 +93,8 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
         }}
       >
         <colgroup>
-          <col style={{ width: '76%' }} />
-          <col style={{ width: '24%' }} />
+          <col style={{ width: '70%' }} />
+          <col style={{ width: '30%' }} />
         </colgroup>
         <tbody>
           {/* Row 1: Tenant Name + Floor & Unit Type */}
@@ -98,7 +105,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
                 ...CELL_BASE,
                 backgroundColor: '#FFFF00',
                 fontWeight: 700,
-                fontSize: '15px',
+                fontSize: '14px',
               }}
             >
               {invoice.tenant_name} &nbsp; {floorAndUnit}
@@ -113,7 +120,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
                 ...CELL_BASE,
                 backgroundColor: '#FFFF00',
                 fontWeight: 700,
-                fontSize: '14px',
+                fontSize: '13px',
               }}
             >
               {monthHeader}
@@ -123,17 +130,17 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
           {/* Row 3: Rent */}
           <tr>
             <td style={CELL_BASE}>Rent</td>
-            <td style={{ ...CELL_BASE, fontWeight: 600 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
               {formatINR(rentAmount)}
             </td>
           </tr>
 
           {/* Row 4: Water Bill + Meter Details */}
           <tr>
-            <td style={CELL_BASE}>
+            <td style={{ ...CELL_BASE, wordBreak: 'break-word' }}>
               Water Bill{waterRef ? ` ${waterRef}` : ''}
             </td>
-            <td style={{ ...CELL_BASE, fontWeight: 600 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
               {formatINR(waterAmount)}
             </td>
           </tr>
@@ -141,7 +148,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
           {/* Row 5: Maintenance (Cleaning) */}
           <tr>
             <td style={CELL_BASE}>Maintenance (Cleaning)</td>
-            <td style={{ ...CELL_BASE, fontWeight: 600 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
               {formatINR(cleaningAmount)}
             </td>
           </tr>
@@ -149,7 +156,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
           {/* Row 6: Motor Bill */}
           <tr>
             <td style={CELL_BASE}>Motor Bill</td>
-            <td style={{ ...CELL_BASE, fontWeight: 600 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
               {formatINR(motorBill)}
             </td>
           </tr>
@@ -157,7 +164,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
           {/* Row 7: Others */}
           <tr>
             <td style={CELL_BASE}>Others</td>
-            <td style={{ ...CELL_BASE, fontWeight: 600 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
               {formatINR(othersAmount)}
             </td>
           </tr>
@@ -175,7 +182,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
             </td>
             <td
               style={{
-                ...CELL_BASE,
+                ...AMOUNT_CELL,
                 backgroundColor: '#FFC000',
                 fontWeight: 700,
               }}
@@ -195,13 +202,13 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
             >
               KEB Acc ID: {kebAccId || 'N/A'}
             </td>
-            <td style={CELL_BASE}>{'\u00A0'}</td>
+            <td style={AMOUNT_CELL}>{'\u00A0'}</td>
           </tr>
 
           {/* Row 10: KEB (BESCOM) Bill */}
           <tr>
             <td style={CELL_BASE}>KEB (BESCOM) Bill</td>
-            <td style={{ ...CELL_BASE, fontWeight: 700 }}>
+            <td style={{ ...AMOUNT_CELL, fontWeight: 700 }}>
               {formatINR(ebBillAmount)}
             </td>
           </tr>
@@ -219,7 +226,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
             </td>
             <td
               style={{
-                ...CELL_BASE,
+                ...AMOUNT_CELL,
                 backgroundColor: '#FFC000',
                 fontWeight: 700,
               }}

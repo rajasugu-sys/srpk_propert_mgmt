@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS public.tenants (
   agreed_rent NUMERIC(12, 2) NOT NULL DEFAULT 0,
   deposit_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
   water_charge NUMERIC(10, 2) NOT NULL DEFAULT 45,
+  common_eb_mode TEXT NOT NULL DEFAULT 'shared' CHECK (common_eb_mode IN ('shared', 'fixed', 'exempt')),
+  fixed_common_eb_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   move_out_date DATE,
   deductions JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -212,3 +214,31 @@ CREATE POLICY "Authenticated delete bill screenshots"
   ON storage.objects FOR DELETE
   TO authenticated
   USING (bucket_id = 'bill-screenshots');
+
+-- 11. Storage Bucket: meter-readings
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('meter-readings', 'meter-readings', true)
+ON CONFLICT (id) DO NOTHING;
+
+DROP POLICY IF EXISTS "Public read meter readings" ON storage.objects;
+CREATE POLICY "Public read meter readings"
+  ON storage.objects FOR SELECT
+  USING (bucket_id = 'meter-readings');
+
+DROP POLICY IF EXISTS "Authenticated upload meter readings" ON storage.objects;
+CREATE POLICY "Authenticated upload meter readings"
+  ON storage.objects FOR INSERT
+  TO authenticated
+  WITH CHECK (bucket_id = 'meter-readings');
+
+DROP POLICY IF EXISTS "Authenticated update meter readings" ON storage.objects;
+CREATE POLICY "Authenticated update meter readings"
+  ON storage.objects FOR UPDATE
+  TO authenticated
+  USING (bucket_id = 'meter-readings');
+
+DROP POLICY IF EXISTS "Authenticated delete meter readings" ON storage.objects;
+CREATE POLICY "Authenticated delete meter readings"
+  ON storage.objects FOR DELETE
+  TO authenticated
+  USING (bucket_id = 'meter-readings');

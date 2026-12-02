@@ -2,6 +2,7 @@ import { requireSupabaseClient } from '../lib/supabase';
 import {
   AdditionalChargeItem,
   AppSettings,
+  CommonEbMode,
   DeductionRow,
   EbCollectionMode,
   EstateDataset,
@@ -20,11 +21,13 @@ import {
 import {
   buildDefaultWaterReference,
   calculateLeaseEndDate,
+  calculateUnitBuildingShares,
   formatFloorLabel,
   fromSqlBillingMonth,
   getFloorSortRank,
   getUnitDisplayName,
   isInvoiceLockedStatus,
+  resolveTenantCommonEbMode,
   toSqlBillingMonth,
 } from '../utils/billingEngine';
 import { formatErrorMessage } from '../utils/errorFormat';
@@ -53,6 +56,8 @@ export interface SupabaseTenantRow {
   agreed_rent: number;
   deposit_paid: number;
   water_charge: number;
+  common_eb_mode?: CommonEbMode;
+  fixed_common_eb_amount?: number;
   is_active: boolean;
   move_out_date: string | null;
   deductions: DeductionRow[];
@@ -126,6 +131,8 @@ interface TenantMetaEntry {
   tenure_months?: number;
   lease_type?: LeaseType;
   monthly_maintenance_charge?: number;
+  common_eb_mode?: CommonEbMode;
+  fixed_common_eb_amount?: number;
   initial_water_reading_1?: number;
   initial_water_reading_2?: number;
   agreement_url?: string;
@@ -302,6 +309,20 @@ function isGeneratedColumnError(err: unknown): boolean {
   );
 }
 
+function isMissingColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(obj.code || '').toUpperCase();
+  const text = `${String(obj.message || '')} ${String(obj.details || '')}`.toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    text.includes('schema cache') ||
+    (text.includes('column') &&
+      (text.includes('does not exist') || text.includes('could not find')))
+  );
+}
+
 export function mapPropertyRowToUnitAndHouse(
   row: SupabasePropertyRow,
   existingUnit?: Unit,
@@ -381,6 +402,25 @@ export function mapTenantRow(
     prevTenant?.lease_type === 'Lease' ||
     (toNum(t.agreed_rent, 0) === 0 && toNum(t.deposit_paid, 0) > 250000);
 
+  const resolvedCommonEbMode: CommonEbMode = resolveTenantCommonEbMode({
+    common_eb_mode:
+      t.common_eb_mode ??
+      tenantMeta?.common_eb_mode ??
+      prevTenant?.common_eb_mode,
+  });
+  const resolvedFixedCommonEb =
+    resolvedCommonEbMode === 'fixed'
+      ? Math.max(
+          0,
+          toNum(
+            t.fixed_common_eb_amount ??
+              tenantMeta?.fixed_common_eb_amount ??
+              prevTenant?.fixed_common_eb_amount,
+            0
+          )
+        )
+      : 0;
+
   return {
     id: t.id,
     property_id: houseId,
@@ -400,6 +440,8 @@ export function mapTenantRow(
       tenantMeta?.monthly_maintenance_charge ??
       prevTenant?.monthly_maintenance_charge ??
       0,
+    common_eb_mode: resolvedCommonEbMode,
+    fixed_common_eb_amount: resolvedFixedCommonEb,
     water_charge: toNum(t.water_charge, 45),
     initial_water_reading_1:
       tenantMeta?.initial_water_reading_1 ??
@@ -519,6 +561,10 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     throw new Error('Authentication required: no active Supabase session found.');
   }
 
+  const BASE_TENANT_SELECT =
+    'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount';
+  const EXTENDED_TENANT_SELECT = `${BASE_TENANT_SELECT}, common_eb_mode, fixed_common_eb_amount`;
+
   const [
     propsRes,
     tenantsRes,
@@ -536,9 +582,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       .order('name', { ascending: true }),
     client
       .from('tenants')
-      .select(
-        'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount'
-      )
+      .select(EXTENDED_TENANT_SELECT)
       .order('lease_start_date', { ascending: false }),
     client
       .from('maintenance_bills')
@@ -565,11 +609,23 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       .order('expense_date', { ascending: false }),
   ]);
 
+  let resolvedTenantRows = (tenantsRes.data || null) as SupabaseTenantRow[] | null;
+  let resolvedTenantError = tenantsRes.error;
+
+  if (resolvedTenantError && isMissingColumnError(resolvedTenantError)) {
+    const fallbackTenantsRes = await client
+      .from('tenants')
+      .select(BASE_TENANT_SELECT)
+      .order('lease_start_date', { ascending: false });
+    resolvedTenantRows = (fallbackTenantsRes.data || null) as SupabaseTenantRow[] | null;
+    resolvedTenantError = fallbackTenantsRes.error;
+  }
+
   if (propsRes.error) {
     throw new Error(formatErrorMessage(propsRes.error, 'Failed loading properties.'));
   }
-  if (tenantsRes.error) {
-    throw new Error(formatErrorMessage(tenantsRes.error, 'Failed loading tenants.'));
+  if (resolvedTenantError) {
+    throw new Error(formatErrorMessage(resolvedTenantError, 'Failed loading tenants.'));
   }
   if (maintRes.error) {
     throw new Error(
@@ -621,7 +677,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
   );
 
   const propRows = (propsRes.data || []) as SupabasePropertyRow[];
-  const tenantRows = (tenantsRes.data || []) as SupabaseTenantRow[];
+  const tenantRows = resolvedTenantRows || [];
   const maintRows = (maintRes.data || []) as SupabaseMaintenanceRow[];
   const readingRows = (readingsRes.data || []) as SupabaseUtilityRow[];
   const invoiceRows = (invoicesRes.data || []) as SupabaseInvoiceRow[];
@@ -787,10 +843,19 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     const tenantCleaningFee =
       invMeta?.tenant_cleaning_fee ?? tenantObj?.monthly_maintenance_charge ?? 0;
 
+    const shareCalc = houseMaint
+      ? calculateUnitBuildingShares({
+          houseId,
+          commonEbTotal: houseMaint.common_eb_amount,
+          totalHouseMaintenance: houseMaint.total_house_maintenance,
+          units,
+          tenants,
+          targetUnitId: inv.property_id,
+        })
+      : null;
+
     const computedBldgShare =
-      houseMaint && effectiveDivisor > 0 && isUnitOccupied
-        ? Math.round(houseMaint.total_house_maintenance / effectiveDivisor)
-        : 0;
+      shareCalc && isUnitOccupied ? shareCalc.buildingMaintenanceShare : 0;
     const bldgShare =
       toNum(inv.maintenance_share, 0) > 0
         ? toNum(inv.maintenance_share, 0)
@@ -799,9 +864,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
           : computedBldgShare;
 
     const computedMotorShare =
-      houseMaint && effectiveDivisor > 0 && isUnitOccupied
-        ? Math.round(houseMaint.common_eb_amount / effectiveDivisor)
-        : 0;
+      shareCalc && isUnitOccupied ? shareCalc.motorBillAmount : 0;
     const motorBillAmount =
       invMeta?.motor_bill_amount !== undefined
         ? toNum(invMeta.motor_bill_amount, 0)
@@ -1099,7 +1162,13 @@ export async function upsertTenantToSupabase(
   tenant: TenantRecord
 ): Promise<{ tenant: TenantRecord; unitStatus: 'OCCUPIED' | 'VACANT' }> {
   const client = requireSupabaseClient();
-  const row: SupabaseTenantRow = {
+  const resolvedMode = resolveTenantCommonEbMode(tenant);
+  const resolvedFixedAmount =
+    resolvedMode === 'fixed'
+      ? Math.max(0, Math.round(toNum(tenant.fixed_common_eb_amount, 0)))
+      : 0;
+
+  const baseRow: SupabaseTenantRow = {
     id: tenant.id,
     property_id: tenant.unit_id,
     full_name: tenant.full_name,
@@ -1119,13 +1188,35 @@ export async function upsertTenantToSupabase(
     final_refund_amount: toNum(tenant.final_refundable_amount, 0),
   };
 
-  const { data, error } = await client
+  const extendedRow: SupabaseTenantRow = {
+    ...baseRow,
+    common_eb_mode: resolvedMode,
+    fixed_common_eb_amount: resolvedFixedAmount,
+  };
+
+  const baseSelectCols =
+    'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount';
+  const extendedSelectCols = `${baseSelectCols}, common_eb_mode, fixed_common_eb_amount`;
+
+  const firstRes = await client
     .from('tenants')
-    .upsert(row, { onConflict: 'id' })
-    .select(
-      'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount'
-    )
+    .upsert(extendedRow, { onConflict: 'id' })
+    .select(extendedSelectCols)
     .single();
+
+  let data = (firstRes.data || null) as SupabaseTenantRow | null;
+  let error = firstRes.error;
+
+  if (error && isMissingColumnError(error)) {
+    const fallbackRes = await client
+      .from('tenants')
+      .upsert(baseRow, { onConflict: 'id' })
+      .select(baseSelectCols)
+      .single();
+    data = (fallbackRes.data || null) as SupabaseTenantRow | null;
+    error = fallbackRes.error;
+  }
+
   if (error) {
     throw new Error(formatErrorMessage(error, 'Failed saving tenant in Supabase.'));
   }
@@ -1133,7 +1224,7 @@ export async function upsertTenantToSupabase(
     throw new Error('Supabase did not return the saved tenant record.');
   }
 
-  // Persist tenure, lease_type, cleaning charge & initial readings in settings metadata
+  // Persist tenure, lease_type, cleaning charge, common EB rules & initial readings in settings metadata
   const tenantMetaMap = await readJsonSettingFromSupabase<Record<string, TenantMetaEntry>>(
     SETTINGS_KEY_TENANT_META,
     {}
@@ -1142,6 +1233,8 @@ export async function upsertTenantToSupabase(
     tenure_months: toNum(tenant.tenure_months, 12),
     lease_type: tenant.lease_type,
     monthly_maintenance_charge: toNum(tenant.monthly_maintenance_charge, 0),
+    common_eb_mode: resolvedMode,
+    fixed_common_eb_amount: resolvedFixedAmount,
     initial_water_reading_1: toNum(tenant.initial_water_reading_1, 0),
     initial_water_reading_2: toNum(tenant.initial_water_reading_2, 0),
     agreement_url: tenant.agreement_url || '',
@@ -1240,16 +1333,12 @@ export async function upsertUtilityReadingsToSupabase(
   const client = requireSupabaseClient();
 
   const unitIds = Array.from(new Set(readings.map((r) => r.unit_id)));
-  const sqlMonths = Array.from(
-    new Set(readings.map((r) => toSqlBillingMonth(r.billing_month)))
-  );
 
-  // Preserve existing DB primary keys on upsert by (property_id, billing_month)
+  // Look up existing DB primary keys by (property_id, billing_month) without relying on a unique constraint (avoids Postgres 42P10)
   const { data: existingRows, error: existingErr } = await client
     .from('utility_readings')
     .select('id, property_id, billing_month')
-    .in('property_id', unitIds)
-    .in('billing_month', sqlMonths);
+    .in('property_id', unitIds);
 
   if (existingErr) {
     throw new Error(
@@ -1267,21 +1356,25 @@ export async function upsertUtilityReadingsToSupabase(
     }
   );
 
-  // Build upsert payload STRICTLY omitting generated column `water_net_units`
-  const buildRows = (includeCalculatedAmount: boolean): SupabaseUtilityWritePayload[] =>
-    readings.map((r) => {
-      const activeTenant = tenants.find(
-        (t) => t.unit_id === r.unit_id && t.is_active
-      );
-      const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
-      const netUnits =
-        Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
-        Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
-      const calculatedWater = Math.round(netUnits * rate);
-      const existingId = existingIdMap.get(`${r.unit_id}::${r.billing_month}`);
+  const selectCols =
+    'id, tenant_id, property_id, billing_month, eb_prev_reading, eb_curr_reading, eb_bill_amount, eb_screenshot_url, water_prev_reading, water_curr_reading, water_net_units, water_calculated_amount, water_screenshot_url';
 
-      const base: SupabaseUtilityWritePayload = {
-        id: existingId || r.id,
+  const savedRows: SupabaseUtilityRow[] = [];
+
+  for (const r of readings) {
+    const activeTenant = tenants.find(
+      (t) => t.unit_id === r.unit_id && t.is_active
+    );
+    const rate = activeTenant?.water_charge ?? r.water_rate ?? 45;
+    const netUnits =
+      Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
+      Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
+    const calculatedWater = Math.round(netUnits * rate);
+    const existingId = existingIdMap.get(`${r.unit_id}::${r.billing_month}`);
+
+    // Build write payload STRICTLY omitting generated column `water_net_units`
+    const buildCommonFields = (includeCalculatedAmount: boolean) => {
+      const fields: Omit<SupabaseUtilityWritePayload, 'id'> = {
         tenant_id: r.tenant_id || activeTenant?.id || null,
         property_id: r.unit_id,
         billing_month: toSqlBillingMonth(r.billing_month),
@@ -1294,34 +1387,59 @@ export async function upsertUtilityReadingsToSupabase(
         water_screenshot_url: r.water_screenshot_url || '',
       };
       if (includeCalculatedAmount) {
-        base.water_calculated_amount = calculatedWater;
+        fields.water_calculated_amount = calculatedWater;
       }
-      return base;
-    });
+      return fields;
+    };
 
-  const selectCols =
-    'id, tenant_id, property_id, billing_month, eb_prev_reading, eb_curr_reading, eb_bill_amount, eb_screenshot_url, water_prev_reading, water_curr_reading, water_net_units, water_calculated_amount, water_screenshot_url';
+    let res;
+    if (existingId) {
+      res = await client
+        .from('utility_readings')
+        .update(buildCommonFields(true))
+        .eq('id', existingId)
+        .select(selectCols)
+        .single();
 
-  let res = await client
-    .from('utility_readings')
-    .upsert(buildRows(true), { onConflict: 'property_id,billing_month' })
-    .select(selectCols);
+      if (res.error && isGeneratedColumnError(res.error)) {
+        res = await client
+          .from('utility_readings')
+          .update(buildCommonFields(false))
+          .eq('id', existingId)
+          .select(selectCols)
+          .single();
+      }
+    } else {
+      res = await client
+        .from('utility_readings')
+        .insert({ id: r.id, ...buildCommonFields(true) })
+        .select(selectCols)
+        .single();
 
-  // If `water_calculated_amount` is also a GENERATED ALWAYS column (Postgres 428C9), retry with raw input columns only
-  if (res.error && isGeneratedColumnError(res.error)) {
-    res = await client
-      .from('utility_readings')
-      .upsert(buildRows(false), { onConflict: 'property_id,billing_month' })
-      .select(selectCols);
-  }
+      if (res.error && isGeneratedColumnError(res.error)) {
+        res = await client
+          .from('utility_readings')
+          .insert({ id: r.id, ...buildCommonFields(false) })
+          .select(selectCols)
+          .single();
+      }
+    }
 
-  if (res.error) {
-    throw new Error(
-      formatErrorMessage(res.error, 'Failed saving utility readings in Supabase.')
+    if (res.error) {
+      throw new Error(
+        formatErrorMessage(res.error, 'Failed saving utility readings in Supabase.')
+      );
+    }
+    if (!res.data) {
+      throw new Error('Supabase did not return saved utility readings.');
+    }
+
+    const rowData = res.data as SupabaseUtilityRow;
+    existingIdMap.set(
+      `${rowData.property_id}::${fromSqlBillingMonth(rowData.billing_month)}`,
+      rowData.id
     );
-  }
-  if (!res.data) {
-    throw new Error('Supabase did not return saved utility readings.');
+    savedRows.push(rowData);
   }
 
   // Persist dual water meter & rate metadata in settings
@@ -1345,7 +1463,7 @@ export async function upsertUtilityReadingsToSupabase(
   });
   await writeJsonSettingToSupabase(SETTINGS_KEY_UTILITY_META, utilityMetaMap);
 
-  return (res.data as SupabaseUtilityRow[]).map((row) => {
+  return savedRows.map((row) => {
     const monthStr = fromSqlBillingMonth(row.billing_month);
     const prev = readings.find(
       (r) => r.unit_id === row.property_id && r.billing_month === monthStr

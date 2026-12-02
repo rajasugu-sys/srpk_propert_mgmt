@@ -87,6 +87,7 @@ import {
 } from './types/estate';
 import {
   buildDefaultWaterReference,
+  calculateUnitBuildingShares,
   formatBillingMonthLabel,
   getCurrentCycleMonthKey,
   getUnitDisplayName,
@@ -155,10 +156,18 @@ function recalculateOpenInvoices(
       ? unit.status === 'OCCUPIED'
       : Boolean(tenant?.is_active);
     const bldgTotal = houseMaint?.total_house_maintenance ?? 0;
+    const shareCalc = houseMaint
+      ? calculateUnitBuildingShares({
+          houseId: inv.property_id,
+          commonEbTotal: houseMaint.common_eb_amount,
+          totalHouseMaintenance: bldgTotal,
+          units: state.units,
+          tenants: state.tenants,
+          targetUnitId: inv.unit_id,
+        })
+      : null;
     const bldgShare =
-      houseMaint && occupiedCount > 0 && isUnitOccupied
-        ? Math.round(bldgTotal / occupiedCount)
-        : 0;
+      shareCalc && isUnitOccupied ? shareCalc.buildingMaintenanceShare : 0;
     const bldgItems = houseMaint
       ? [
           {
@@ -224,9 +233,7 @@ function recalculateOpenInvoices(
     const balanceDue = Math.max(0, totalPayableToOwner - cappedPaid);
 
     const motorFromMaint =
-      houseMaint && occupiedCount > 0 && isUnitOccupied
-        ? Math.round(houseMaint.common_eb_amount / occupiedCount)
-        : 0;
+      shareCalc && isUnitOccupied ? shareCalc.motorBillAmount : 0;
     const othersFromMaint = Math.max(0, bldgShare - motorFromMaint) + carriedForward;
 
     const rebuiltWaterRef = buildDefaultWaterReference({
@@ -1889,6 +1896,7 @@ function AppContent() {
           <MaintenanceView
             properties={dataset.properties}
             units={dataset.units}
+            tenants={dataset.tenants}
             houseMaintenanceBills={dataset.houseMaintenanceBills}
             billingMonth={billingMonth}
             initialPropertyId={maintPropertyId}

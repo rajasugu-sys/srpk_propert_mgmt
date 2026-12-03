@@ -58,6 +58,14 @@ export function formatFullMonthOnlyYearHeading(yyyyMm: string): string {
   return `${fullMonth} ${y}`;
 }
 
+export function formatInvoiceExportFileName(yyyyMm: string): string {
+  const [y, m] = String(yyyyMm || '').split('-').map(Number);
+  if (!y || !m || m < 1 || m > 12) return 'SRKP-Invoices.pdf';
+  const date = new Date(y, m - 1, 1);
+  const shortMonth = date.toLocaleDateString('en-US', { month: 'short' });
+  return `SRKP-Invoices-${shortMonth}-${y}.pdf`;
+}
+
 export function formatInvoicePaidDate(paidAt: string | null | undefined): string {
   if (!paidAt || !String(paidAt).trim()) return '';
   const raw = String(paidAt).trim();
@@ -436,12 +444,24 @@ export function calculateUnitBuildingShares(params: {
 }
 
 
-export function getFloorSortRank(floor: string): number {
-  const f = floor.toLowerCase();
-  if (f.includes('ground') || f === 'gf' || f === '0') return 0;
+export function getFloorOrder(floorStr: string | null | undefined): number {
+  const f = String(floorStr || '').trim().toLowerCase();
+  if (!f) return 999;
+  if (
+    f.includes('ground') ||
+    f === 'g' ||
+    f === 'gf' ||
+    /^0+(st|nd|rd|th)?(\s+floor)?$/.test(f)
+  ) {
+    return 0;
+  }
   const match = f.match(/(\d+)/);
   if (match) return Number(match[1]);
-  return 99;
+  return 999;
+}
+
+export function getFloorSortRank(floor: string): number {
+  return getFloorOrder(floor);
 }
 
 export function formatFloorLabel(index: number): string {

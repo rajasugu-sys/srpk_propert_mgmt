@@ -10,10 +10,12 @@ import {
   Check,
   Download,
   FileText,
+  LayoutGrid,
   LogOut,
   MessageSquare,
   Pencil,
   Search,
+  Table2,
   Trash2,
   Upload,
   UserPlus,
@@ -134,6 +136,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 }) => {
   const { isDesktopLayout } = useLayoutMode();
   const [tab, setTab] = useState<'active' | 'inactive'>('active');
+  const [mobileViewMode, setMobileViewMode] = useState<'card' | 'table'>('card');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortKey, setSortKey] = useState<TenantSortKey>('unit');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
@@ -907,6 +910,39 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                   </option>
                 ))}
               </select>
+
+              <div
+                className="inline-flex rounded-xl bg-gray-200/80 p-0.5 shrink-0"
+                role="group"
+                aria-label="Tenants display view"
+              >
+                <button
+                  type="button"
+                  onClick={() => setMobileViewMode('card')}
+                  aria-pressed={mobileViewMode === 'card'}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+                    mobileViewMode === 'card'
+                      ? 'bg-white text-[#3E8E41] shadow-2xs'
+                      : 'text-gray-600 hover:text-[#0f172a]'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>Card</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileViewMode('table')}
+                  aria-pressed={mobileViewMode === 'table'}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+                    mobileViewMode === 'table'
+                      ? 'bg-white text-[#3E8E41] shadow-2xs'
+                      : 'text-gray-600 hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Table</span>
+                </button>
+              </div>
             </div>
 
             <div className="relative">
@@ -922,37 +958,62 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
           </div>
         )}
 
-        {/* Tenants List: Full-Width Sortable Desktop Data Table vs Mobile Cards */}
+        {/* Tenants List: Full-Width Sortable Data Table vs Mobile Cards */}
         {visibleTenants.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
             No {tab === 'active' ? 'active' : 'settled'} tenant records found.
           </div>
-        ) : isDesktopLayout ? (
+        ) : isDesktopLayout || mobileViewMode === 'table' ? (
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
+              <table
+                className={`w-full border-separate border-spacing-0 text-left text-xs ${
+                  isDesktopLayout ? 'min-w-[820px] md:min-w-[1060px]' : 'min-w-[820px]'
+                }`}
+              >
                 <thead>
                   <tr className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600 [&_th]:border-b [&_th]:border-slate-200">
-                    <th className="sticky left-0 z-30 bg-slate-50 w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-3 px-4 whitespace-nowrap">
+                    {/* Compact Combined Sticky Header (Mobile View or < md) */}
+                    <th
+                      className={`sticky left-0 z-30 bg-slate-50 w-[140px] min-w-[140px] max-w-[140px] py-3 px-2.5 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)] ${
+                        isDesktopLayout ? 'md:hidden' : ''
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort('name')}
                         className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
                       >
-                        <span>Tenant</span>
+                        <span>Tenant / Unit</span>
                         {renderSortIcon('name')}
                       </button>
                     </th>
-                    <th className="sticky left-[145px] sm:left-[210px] z-30 bg-slate-50 w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-3 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
-                      <button
-                        type="button"
-                        onClick={() => toggleSort('unit')}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
-                      >
-                        <span>House &amp; Unit</span>
-                        {renderSortIcon('unit')}
-                      </button>
-                    </th>
+
+                    {/* Desktop Separate Sticky Headers (md: and up) */}
+                    {isDesktopLayout && (
+                      <>
+                        <th className="hidden md:table-cell sticky left-0 z-30 bg-slate-50 w-[210px] min-w-[210px] max-w-[210px] py-3 px-4 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => toggleSort('name')}
+                            className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                          >
+                            <span>Tenant</span>
+                            {renderSortIcon('name')}
+                          </button>
+                        </th>
+                        <th className="hidden md:table-cell sticky left-[210px] z-30 bg-slate-50 w-[220px] min-w-[220px] max-w-[220px] py-3 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                          <button
+                            type="button"
+                            onClick={() => toggleSort('unit')}
+                            className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                          >
+                            <span>House &amp; Unit</span>
+                            {renderSortIcon('unit')}
+                          </button>
+                        </th>
+                      </>
+                    )}
                     <th className="py-3 px-3 whitespace-nowrap bg-slate-50">Contact</th>
                     <th className="py-3 px-3 whitespace-nowrap bg-slate-50">
                       <button
@@ -1048,36 +1109,58 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         key={tenant.id}
                         className="group hover:bg-slate-50 transition-colors align-middle"
                       >
-                        <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-3 px-4">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-[#3E8E41] font-bold text-[11px]">
-                              {getInitials(tenant.full_name)}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="font-bold text-slate-900 truncate">
-                                {tenant.full_name}
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400 truncate">
-                                {tenant.id}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="sticky left-[145px] sm:left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-3 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                        {/* Compact Combined Sticky Cell (Mobile View or < md) */}
+                        <td
+                          className={`sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[140px] min-w-[140px] max-w-[140px] py-3 px-2.5 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)] ${
+                            isDesktopLayout ? 'md:hidden' : ''
+                          }`}
+                        >
                           <div className="min-w-0">
-                            <div className="font-semibold text-slate-900 truncate">
-                              {property?.property_name || tenant.property_id}
+                            <div className="font-bold text-slate-900 truncate">
+                              {tenant.full_name}
                             </div>
-                            <div className="text-[11px] text-slate-500 truncate">
-                              {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
+                            <div className="text-[10px] text-slate-500 font-medium truncate">
+                              {property?.property_name || tenant.property_id} ·{' '}
+                              {unit ? `${unit.floor} / ${unit.unit_name}` : tenant.unit_id}
                             </div>
-                            {unit && (
-                              <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
-                                {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
-                              </div>
-                            )}
                           </div>
                         </td>
+
+                        {/* Desktop Separate Sticky Cells (md: and up) */}
+                        {isDesktopLayout && (
+                          <>
+                            <td className="hidden md:table-cell sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[210px] min-w-[210px] max-w-[210px] py-3 px-4">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-[#3E8E41] font-bold text-[11px]">
+                                  {getInitials(tenant.full_name)}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="font-bold text-slate-900 truncate">
+                                    {tenant.full_name}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-400 truncate">
+                                    {tenant.id}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="hidden md:table-cell sticky left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[220px] min-w-[220px] max-w-[220px] py-3 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                              <div className="min-w-0">
+                                <div className="font-semibold text-slate-900 truncate">
+                                  {property?.property_name || tenant.property_id}
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate">
+                                  {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
+                                </div>
+                                {unit && (
+                                  <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+                                    {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          </>
+                        )}
                         <td className="py-3 px-3 whitespace-nowrap">
                           <div className="font-mono text-slate-900">
                             {tenant.whatsapp_phone}

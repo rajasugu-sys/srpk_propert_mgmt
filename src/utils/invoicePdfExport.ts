@@ -1,9 +1,10 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { InvoiceRecord, Unit } from '../types/estate';
+import type { InvoiceRecord, PropertyHouse, Unit } from '../types/estate';
 import {
   formatBillingMonthLabel,
   formatUnitEbDisplay,
+  getFloorOrder,
   getInvoiceBreakdown,
 } from './billingEngine';
 
@@ -17,17 +18,37 @@ function formatPdfINR(amount: number): string {
 export interface ExportInvoicesPdfOptions {
   invoices: InvoiceRecord[];
   units?: Unit[];
+  properties?: PropertyHouse[];
+  isAllHouses?: boolean;
   filterSummary: string;
   reportTitle?: string;
   fileName?: string;
 }
 
+type PdfRowCell =
+  | string
+  | {
+      content: string;
+      colSpan?: number;
+      styles?: Record<string, unknown>;
+    };
+
+function sortInvoicesByFloorAsc(a: InvoiceRecord, b: InvoiceRecord): number {
+  const floorDiff = getFloorOrder(a.floor) - getFloorOrder(b.floor);
+  if (floorDiff !== 0) return floorDiff;
+  const unitDiff = (a.unit_name || '').localeCompare(b.unit_name || '');
+  if (unitDiff !== 0) return unitDiff;
+  return (a.tenant_name || '').localeCompare(b.tenant_name || '');
+}
+
 export function exportInvoicesSummaryPdf({
   invoices,
   units = [],
+  properties = [],
+  isAllHouses,
   filterSummary,
   reportTitle = 'SRKP Rental Management — Invoice Summary Report',
-  fileName = 'SRKP-Rental-Tool-Invoices.pdf',
+  fileName = 'SRKP-Invoices.pdf',
 }: ExportInvoicesPdfOptions): void {
   const doc = new jsPDF({
     orientation: 'landscape',
@@ -77,8 +98,11 @@ export function exportInvoicesSummaryPdf({
   let sumCollected = 0;
 
   const unitById = new Map(units.map((u) => [u.unit_id, u]));
+  const propertyOrderMap = new Map(
+    properties.map((p, idx) => [p.property_id, idx])
+  );
 
-  const rows = invoices.map((inv) => {
+  const buildInvoiceBodyRow = (inv: InvoiceRecord): PdfRowCell[] => {
     const b = getInvoiceBreakdown(inv);
     sumRent += b.rent;
     sumWater += b.water;
@@ -91,7 +115,10 @@ export function exportInvoicesSummaryPdf({
 
     const matchedUnit = unitById.get(inv.unit_id);
     const ebDisplay = matchedUnit
-      ? formatUnitEbDisplay(matchedUnit.eb_rr_number, matchedUnit.eb_account_number)
+      ? formatUnitEbDisplay(
+          matchedUnit.eb_rr_number,
+          matchedUnit.eb_account_number
+        )
       : (inv.keb_account_id || '').trim() || 'N/A';
 
     const hasDistinctUnitName =
@@ -121,7 +148,117 @@ export function exportInvoicesSummaryPdf({
       inv.payment_status,
       b.paidDateLabel || '-',
     ];
-  });
+  };
+
+  const distinctPropIds = new Set(invoices.map((inv) => inv.property_id));
+  const shouldGroupByHouse = isAllHouses ?? distinctPropIds.size > 1;
+  const rows: PdfRowCell[][] = [];
+
+  if (shouldGroupByHouse) {
+    const groupedMap = new Map<
+      string,
+      { houseName: string; items: InvoiceRecord[] }
+    >();
+    invoices.forEach((inv) => {
+      const existingGroup = groupedMap.get(inv.property_id);
+      if (existingGroup) {
+        existingGroup.items.push(inv);
+      } else {
+        const matchedProp = properties.find(
+          (p) => p.property_id === inv.property_id
+        );
+        groupedMap.set(inv.property_id, {
+          houseName:
+            matchedProp?.property_name || inv.property_name || inv.property_id,
+          items: [inv],
+        });
+      }
+    });
+
+    const sortedGroups = Array.from(groupedMap.entries()).sort(
+      ([idA, groupA], [idB, groupB]) => {
+        const idxA = propertyOrderMap.get(idA);
+        const idxB = propertyOrderMap.get(idB);
+        if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+        if (idxA !== undefined) return -1;
+        if (idxB !== undefined) return 1;
+        return groupA.houseName.localeCompare(groupB.houseName);
+      }
+    );
+
+    sortedGroups.forEach(([, group]) => {
+      const sortedHouseInvoices = [...group.items].sort(sortInvoicesByFloorAsc);
+
+      // House Section Header Row
+      rows.push([
+        {
+          content: `${group.houseName}  (${sortedHouseInvoices.length} ${
+            sortedHouseInvoices.length === 1 ? 'Unit' : 'Units'
+          })`,
+          colSpan: 11,
+          styles: {
+            fillColor: [220, 252, 231],
+            textColor: [20, 83, 45],
+            fontStyle: 'bold',
+            fontSize: 8.5,
+            halign: 'left',
+          },
+        },
+      ]);
+
+      let hRent = 0;
+      let hWater = 0;
+      let hMaint = 0;
+      let hMotor = 0;
+      let hOthers = 0;
+      let hTotal = 0;
+      let hEb = 0;
+
+      sortedHouseInvoices.forEach((inv) => {
+        const b = getInvoiceBreakdown(inv);
+        hRent += b.rent;
+        hWater += b.water;
+        hMaint += b.cleaning;
+        hMotor += b.motor;
+        hOthers += b.others;
+        hTotal += b.totalAmount;
+        hEb += b.eb;
+        rows.push(buildInvoiceBodyRow(inv));
+      });
+
+      // House Subtotal Row
+      const subStyles = {
+        fillColor: [241, 245, 249],
+        textColor: [15, 23, 42],
+        fontStyle: 'bold',
+        fontSize: 8,
+      };
+      rows.push([
+        {
+          content: `Subtotal — ${group.houseName}`,
+          styles: { ...subStyles, halign: 'left' },
+        },
+        { content: '', styles: subStyles },
+        { content: formatPdfINR(hRent), styles: { ...subStyles, halign: 'right' } },
+        { content: formatPdfINR(hWater), styles: { ...subStyles, halign: 'right' } },
+        { content: formatPdfINR(hMaint), styles: { ...subStyles, halign: 'right' } },
+        { content: formatPdfINR(hMotor), styles: { ...subStyles, halign: 'right' } },
+        { content: formatPdfINR(hOthers), styles: { ...subStyles, halign: 'right' } },
+        {
+          content: formatPdfINR(hTotal),
+          styles: { ...subStyles, textColor: [22, 101, 52], halign: 'right' },
+        },
+        { content: formatPdfINR(hEb), styles: { ...subStyles, halign: 'right' } },
+        { content: '', styles: subStyles },
+        { content: '', styles: subStyles },
+      ]);
+    });
+  } else {
+    const sortedInvoices = [...invoices].sort(sortInvoicesByFloorAsc);
+    sortedInvoices.forEach((inv) => {
+      rows.push(buildInvoiceBodyRow(inv));
+    });
+  }
 
   // Summary KPI line right above table
   doc.setFont('helvetica', 'normal');
@@ -209,8 +346,12 @@ export function exportInvoicesSummaryPdf({
       10: { cellWidth: 64, halign: 'left' },
     },
     didParseCell: (data) => {
-      // Align numeric head & foot headers right to match body cells
-      if (data.column.index >= 2 && data.column.index <= 8) {
+      // Align numeric head, body, & foot columns right while preserving colSpan section headers
+      if (
+        data.cell.colSpan === 1 &&
+        data.column.index >= 2 &&
+        data.column.index <= 8
+      ) {
         data.cell.styles.halign = 'right';
       }
     },

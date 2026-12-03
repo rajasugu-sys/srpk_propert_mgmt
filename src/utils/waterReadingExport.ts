@@ -13,6 +13,7 @@ export interface WaterReadingRegisterMeterRow {
 export interface WaterReadingRegisterGroup {
   unitHeader: string;
   isGeneral?: boolean;
+  isHouseHeader?: boolean;
   meters: WaterReadingRegisterMeterRow[];
 }
 
@@ -61,7 +62,7 @@ export async function renderWaterReadingSheetPngBlob(
 
   type RowSpec =
     | {
-        kind: 'banner' | 'subheader';
+        kind: 'banner' | 'househeader' | 'subheader';
         text: string;
         bg: string;
         fontSize: number;
@@ -99,6 +100,17 @@ export async function renderWaterReadingSheetPngBlob(
   ];
 
   payload.groups.forEach((group) => {
+    if (group.isHouseHeader) {
+      rows.push({
+        kind: 'househeader',
+        text: group.unitHeader,
+        bg: '#DCFCE7',
+        fontSize: 13,
+        height: 32,
+      });
+      return;
+    }
+
     rows.push({
       kind: 'subheader',
       text: group.unitHeader,
@@ -156,7 +168,7 @@ export async function renderWaterReadingSheetPngBlob(
       ctx.lineWidth = 1;
       ctx.strokeRect(x0, y, width, row.height);
 
-      ctx.fillStyle = '#0F172A';
+      ctx.fillStyle = row.kind === 'househeader' ? '#14532D' : '#0F172A';
       ctx.font = `700 ${row.fontSize}px Arial, Helvetica, sans-serif`;
       ctx.textBaseline = 'middle';
       if (row.kind === 'banner') {
@@ -232,6 +244,23 @@ export function exportWaterReadingSheetPdf(payload: WaterReadingExportPayload): 
   > = [];
 
   payload.groups.forEach((group) => {
+    if (group.isHouseHeader) {
+      bodyRows.push([
+        {
+          content: group.unitHeader,
+          colSpan: 4,
+          styles: {
+            fillColor: [220, 252, 231],
+            textColor: [20, 83, 45],
+            fontStyle: 'bold',
+            halign: 'left',
+            fontSize: 9.5,
+          },
+        },
+      ]);
+      return;
+    }
+
     bodyRows.push([
       {
         content: group.unitHeader,

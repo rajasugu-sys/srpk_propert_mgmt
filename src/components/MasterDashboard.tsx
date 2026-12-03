@@ -39,6 +39,7 @@ import {
   formatBillingMonthLabel,
   formatCompactINR,
   formatINR,
+  formatInvoiceExportFileName,
   formatTenureReminderWhatsApp,
   formatUnitEbDisplay,
   getFloorSortRank,
@@ -368,10 +369,12 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     exportInvoicesSummaryPdf({
       invoices: matchingInvoices,
       units,
+      properties,
+      isAllHouses: selectedPropertyId === 'ALL',
       filterSummary: `Month: ${formatBillingMonthLabel(
         billingMonth
       )}  |  House: ${houseLabel}`,
-      fileName: `SRKP-Invoices-${billingMonth}.pdf`,
+      fileName: formatInvoiceExportFileName(billingMonth),
     });
   };
 

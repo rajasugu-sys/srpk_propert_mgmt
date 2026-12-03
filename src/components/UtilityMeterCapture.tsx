@@ -28,7 +28,7 @@ import {
   formatFullMonthOnlyYearHeading,
   formatINR,
   formatUnitEbDisplay,
-  getFloorSortRank,
+  getFloorOrder,
   getRecentBillingMonthOptions,
   getUnitDisplayName,
   getUnitOriginalName,
@@ -331,22 +331,24 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       selectedPropertyId === 'ALL'
         ? units
         : units.filter((u) => u.property_id === selectedPropertyId);
+    const propOrder = new Map(properties.map((p, idx) => [p.property_id, idx]));
     return [...base].sort((a, b) => {
       if (a.property_id !== b.property_id) {
+        const idxA = propOrder.get(a.property_id) ?? 999;
+        const idxB = propOrder.get(b.property_id) ?? 999;
+        if (idxA !== idxB) return idxA - idxB;
         return a.property_id.localeCompare(b.property_id);
       }
-      const rankDiff = getFloorSortRank(a.floor) - getFloorSortRank(b.floor);
+      const rankDiff = getFloorOrder(a.floor) - getFloorOrder(b.floor);
       if (rankDiff !== 0) return rankDiff;
       return a.unit_name.localeCompare(b.unit_name);
     });
-  }, [units, selectedPropertyId]);
+  }, [units, properties, selectedPropertyId]);
 
   const availableFloors = useMemo(() => {
     const set = new Set<string>();
     propertyUnits.forEach((u) => set.add(u.floor));
-    return Array.from(set).sort(
-      (a, b) => getFloorSortRank(a) - getFloorSortRank(b)
-    );
+    return Array.from(set).sort((a, b) => getFloorOrder(a) - getFloorOrder(b));
   }, [propertyUnits]);
 
   const filteredUnits = useMemo(
@@ -1618,11 +1620,12 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         : selectedHouseObj
           ? [selectedHouseObj]
           : [];
-    const items: Array<{ key: string; label: string; rr: string }> = [];
+    const items: Array<{ key: string; propertyId: string; label: string; rr: string }> = [];
     targetHouses.forEach((h) => {
       if (h.water_rr_number && h.water_rr_number.trim()) {
         items.push({
           key: `${h.property_id}:gen1`,
+          propertyId: h.property_id,
           label: `${h.property_name} — General Water Meter`,
           rr: h.water_rr_number.trim(),
         });
@@ -1630,6 +1633,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       if (h.water_rr_number2 && h.water_rr_number2.trim()) {
         items.push({
           key: `${h.property_id}:gen2`,
+          propertyId: h.property_id,
           label: `${h.property_name} — General Water Meter #2`,
           rr: h.water_rr_number2.trim(),
         });
@@ -1643,7 +1647,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     let totalAmount = 0;
     const groups: WaterReadingRegisterGroup[] = [];
 
-    filteredUnits.forEach((unit) => {
+    const appendUnitGroup = (unit: Unit) => {
       const prop = properties.find((p) => p.property_id === unit.property_id);
       const draft =
         drafts[unit.unit_id] ||
@@ -1709,9 +1713,14 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         unitHeader: `${tenantOrVacant} (${unitDetails})`,
         meters,
       });
-    });
+    };
 
-    exportGeneralMeterConfigs.forEach((gm) => {
+    const appendGeneralMeterGroup = (gm: {
+      key: string;
+      propertyId: string;
+      label: string;
+      rr: string;
+    }) => {
       const gmDraft = generalMeterDrafts[gm.key];
       const hasValues =
         gmDraft &&
@@ -1743,7 +1752,43 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           },
         ],
       });
-    });
+    };
+
+    const sortUnitsAsc = (list: Unit[]) =>
+      [...list].sort((a, b) => {
+        const floorDiff = getFloorOrder(a.floor) - getFloorOrder(b.floor);
+        if (floorDiff !== 0) return floorDiff;
+        return a.unit_name.localeCompare(b.unit_name);
+      });
+
+    if (selectedPropertyId === 'ALL') {
+      const propIds = new Set<string>([
+        ...properties.map((p) => p.property_id),
+        ...filteredUnits.map((u) => u.property_id),
+      ]);
+      propIds.forEach((propId) => {
+        const houseUnits = sortUnitsAsc(
+          filteredUnits.filter((u) => u.property_id === propId)
+        );
+        const houseGeneral = exportGeneralMeterConfigs.filter(
+          (gm) => gm.propertyId === propId
+        );
+        if (houseUnits.length === 0 && houseGeneral.length === 0) return;
+
+        const propObj = properties.find((p) => p.property_id === propId);
+        groups.push({
+          unitHeader: propObj?.property_name || propId,
+          isHouseHeader: true,
+          meters: [],
+        });
+
+        houseUnits.forEach(appendUnitGroup);
+        houseGeneral.forEach(appendGeneralMeterGroup);
+      });
+    } else {
+      sortUnitsAsc(filteredUnits).forEach(appendUnitGroup);
+      exportGeneralMeterConfigs.forEach(appendGeneralMeterGroup);
+    }
 
     return {
       billingMonth,
@@ -3270,21 +3315,34 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {waterExportPayload.groups.map((grp, gIdx) => (
-                    <React.Fragment key={`${grp.unitHeader}-${gIdx}`}>
+                  {waterExportPayload.groups.map((grp, gIdx) =>
+                    grp.isHouseHeader ? (
                       <tr
-                        className={`border-b border-slate-700 ${
-                          grp.isGeneral ? 'bg-[#FDE047]' : 'bg-[#FEF08A]'
-                        }`}
+                        key={`house-${grp.unitHeader}-${gIdx}`}
+                        className="border-b border-slate-800 bg-[#DCFCE7]"
                       >
                         <td
                           colSpan={4}
-                          className="py-1.5 px-3 text-left font-extrabold text-[#0f172a]"
+                          className="py-2 px-3 text-left font-extrabold text-[#14532D] uppercase tracking-wide"
                         >
                           {grp.unitHeader}
                         </td>
                       </tr>
-                      {grp.meters.map((m, mIdx) => (
+                    ) : (
+                      <React.Fragment key={`${grp.unitHeader}-${gIdx}`}>
+                        <tr
+                          className={`border-b border-slate-700 ${
+                            grp.isGeneral ? 'bg-[#FDE047]' : 'bg-[#FEF08A]'
+                          }`}
+                        >
+                          <td
+                            colSpan={4}
+                            className="py-1.5 px-3 text-left font-extrabold text-[#0f172a]"
+                          >
+                            {grp.unitHeader}
+                          </td>
+                        </tr>
+                        {grp.meters.map((m, mIdx) => (
                         <tr
                           key={`${grp.unitHeader}-${m.meterSlNo}-${mIdx}`}
                           className="bg-white border-b border-slate-300"

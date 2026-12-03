@@ -40,6 +40,7 @@ import {
   formatBillingMonthLabel,
   formatFullMonthYearLabel,
   formatINR,
+  formatInvoiceExportFileName,
   formatUnitEbDisplay,
   getInvoiceBreakdown,
   getRecentBillingMonthOptions,
@@ -1428,8 +1429,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   exportInvoicesSummaryPdf({
                     invoices: filteredInvoices,
                     units,
+                    properties,
+                    isAllHouses: selectedPropertyId === 'ALL',
                     filterSummary: summaryParts.join('  |  '),
-                    fileName: `SRKP-Invoices-${billingMonth}.pdf`,
+                    fileName: formatInvoiceExportFileName(billingMonth),
                   });
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer min-h-[34px]"
@@ -1448,9 +1451,37 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           ) : activeDisplayMode === 'table' ? (
             <div className="rounded-2xl border border-gray-200 bg-white shadow-xs overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1260px] border-separate border-spacing-0 text-left text-xs">
+                <table
+                  className={`w-full border-separate border-spacing-0 text-left text-xs ${
+                    isDesktopLayout ? 'min-w-[960px] md:min-w-[1260px]' : 'min-w-[960px]'
+                  }`}
+                >
                   <thead>
                     <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
+                      {/* Compact Combined Sticky Column (Mobile View or < md) */}
+                      <th
+                        className={`sticky left-0 z-30 bg-[#3E8E41] w-[140px] min-w-[140px] max-w-[140px] py-2.5 px-2.5 whitespace-nowrap border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)] text-left ${
+                          isDesktopLayout ? 'md:hidden' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSort('tenant')}
+                          className="inline-flex items-center gap-1 hover:text-emerald-100 cursor-pointer"
+                        >
+                          <span>Tenant / Unit</span>
+                          {sortKey === 'tenant' ? (
+                            sortDir === 'asc' ? (
+                              <ArrowUp className="w-3 h-3 shrink-0 text-[#FACC15]" />
+                            ) : (
+                              <ArrowDown className="w-3 h-3 shrink-0 text-[#FACC15]" />
+                            )
+                          ) : (
+                            <ArrowUpDown className="w-3 h-3 shrink-0 text-white/60" />
+                          )}
+                        </button>
+                      </th>
+
                       {(
                         [
                           { key: 'tenant', label: 'Tenant', align: 'left' },
@@ -1466,6 +1497,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           { key: 'status', label: 'Paid Date / Status', align: 'left' },
                         ] as Array<{ key: InvoiceSortKey; label: string; align: 'left' | 'right' }>
                       ).map((col) => {
+                        if (!isDesktopLayout && (col.key === 'tenant' || col.key === 'unit')) {
+                          return null;
+                        }
                         const isActiveSort = sortKey === col.key;
                         const SortIcon = isActiveSort
                           ? sortDir === 'asc'
@@ -1474,9 +1508,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           : ArrowUpDown;
                         const stickyHeaderClasses =
                           col.key === 'tenant'
-                            ? 'sticky left-0 z-30 bg-[#3E8E41] w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px]'
+                            ? 'hidden md:table-cell sticky left-0 z-30 bg-[#3E8E41] w-[210px] min-w-[210px] max-w-[210px]'
                             : col.key === 'unit'
-                              ? 'sticky left-[145px] sm:left-[210px] z-30 bg-[#3E8E41] w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)]'
+                              ? 'hidden md:table-cell sticky left-[210px] z-30 bg-[#3E8E41] w-[220px] min-w-[220px] max-w-[220px] border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)]'
                               : 'bg-[#3E8E41]';
                         return (
                           <th
@@ -1513,27 +1547,48 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           key={inv.id}
                           className="group hover:bg-slate-50 transition-colors align-middle"
                         >
-                          <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-2.5 px-3">
+                          {/* Compact Combined Sticky Cell (Mobile View or < md) */}
+                          <td
+                            className={`sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[140px] min-w-[140px] max-w-[140px] py-2.5 px-2.5 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)] ${
+                              isDesktopLayout ? 'md:hidden' : ''
+                            }`}
+                          >
                             <div className="min-w-0">
                               <div className="font-bold text-[#0f172a] truncate">
                                 {inv.tenant_name || inv.unit_name}
                               </div>
-                              <div className="text-[10px] text-slate-500 font-mono truncate">
-                                {inv.lease_type}
-                                {inv.whatsapp_phone ? ` · ${inv.whatsapp_phone}` : ''}
+                              <div className="text-[10px] text-slate-600 font-medium truncate">
+                                {inv.property_name} · {inv.floor} / {inv.unit_name}
                               </div>
                             </div>
                           </td>
-                          <td className="sticky left-[145px] sm:left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-2.5 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
-                            <div className="min-w-0">
-                              <div className="font-semibold text-[#3E8E41] truncate">
-                                {inv.property_name}
-                              </div>
-                              <div className="text-[11px] font-bold text-[#0f172a] truncate">
-                                {inv.unit_name} ({inv.floor})
-                              </div>
-                            </div>
-                          </td>
+
+                          {/* Desktop Separate Sticky Cells (md: and up) */}
+                          {isDesktopLayout && (
+                            <>
+                              <td className="hidden md:table-cell sticky left-0 z-20 bg-white group-hover:bg-slate-50 transition-colors w-[210px] min-w-[210px] max-w-[210px] py-2.5 px-3">
+                                <div className="min-w-0">
+                                  <div className="font-bold text-[#0f172a] truncate">
+                                    {inv.tenant_name || inv.unit_name}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 font-mono truncate">
+                                    {inv.lease_type}
+                                    {inv.whatsapp_phone ? ` · ${inv.whatsapp_phone}` : ''}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="hidden md:table-cell sticky left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[220px] min-w-[220px] max-w-[220px] py-2.5 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-[#3E8E41] truncate">
+                                    {inv.property_name}
+                                  </div>
+                                  <div className="text-[11px] font-bold text-[#0f172a] truncate">
+                                    {inv.unit_name} ({inv.floor})
+                                  </div>
+                                </div>
+                              </td>
+                            </>
+                          )}
                           <td className="py-2.5 px-3 whitespace-nowrap font-medium text-gray-700">
                             {formatBillingMonthLabel(inv.billing_month)}
                           </td>
@@ -1670,12 +1725,23 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       );
                       return (
                         <tr className="bg-emerald-50 font-extrabold text-[#0f172a] [&_td]:border-t-2 [&_td]:border-[#3E8E41]/30">
-                          <td className="sticky left-0 z-20 bg-emerald-50 w-[145px] min-w-[145px] max-w-[145px] sm:w-[210px] sm:min-w-[210px] sm:max-w-[210px] py-2.5 px-3 whitespace-nowrap">
+                          <td
+                            className={`sticky left-0 z-20 bg-emerald-50 w-[140px] min-w-[140px] max-w-[140px] py-2.5 px-2.5 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)] truncate ${
+                              isDesktopLayout ? 'md:hidden' : ''
+                            }`}
+                          >
                             TOTAL ({filteredInvoices.length})
                           </td>
-                          <td className="sticky left-[145px] sm:left-[210px] z-20 bg-emerald-50 w-[155px] min-w-[155px] max-w-[155px] sm:w-[220px] sm:min-w-[220px] sm:max-w-[220px] py-2.5 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
-                            {billingMonth ? formatBillingMonthLabel(billingMonth) : 'All Units'}
-                          </td>
+                          {isDesktopLayout && (
+                            <>
+                              <td className="hidden md:table-cell sticky left-0 z-20 bg-emerald-50 w-[210px] min-w-[210px] max-w-[210px] py-2.5 px-3 whitespace-nowrap">
+                                TOTAL ({filteredInvoices.length})
+                              </td>
+                              <td className="hidden md:table-cell sticky left-[210px] z-20 bg-emerald-50 w-[220px] min-w-[220px] max-w-[220px] py-2.5 px-3 whitespace-nowrap border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
+                                {billingMonth ? formatBillingMonthLabel(billingMonth) : 'All Units'}
+                              </td>
+                            </>
+                          )}
                           <td className="py-2.5 px-3 whitespace-nowrap" />
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatINR(totals.rent)}
@@ -1838,18 +1904,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-2 gap-2.5">
                       {!isReadOnly && (
                         <button
                           type="button"
                           disabled={inv.is_locked}
                           onClick={() => openEditStatusModal(inv)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer min-h-[38px]"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer min-h-[38px] whitespace-nowrap"
                         >
                           {inv.is_locked ? (
-                            <Lock className="w-3.5 h-3.5 text-gray-400" />
+                            <Lock className="w-3.5 h-3.5 text-gray-400 shrink-0" />
                           ) : (
-                            <Pencil className="w-3.5 h-3.5 text-[#489E44]" />
+                            <Pencil className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
                           )}
                           <span>{inv.is_locked ? 'Locked' : 'Update Status'}</span>
                         </button>
@@ -1858,18 +1924,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setViewingInvoiceId(inv.id)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[38px]"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                       >
-                        <Eye className="w-3.5 h-3.5 text-[#489E44]" />
+                        <Eye className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
                         <span>View</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => triggerPrint(inv.id)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[38px]"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-xs font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                       >
-                        <Printer className="w-3.5 h-3.5 text-gray-600" />
+                        <Printer className="w-3.5 h-3.5 text-gray-600 shrink-0" />
                         <span>Print</span>
                       </button>
 
@@ -1877,9 +1943,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         type="button"
                         disabled={isGeneratingImage}
                         onClick={() => void handleShareInvoicePng(inv)}
-                        className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[38px]"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-2.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-60 cursor-pointer min-h-[38px] whitespace-nowrap"
                       >
-                        <Share2 className="w-3.5 h-3.5" />
+                        <Share2 className="w-3.5 h-3.5 shrink-0" />
                         <span>WhatsApp Invoice</span>
                       </button>
                     </div>

@@ -17,6 +17,7 @@ import {
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   Share2,
   Table2,
   X,
@@ -35,8 +36,9 @@ import {
 } from '../types/estate';
 import {
   buildDefaultWaterReference,
-  buildWhatsAppInvoiceShareUrl,
   calculateUnitBuildingShares,
+  computeWaterConsumptionAndCost,
+  DEFAULT_WATER_RATE,
   formatBillingMonthLabel,
   formatFullMonthYearLabel,
   formatINR,
@@ -47,6 +49,8 @@ import {
   getUnitDisplayName,
   getUnitOriginalName,
   isInvoiceLockedStatus,
+  normalizeWaterRate,
+  normalizeWhatsAppDigits,
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
@@ -84,6 +88,10 @@ interface InvoicesViewProps {
   onChangeBillingMonth: (month: string) => void;
   onCreateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
   onUpdateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
+  onSyncUnpaidInvoices?: (
+    billingMonth: string,
+    selectedPropertyId: string
+  ) => Promise<number | false> | number | false | void;
   isReadOnly?: boolean;
   senderSignature?: string;
 }
@@ -373,6 +381,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   onChangeBillingMonth,
   onCreateInvoice,
   onUpdateInvoice,
+  onSyncUnpaidInvoices,
   isReadOnly = false,
   senderSignature,
 }) => {
@@ -423,6 +432,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   };
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isSyncingInvoices, setIsSyncingInvoices] = useState(false);
   const [genWarning, setGenWarning] = useState<string | null>(null);
   const [genSuccess, setGenSuccess] = useState<string | null>(null);
 
@@ -547,18 +557,31 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     const ebCollectionMode: EbCollectionMode = 'Unpaid';
     const ebPaidToOwner = false;
 
-    const waterRate = reading?.water_rate ?? tenant.water_charge ?? 0.25;
-    const netWaterUnits = reading
-      ? reading.net_consumption ||
-        Math.max(0, (reading.curr_reading_1 || 0) - (reading.prev_reading_1 || 0)) +
-          (unit.water_rr_number2
-            ? Math.max(0, (reading.curr_reading_2 || 0) - (reading.prev_reading_2 || 0))
-            : 0)
-      : 0;
-    const waterAmount =
-      reading && reading.water_bill_amount > 0
-        ? reading.water_bill_amount
-        : Math.round(netWaterUnits * waterRate);
+    const waterPrev1 = reading?.prev_reading_1 ?? unit.last_water_reading_1;
+    const waterCurr1 = reading?.curr_reading_1 ?? unit.last_water_reading_1;
+    const waterPrev2 = reading?.prev_reading_2 ?? unit.last_water_reading_2;
+    const waterCurr2 = reading?.curr_reading_2 ?? unit.last_water_reading_2;
+    const isWaterRateCustom = Boolean(
+      reading?.water_rate_custom ?? tenant.water_rate_custom
+    );
+    const rawWaterRate =
+      reading?.water_rate ?? tenant.water_charge ?? DEFAULT_WATER_RATE;
+    const waterCalc = computeWaterConsumptionAndCost({
+      prev1: waterPrev1,
+      curr1: waterCurr1,
+      prev2: waterPrev2,
+      curr2: waterCurr2,
+      hasMeter2: Boolean(unit.water_rr_number2),
+      waterRate: rawWaterRate,
+      waterRateCustom: isWaterRateCustom,
+    });
+    const waterRate = normalizeWaterRate(
+      waterCalc.waterRate,
+      isWaterRateCustom,
+      DEFAULT_WATER_RATE
+    );
+    const netWaterUnits = reading ? waterCalc.netLiters : 0;
+    const waterAmount = reading ? waterCalc.waterCost : 0;
 
     // Automatic Balance Carry-Forward from most recent prior Partially Paid & Closed invoice
     const priorInvoices = invoices
@@ -591,11 +614,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
     const othersAmount = Math.max(0, bldgShare - motorBillAmount) + carriedForwardBalance;
 
-    const waterPrev1 = reading?.prev_reading_1 ?? unit.last_water_reading_1;
-    const waterCurr1 = reading?.curr_reading_1 ?? unit.last_water_reading_1;
-    const waterPrev2 = reading?.prev_reading_2 ?? unit.last_water_reading_2;
-    const waterCurr2 = reading?.curr_reading_2 ?? unit.last_water_reading_2;
-
     const displayUnitName = getUnitDisplayName(unit, tenants);
     const invId = `INV-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`;
     const invoice: InvoiceRecord = {
@@ -627,6 +645,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       water_curr_2: waterCurr2,
       water_net_units: netWaterUnits,
       water_rate: waterRate,
+      water_rate_custom: isWaterRateCustom,
       water_amount: waterAmount,
       carried_forward_balance: carriedForwardBalance,
       total_bill_value: totalBillValue,
@@ -1111,10 +1130,43 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         return;
       }
 
-      // Download PNG image so user can attach immediately
+      const imageFile = new File([captured.blob], captured.fileName, {
+        type: 'image/png',
+      });
+
+      // 1. Mobile / supported browsers: share PNG image directly via native share sheet (no formatted text)
+      const canShareFiles =
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof navigator.canShare === 'function' &&
+        (() => {
+          try {
+            return navigator.canShare({ files: [imageFile] });
+          } catch {
+            return false;
+          }
+        })();
+
+      if (canShareFiles) {
+        try {
+          await navigator.share({
+            files: [imageFile],
+          });
+          const sharedMsg = `Shared ${captured.fileName} image directly.`;
+          setShareFeedback(sharedMsg);
+          setGenSuccess(sharedMsg);
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          // Fall through to desktop PNG download + direct chat link if share throws
+        }
+      }
+
+      // 2. Desktop / browsers without file-share support: download PNG + copy image + open tenant WhatsApp chat (NO text)
       triggerPngDownload(captured.blob, captured.fileName);
 
-      // Copy PNG image to clipboard if browser supports ClipboardItem
       let copiedImage = false;
       if (
         typeof navigator !== 'undefined' &&
@@ -1132,11 +1184,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         }
       }
 
-      // Open direct-to-tenant WhatsApp chat with encoded summary (no generic share sheet)
-      const waUrl = buildWhatsAppInvoiceShareUrl(
-        inv,
-        senderSignature || settings.merchant_name
-      );
+      const digits = normalizeWhatsAppDigits(inv.whatsapp_phone || '');
+      const waUrl = digits
+        ? `https://wa.me/${digits}`
+        : 'https://web.whatsapp.com/';
       const waAnchor = document.createElement('a');
       waAnchor.href = waUrl;
       waAnchor.target = '_blank';
@@ -1146,8 +1197,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       document.body.removeChild(waAnchor);
 
       const okMsg = copiedImage
-        ? `${captured.fileName} downloaded & copied — paste or attach directly in ${inv.tenant_name}'s WhatsApp chat.`
-        : `${captured.fileName} downloaded — attach & send in ${inv.tenant_name}'s WhatsApp chat.`;
+        ? `${captured.fileName} downloaded & copied — paste (Ctrl+V) or attach the PNG directly in ${inv.tenant_name}'s WhatsApp chat.`
+        : `${captured.fileName} downloaded — attach & send the PNG image in ${inv.tenant_name}'s WhatsApp chat.`;
       setShareFeedback(okMsg);
       setGenSuccess(okMsg);
     } finally {
@@ -1290,15 +1341,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
               {!isReadOnly && (
                 <div
-                  className={`grid grid-cols-2 gap-2 ${
+                  className={`flex flex-wrap items-center gap-2 ${
                     isDesktopLayout ? 'lg:col-span-5' : ''
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => void handleGenerateSingle()}
-                    disabled={occupiedUnits.length === 0 || isGenerating}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
+                    disabled={occupiedUnits.length === 0 || isGenerating || isSyncingInvoices}
+                    className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">
@@ -1318,13 +1369,53 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleGenerateAllMissing()}
-                    disabled={occupiedUnits.length === 0 || isGenerating}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
+                    disabled={occupiedUnits.length === 0 || isGenerating || isSyncingInvoices}
+                    className="flex-1 min-w-[140px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0f172a] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
                   >
                     <span className="truncate">
                       {isGenerating ? 'Generating...' : 'Generate All Missing'}
                     </span>
                   </button>
+
+                  {onSyncUnpaidInvoices && (
+                    <button
+                      type="button"
+                      disabled={isSyncingInvoices || isGenerating}
+                      onClick={async () => {
+                        setGenWarning(null);
+                        setGenSuccess(null);
+                        setIsSyncingInvoices(true);
+                        try {
+                          const synced = await onSyncUnpaidInvoices(
+                            billingMonth,
+                            selectedPropertyId
+                          );
+                          if (typeof synced === 'number') {
+                            setGenSuccess(
+                              synced > 0
+                                ? `Regenerated & synced ${synced} unpaid invoice(s) with latest Water, EB, and Motor amounts.`
+                                : `All unpaid invoices for ${formatBillingMonthLabel(
+                                    billingMonth
+                                  )} are already in sync.`
+                            );
+                          }
+                        } finally {
+                          setIsSyncingInvoices(false);
+                        }
+                      }}
+                      title="Recalculate unpaid invoices from latest utility readings and maintenance bills"
+                      className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-[#3E8E41] hover:bg-emerald-100 disabled:opacity-50 cursor-pointer min-h-[38px] whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isSyncingInvoices ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>
+                        {isSyncingInvoices ? 'Syncing...' : 'Regenerate / Sync Invoices'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

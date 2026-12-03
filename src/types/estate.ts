@@ -16,6 +16,7 @@ export interface PropertyHouse {
   total_floors: number;
   floors?: string[];
   common_eb_rr_number: string;
+  common_eb_account_number?: string;
   water_rr_number?: string;
   water_rr_number2?: string;
   utility_provider: UtilityProvider;
@@ -75,6 +76,7 @@ export interface TenantRecord {
   common_eb_mode?: CommonEbMode;
   fixed_common_eb_amount?: number;
   water_charge: number;
+  water_rate_custom?: boolean;
   initial_water_reading_1: number;
   initial_water_reading_2: number;
   is_active: boolean;
@@ -119,6 +121,7 @@ export interface UtilityReading {
   curr_reading_2: number;
   net_consumption: number;
   water_rate: number;
+  water_rate_custom?: boolean;
   water_bill_amount: number;
   water_screenshot_url?: string;
   captured_at: string;
@@ -154,6 +157,7 @@ export interface InvoiceRecord {
   water_curr_2: number;
   water_net_units: number;
   water_rate: number;
+  water_rate_custom?: boolean;
   water_amount: number;
   carried_forward_balance: number;
   total_bill_value: number;

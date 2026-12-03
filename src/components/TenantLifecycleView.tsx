@@ -34,6 +34,7 @@ import {
 } from '../types/estate';
 import {
   calculateLeaseEndDate,
+  DEFAULT_WATER_RATE,
   formatBillingMonthLabel,
   formatINR,
   formatTenureReminderWhatsApp,
@@ -41,6 +42,7 @@ import {
   getTenureRemainingInfo,
   getUnitOriginalName,
   monthsToYearsInput,
+  normalizeWaterRate,
   normalizeWhatsAppDigits,
   resolveTenantCommonEbMode,
   yearsToMonths,
@@ -578,6 +580,9 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     const finalEndDate =
       leaseEndDate || calculateLeaseEndDate(moveInDate, finalTenure);
 
+    const isCustomRate = Math.abs(rate - DEFAULT_WATER_RATE) >= 0.0001;
+    const normalizedRate = normalizeWaterRate(rate, isCustomRate, DEFAULT_WATER_RATE);
+
     const newTenant: TenantRecord = {
       id: `TEN-${Date.now().toString().slice(-5)}`,
       property_id: selectedUnitForOnboard.property_id,
@@ -596,7 +601,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       monthly_maintenance_charge: finalMaintCharge,
       common_eb_mode: commonEbMode,
       fixed_common_eb_amount: finalFixedCommonEb,
-      water_charge: rate,
+      water_charge: normalizedRate,
+      water_rate_custom: Math.abs(normalizedRate - DEFAULT_WATER_RATE) >= 0.0001,
       initial_water_reading_1: r1,
       initial_water_reading_2: r2,
       is_active: true,
@@ -660,7 +666,15 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setEditMonthlyRent(String(tenant.monthly_rent));
     setEditSecurityDeposit(String(tenant.security_deposit));
     setEditLeaseDeposit(String(tenant.lease_deposit));
-    setEditWaterCharge(String(tenant.water_charge ?? 0.25));
+    setEditWaterCharge(
+      String(
+        normalizeWaterRate(
+          tenant.water_charge,
+          tenant.water_rate_custom,
+          DEFAULT_WATER_RATE
+        )
+      )
+    );
     setEditAgreement(tenant.agreement_file || null);
     setEditError(null);
   };
@@ -704,6 +718,9 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       return;
     }
 
+    const isCustomRate = Math.abs(rate - DEFAULT_WATER_RATE) >= 0.0001;
+    const normalizedRate = normalizeWaterRate(rate, isCustomRate, DEFAULT_WATER_RATE);
+
     const updated: TenantRecord = {
       ...editingTenant,
       full_name: editFullName.trim(),
@@ -717,7 +734,8 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
       common_eb_mode: editCommonEbMode,
       fixed_common_eb_amount:
         editCommonEbMode === 'fixed' ? Math.max(0, Math.round(fixedEbVal || 0)) : 0,
-      water_charge: rate,
+      water_charge: normalizedRate,
+      water_rate_custom: Math.abs(normalizedRate - DEFAULT_WATER_RATE) >= 0.0001,
       monthly_rent:
         editingTenant.lease_type === 'Lease'
           ? 0

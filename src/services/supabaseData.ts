@@ -22,6 +22,8 @@ import {
   buildDefaultWaterReference,
   calculateLeaseEndDate,
   calculateUnitBuildingShares,
+  computeWaterConsumptionAndCost,
+  DEFAULT_WATER_RATE,
   formatFloorLabel,
   formatUnitEbDisplay,
   fromSqlBillingMonth,
@@ -29,6 +31,7 @@ import {
   getFloorSortRank,
   getUnitDisplayName,
   isInvoiceLockedStatus,
+  normalizeWaterRate,
   resolveTenantCommonEbMode,
   toSqlBillingMonth,
 } from '../utils/billingEngine';
@@ -137,6 +140,8 @@ interface TenantMetaEntry {
   monthly_maintenance_charge?: number;
   common_eb_mode?: CommonEbMode;
   fixed_common_eb_amount?: number;
+  water_charge_exact?: number;
+  water_rate_custom?: boolean;
   initial_water_reading_1?: number;
   initial_water_reading_2?: number;
   agreement_url?: string;
@@ -146,6 +151,7 @@ interface UtilityMetaEntry {
   prev_reading_2?: number;
   curr_reading_2?: number;
   water_rate?: number;
+  water_rate_custom?: boolean;
   water_bill_amount?: number;
   eb_paid_to_owner?: boolean;
 }
@@ -172,6 +178,7 @@ interface InvoiceMetaEntry {
   water_curr_2?: number;
   water_net_units?: number;
   water_rate?: number;
+  water_rate_custom?: boolean;
   water_amount?: number;
   rent_amount?: number;
   carried_forward_balance?: number;
@@ -454,7 +461,14 @@ export function mapTenantRow(
       0,
     common_eb_mode: resolvedCommonEbMode,
     fixed_common_eb_amount: resolvedFixedCommonEb,
-    water_charge: toNum(t.water_charge, 0.25),
+    water_rate_custom: Boolean(
+      tenantMeta?.water_rate_custom ?? prevTenant?.water_rate_custom
+    ),
+    water_charge: normalizeWaterRate(
+      tenantMeta?.water_charge_exact ?? prevTenant?.water_charge ?? t.water_charge,
+      Boolean(tenantMeta?.water_rate_custom ?? prevTenant?.water_rate_custom),
+      DEFAULT_WATER_RATE
+    ),
     initial_water_reading_1:
       tenantMeta?.initial_water_reading_1 ??
       prevTenant?.initial_water_reading_1 ??
@@ -518,23 +532,29 @@ export function mapUtilityRow(
         ? dbNet
         : computedNet;
 
-  const waterRate =
+  const isRateCustom = Boolean(
+    utilityMeta?.water_rate_custom ??
+      prevReading?.water_rate_custom ??
+      activeUnitTenant?.water_rate_custom
+  );
+  const rawRate =
     utilityMeta?.water_rate ??
     prevReading?.water_rate ??
     activeUnitTenant?.water_charge ??
-    (netUnits > 0 && toNum(r.water_calculated_amount, 0) > 0
-      ? Number((toNum(r.water_calculated_amount, 0) / netUnits).toFixed(2))
-      : 0.25);
-
-  const dbWaterAmt = toNum(r.water_calculated_amount, 0);
+    DEFAULT_WATER_RATE;
+  const waterRate = normalizeWaterRate(rawRate, isRateCustom, DEFAULT_WATER_RATE);
+  const { netLiters, waterCost } = computeWaterConsumptionAndCost({
+    prev1,
+    curr1,
+    prev2,
+    curr2,
+    hasMeter2: curr2 > 0 || prev2 > 0,
+    waterRate,
+    waterRateCustom: isRateCustom,
+  });
+  const effectiveNetUnits = netUnits > 0 ? netUnits : netLiters;
   const resolvedWaterBill =
-    netUnits === 0
-      ? 0
-      : utilityMeta?.water_bill_amount !== undefined && rawNet2 > 0
-        ? toNum(utilityMeta.water_bill_amount, Math.round(netUnits * waterRate))
-        : dbWaterAmt > 0
-          ? dbWaterAmt
-          : Math.round(netUnits * waterRate);
+    effectiveNetUnits === 0 ? 0 : Math.round(effectiveNetUnits * waterRate) || waterCost;
 
   return {
     id: r.id,
@@ -552,8 +572,9 @@ export function mapUtilityRow(
     curr_reading_1: curr1,
     prev_reading_2: prev2,
     curr_reading_2: curr2,
-    net_consumption: netUnits,
+    net_consumption: effectiveNetUnits,
     water_rate: waterRate,
+    water_rate_custom: isRateCustom,
     water_bill_amount: resolvedWaterBill,
     water_screenshot_url: r.water_screenshot_url || '',
     captured_at: new Date().toISOString(),
@@ -839,32 +860,75 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
             ? toNum(tenantObj.monthly_rent, 0)
             : 0;
 
-    const waterPrev1 = invMeta?.water_prev_1 ?? readingObj?.prev_reading_1 ?? 0;
-    const waterCurr1 = invMeta?.water_curr_1 ?? readingObj?.curr_reading_1 ?? 0;
-    const waterPrev2 = invMeta?.water_prev_2 ?? readingObj?.prev_reading_2 ?? 0;
-    const waterCurr2 = invMeta?.water_curr_2 ?? readingObj?.curr_reading_2 ?? 0;
-    const waterRate =
-      invMeta?.water_rate ?? tenantObj?.water_charge ?? readingObj?.water_rate ?? 0.25;
+    const isUnpaidOpen =
+      !isLocked &&
+      status === 'Unpaid' &&
+      !invMeta?.paid_at &&
+      toNum(invMeta?.amount_paid, 0) === 0;
+    const isOpenActiveInvoice =
+      isUnpaidOpen &&
+      monthStr >= getDefaultBillingMonthKey();
+
+    const waterPrev1 =
+      isUnpaidOpen && readingObj
+        ? readingObj.prev_reading_1
+        : invMeta?.water_prev_1 ?? readingObj?.prev_reading_1 ?? 0;
+    const waterCurr1 =
+      isUnpaidOpen && readingObj
+        ? readingObj.curr_reading_1
+        : invMeta?.water_curr_1 ?? readingObj?.curr_reading_1 ?? 0;
+    const waterPrev2 =
+      isUnpaidOpen && readingObj
+        ? readingObj.prev_reading_2
+        : invMeta?.water_prev_2 ?? readingObj?.prev_reading_2 ?? 0;
+    const waterCurr2 =
+      isUnpaidOpen && readingObj
+        ? readingObj.curr_reading_2
+        : invMeta?.water_curr_2 ?? readingObj?.curr_reading_2 ?? 0;
+    const isInvRateCustom = Boolean(
+      readingObj?.water_rate_custom ??
+        invMeta?.water_rate_custom ??
+        tenantObj?.water_rate_custom
+    );
+    const waterRate = normalizeWaterRate(
+      isUnpaidOpen && readingObj
+        ? readingObj.water_rate
+        : invMeta?.water_rate ??
+            readingObj?.water_rate ??
+            tenantObj?.water_charge ??
+            DEFAULT_WATER_RATE,
+      isInvRateCustom,
+      DEFAULT_WATER_RATE
+    );
+    const waterCalc = computeWaterConsumptionAndCost({
+      prev1: waterPrev1,
+      curr1: waterCurr1,
+      prev2: waterPrev2,
+      curr2: waterCurr2,
+      hasMeter2: Boolean(unitObj?.water_rr_number2) || waterPrev2 > 0 || waterCurr2 > 0,
+      waterRate,
+      waterRateCustom: isInvRateCustom,
+    });
     const waterNetUnits =
-      invMeta?.water_net_units ??
-      readingObj?.net_consumption ??
-      Math.max(0, waterCurr1 - waterPrev1) + Math.max(0, waterCurr2 - waterPrev2);
+      isUnpaidOpen && readingObj
+        ? readingObj.net_consumption
+        : invMeta?.water_net_units ?? waterCalc.netLiters;
 
     const waterAmount =
-      toNum(inv.water_amount, 0) > 0
-        ? toNum(inv.water_amount, 0)
-        : invMeta?.water_amount !== undefined && toNum(invMeta.water_amount, 0) > 0
-          ? toNum(invMeta.water_amount, 0)
-          : readingObj?.water_bill_amount && readingObj.water_bill_amount > 0
-            ? readingObj.water_bill_amount
-            : Math.round(waterNetUnits * waterRate);
+      isUnpaidOpen && readingObj
+        ? Math.round(waterNetUnits * waterRate)
+        : toNum(inv.water_amount, 0) > 0 && waterNetUnits === 0
+          ? toNum(inv.water_amount, 0)
+          : Math.round(waterNetUnits * waterRate);
 
     const ebAmount =
-      toNum(inv.eb_amount, 0) > 0
-        ? toNum(inv.eb_amount, 0)
-        : invMeta?.eb_amount !== undefined && toNum(invMeta.eb_amount, 0) > 0
-          ? toNum(invMeta.eb_amount, 0)
-          : readingObj?.eb_bill_amount ?? 0;
+      isUnpaidOpen && readingObj
+        ? readingObj.eb_bill_amount
+        : toNum(inv.eb_amount, 0) > 0
+          ? toNum(inv.eb_amount, 0)
+          : invMeta?.eb_amount !== undefined && toNum(invMeta.eb_amount, 0) > 0
+            ? toNum(invMeta.eb_amount, 0)
+            : readingObj?.eb_bill_amount ?? 0;
 
     const tenantCleaningFee =
       invMeta?.tenant_cleaning_fee ?? tenantObj?.monthly_maintenance_charge ?? 0;
@@ -878,21 +942,17 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       targetUnitId: inv.property_id,
     });
 
-    const isOpenActiveInvoice =
-      !isLocked &&
-      status === 'Unpaid' &&
-      monthStr >= getDefaultBillingMonthKey();
-
     const computedBldgShare = isUnitOccupied
       ? shareCalc.buildingMaintenanceShare
       : 0;
-    const bldgShare = isOpenActiveInvoice
-      ? computedBldgShare
-      : toNum(inv.maintenance_share, 0) > 0
-        ? toNum(inv.maintenance_share, 0)
-        : invMeta?.building_maintenance_share !== undefined
-          ? toNum(invMeta.building_maintenance_share, 0)
-          : computedBldgShare;
+    const bldgShare =
+      isOpenActiveInvoice || (isUnpaidOpen && Boolean(houseMaint))
+        ? computedBldgShare
+        : toNum(inv.maintenance_share, 0) > 0
+          ? toNum(inv.maintenance_share, 0)
+          : invMeta?.building_maintenance_share !== undefined
+            ? toNum(invMeta.building_maintenance_share, 0)
+            : computedBldgShare;
 
     const computedMotorShare = isUnitOccupied ? shareCalc.motorBillAmount : 0;
     const motorBillAmount = isOpenActiveInvoice
@@ -943,11 +1003,12 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       ebAmount +
       carriedForward;
 
-    const totalBillValue = isOpenActiveInvoice
-      ? computedBillValue
-      : invMeta?.total_bill_value !== undefined && toNum(invMeta.total_bill_value, 0) > 0
-        ? toNum(invMeta.total_bill_value, 0)
-        : computedBillValue;
+    const totalBillValue =
+      isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
+        ? computedBillValue
+        : invMeta?.total_bill_value !== undefined && toNum(invMeta.total_bill_value, 0) > 0
+          ? toNum(invMeta.total_bill_value, 0)
+          : computedBillValue;
 
     const computedPayable =
       rentAmount +
@@ -957,14 +1018,15 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       (ebPaidToOwner ? ebAmount : 0) +
       carriedForward;
 
-    const totalPayable = isOpenActiveInvoice
-      ? computedPayable
-      : toNum(inv.total_payable, 0) > 0
-        ? toNum(inv.total_payable, 0)
-        : invMeta?.total_payable_to_owner !== undefined &&
-            toNum(invMeta.total_payable_to_owner, 0) > 0
-          ? toNum(invMeta.total_payable_to_owner, 0)
-          : computedPayable;
+    const totalPayable =
+      isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
+        ? computedPayable
+        : toNum(inv.total_payable, 0) > 0
+          ? toNum(inv.total_payable, 0)
+          : invMeta?.total_payable_to_owner !== undefined &&
+              toNum(invMeta.total_payable_to_owner, 0) > 0
+            ? toNum(invMeta.total_payable_to_owner, 0)
+            : computedPayable;
 
     const amountPaid =
       invMeta?.amount_paid !== undefined
@@ -972,13 +1034,14 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
         : status === 'Paid & Closed'
           ? totalPayable
           : 0;
-    const balanceDue = isOpenActiveInvoice
-      ? Math.max(0, totalPayable - amountPaid)
-      : invMeta?.balance_due !== undefined
-        ? toNum(invMeta.balance_due, 0)
-        : status === 'Paid & Closed'
-          ? 0
-          : Math.max(0, totalPayable - amountPaid);
+    const balanceDue =
+      isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
+        ? Math.max(0, totalPayable - amountPaid)
+        : invMeta?.balance_due !== undefined
+          ? toNum(invMeta.balance_due, 0)
+          : status === 'Paid & Closed'
+            ? 0
+            : Math.max(0, totalPayable - amountPaid);
 
     const dynamicUnitName = unitObj
       ? getUnitDisplayName(unitObj, tenants)
@@ -1015,6 +1078,7 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       water_curr_2: waterCurr2,
       water_net_units: waterNetUnits,
       water_rate: waterRate,
+      water_rate_custom: isInvRateCustom,
       water_amount: waterAmount,
       carried_forward_balance: carriedForward,
       total_bill_value: totalBillValue,
@@ -1297,12 +1361,19 @@ export async function upsertTenantToSupabase(
     SETTINGS_KEY_TENANT_META,
     {}
   );
+  const normalizedWaterCharge = normalizeWaterRate(
+    tenant.water_charge,
+    Boolean(tenant.water_rate_custom),
+    DEFAULT_WATER_RATE
+  );
   const savedMeta: TenantMetaEntry = {
     tenure_months: toNum(tenant.tenure_months, 12),
     lease_type: tenant.lease_type,
     monthly_maintenance_charge: toNum(tenant.monthly_maintenance_charge, 0),
     common_eb_mode: resolvedMode,
     fixed_common_eb_amount: resolvedFixedAmount,
+    water_charge_exact: normalizedWaterCharge,
+    water_rate_custom: Boolean(tenant.water_rate_custom),
     initial_water_reading_1: toNum(tenant.initial_water_reading_1, 0),
     initial_water_reading_2: toNum(tenant.initial_water_reading_2, 0),
     agreement_url: tenant.agreement_url || '',
@@ -1433,10 +1504,14 @@ export async function upsertUtilityReadingsToSupabase(
     const activeTenant = tenants.find(
       (t) => t.unit_id === r.unit_id && t.is_active
     );
-    const rate =
-      r.water_rate !== undefined && Number.isFinite(Number(r.water_rate))
-        ? Number(r.water_rate)
-        : activeTenant?.water_charge ?? 0.25;
+    const isRateCustom = Boolean(
+      r.water_rate_custom ?? activeTenant?.water_rate_custom
+    );
+    const rate = normalizeWaterRate(
+      r.water_rate ?? activeTenant?.water_charge,
+      isRateCustom,
+      DEFAULT_WATER_RATE
+    );
     const netUnits =
       Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
       Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
@@ -1520,10 +1595,14 @@ export async function upsertUtilityReadingsToSupabase(
   );
   readings.forEach((r) => {
     const activeTenant = tenants.find((t) => t.unit_id === r.unit_id && t.is_active);
-    const rate =
-      r.water_rate !== undefined && Number.isFinite(Number(r.water_rate))
-        ? Number(r.water_rate)
-        : activeTenant?.water_charge ?? 0.25;
+    const isRateCustom = Boolean(
+      r.water_rate_custom ?? activeTenant?.water_rate_custom
+    );
+    const rate = normalizeWaterRate(
+      r.water_rate ?? activeTenant?.water_charge,
+      isRateCustom,
+      DEFAULT_WATER_RATE
+    );
     const netUnits =
       Math.max(0, toNum(r.curr_reading_1) - toNum(r.prev_reading_1)) +
       Math.max(0, toNum(r.curr_reading_2) - toNum(r.prev_reading_2));
@@ -1531,6 +1610,7 @@ export async function upsertUtilityReadingsToSupabase(
       prev_reading_2: toNum(r.prev_reading_2, 0),
       curr_reading_2: toNum(r.curr_reading_2, 0),
       water_rate: rate,
+      water_rate_custom: isRateCustom,
       water_bill_amount: Math.round(netUnits * rate),
       eb_paid_to_owner: r.eb_paid_to_owner,
     };
@@ -1574,7 +1654,12 @@ function toInvoiceMetaEntry(invoice: InvoiceRecord): InvoiceMetaEntry {
     water_prev_2: toNum(invoice.water_prev_2, 0),
     water_curr_2: toNum(invoice.water_curr_2, 0),
     water_net_units: toNum(invoice.water_net_units, 0),
-    water_rate: toNum(invoice.water_rate, 0.25),
+    water_rate: normalizeWaterRate(
+      invoice.water_rate,
+      Boolean(invoice.water_rate_custom),
+      DEFAULT_WATER_RATE
+    ),
+    water_rate_custom: Boolean(invoice.water_rate_custom),
     water_amount: toNum(invoice.water_amount, 0),
     rent_amount: toNum(invoice.rent_amount, 0),
     carried_forward_balance: toNum(invoice.carried_forward_balance, 0),

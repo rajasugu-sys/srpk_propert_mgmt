@@ -119,6 +119,56 @@ export function formatUnitEbDisplay(
   return 'N/A';
 }
 
+export const DEFAULT_WATER_RATE = 0.25;
+
+export function normalizeWaterRate(
+  raw: unknown,
+  isCustom = false,
+  fallback: number = DEFAULT_WATER_RATE
+): number {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  if (!isCustom && Math.abs(n - 0.2) < 0.0001) {
+    return DEFAULT_WATER_RATE;
+  }
+  return Number(n.toFixed(4));
+}
+
+export function computeWaterConsumptionAndCost(params: {
+  prev1: unknown;
+  curr1: unknown;
+  prev2?: unknown;
+  curr2?: unknown;
+  hasMeter2?: boolean;
+  waterRate?: unknown;
+  waterRateCustom?: boolean;
+}): {
+  liters1: number;
+  liters2: number;
+  netLiters: number;
+  waterRate: number;
+  waterCost: number;
+} {
+  const p1 = Number(params.prev1) || 0;
+  const c1 = Number(params.curr1) || 0;
+  const liters1 = Math.max(0, c1 - p1);
+  const p2 = Number(params.prev2) || 0;
+  const c2 = Number(params.curr2) || 0;
+  const includeM2 =
+    params.hasMeter2 !== undefined ? params.hasMeter2 : p2 > 0 || c2 > 0;
+  const liters2 = includeM2 ? Math.max(0, c2 - p2) : 0;
+  const netLiters = liters1 + liters2;
+  const waterRate = normalizeWaterRate(
+    params.waterRate,
+    Boolean(params.waterRateCustom),
+    DEFAULT_WATER_RATE
+  );
+  const waterCost = Math.round(netLiters * waterRate);
+  return { liters1, liters2, netLiters, waterRate, waterCost };
+}
+
 export function isInvoiceLockedStatus(status: InvoiceRecord['payment_status']): boolean {
   return status === 'Partially Paid & Closed' || status === 'Paid & Closed';
 }

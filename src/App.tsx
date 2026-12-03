@@ -88,6 +88,8 @@ import {
 import {
   buildDefaultWaterReference,
   calculateUnitBuildingShares,
+  computeWaterConsumptionAndCost,
+  DEFAULT_WATER_RATE,
   formatBillingMonthLabel,
   formatUnitEbDisplay,
   getDefaultBillingMonthKey,
@@ -96,6 +98,7 @@ import {
   getUnitOriginalName,
   isInvoiceLockedStatus,
   isInvoiceProtectedFromAutoSync,
+  normalizeWaterRate,
   resolveEbCollectionMode,
 } from './utils/billingEngine';
 import { formatErrorMessage, safeUiText } from './utils/errorFormat';
@@ -121,9 +124,10 @@ const EMPTY_ESTATE_DATASET: EstateDataset = {
  */
 function recalculateOpenInvoices(
   state: EstateDataset,
-  filterFn: (inv: InvoiceRecord) => boolean
+  filterFn: (inv: InvoiceRecord) => boolean,
+  targetCycleMonth?: string
 ): { nextInvoices: InvoiceRecord[]; updatedInvoices: InvoiceRecord[] } {
-  const currentCycleMonth = getDefaultBillingMonthKey();
+  const currentCycleMonth = targetCycleMonth || getDefaultBillingMonthKey();
   const updatedInvoices: InvoiceRecord[] = [];
   const nextInvoices = state.invoices.map((inv) => {
     if (isInvoiceProtectedFromAutoSync(inv, currentCycleMonth)) {
@@ -181,13 +185,33 @@ function recalculateOpenInvoices(
         ]
       : [];
 
-    const waterRate = reading?.water_rate ?? tenant?.water_charge ?? inv.water_rate ?? 0.25;
+    const rawWaterRate =
+      reading?.water_rate ??
+      tenant?.water_charge ??
+      inv.water_rate ??
+      DEFAULT_WATER_RATE;
+    const isWaterRateCustom = Boolean(
+      reading?.water_rate_custom ??
+        tenant?.water_rate_custom ??
+        inv.water_rate_custom
+    );
     const prev1 = reading?.prev_reading_1 ?? inv.water_prev_1;
     const curr1 = reading?.curr_reading_1 ?? inv.water_curr_1;
     const prev2 = reading?.prev_reading_2 ?? inv.water_prev_2;
     const curr2 = reading?.curr_reading_2 ?? inv.water_curr_2;
-    const netUnits = reading?.net_consumption ?? inv.water_net_units;
-    const waterAmount = Math.round(netUnits * waterRate);
+    const hasMeter2 = Boolean(unit?.water_rr_number2) || prev2 > 0 || curr2 > 0;
+    const waterCalc = computeWaterConsumptionAndCost({
+      prev1,
+      curr1,
+      prev2,
+      curr2,
+      hasMeter2,
+      waterRate: rawWaterRate,
+      waterRateCustom: isWaterRateCustom,
+    });
+    const waterRate = waterCalc.waterRate;
+    const netUnits = waterCalc.netLiters;
+    const waterAmount = waterCalc.waterCost;
 
     const ebAmount = reading?.eb_bill_amount ?? inv.eb_amount;
     const ebCollectionMode = resolveEbCollectionMode(inv);
@@ -269,6 +293,7 @@ function recalculateOpenInvoices(
       water_curr_2: curr2,
       water_net_units: netUnits,
       water_rate: waterRate,
+      water_rate_custom: isWaterRateCustom,
       water_amount: waterAmount,
       carried_forward_balance: carriedForward,
       total_bill_value: totalBillValue,
@@ -1127,23 +1152,31 @@ function AppContent() {
             .map((inv) => `${inv.unit_id}::${inv.billing_month}`)
         );
 
+        const normalizedTenantRate = normalizeWaterRate(
+          savedTenant.water_charge,
+          Boolean(savedTenant.water_rate_custom),
+          DEFAULT_WATER_RATE
+        );
+
         const changedReadings: UtilityReading[] = [];
         prevState.utilityReadings.forEach((r) => {
           if (r.unit_id !== savedTenant.unit_id) return;
           if (r.billing_month < currentCycleMonth) return;
           if (protectedMonthKeys.has(`${r.unit_id}::${r.billing_month}`)) return;
           const nextWaterAmount = Math.round(
-            r.net_consumption * savedTenant.water_charge
+            r.net_consumption * normalizedTenantRate
           );
           if (
-            r.water_rate === savedTenant.water_charge &&
-            r.water_bill_amount === nextWaterAmount
+            r.water_rate === normalizedTenantRate &&
+            r.water_bill_amount === nextWaterAmount &&
+            Boolean(r.water_rate_custom) === Boolean(savedTenant.water_rate_custom)
           ) {
             return;
           }
           changedReadings.push({
             ...r,
-            water_rate: savedTenant.water_charge,
+            water_rate: normalizedTenantRate,
+            water_rate_custom: Boolean(savedTenant.water_rate_custom),
             water_bill_amount: nextWaterAmount,
           });
         });
@@ -1341,7 +1374,8 @@ function AppContent() {
           tempState,
           (inv) =>
             inv.property_id === savedBill.property_id &&
-            inv.billing_month === savedBill.billing_month
+            inv.billing_month === savedBill.billing_month,
+          savedBill.billing_month
         );
         const savedInvoices: InvoiceRecord[] = [];
         for (const inv of updatedInvoices) {
@@ -1424,7 +1458,8 @@ function AppContent() {
           tempState,
           (inv) =>
             inv.unit_id === savedReading.unit_id &&
-            inv.billing_month === savedReading.billing_month
+            inv.billing_month === savedReading.billing_month,
+          savedReading.billing_month
         );
         const savedInvoices: InvoiceRecord[] = [];
         for (const inv of updatedInvoices) {
@@ -1507,8 +1542,14 @@ function AppContent() {
           units: nextUnits,
           utilityReadings: nextReadings,
         };
-        const { updatedInvoices } = recalculateOpenInvoices(tempState, (inv) =>
-          replacedKeys.has(`${inv.unit_id}::${inv.billing_month}`)
+        const oldestBatchMonth = savedReadings.reduce(
+          (minM, r) => (r.billing_month < minM ? r.billing_month : minM),
+          savedReadings[0]?.billing_month || getDefaultBillingMonthKey()
+        );
+        const { updatedInvoices } = recalculateOpenInvoices(
+          tempState,
+          (inv) => replacedKeys.has(`${inv.unit_id}::${inv.billing_month}`),
+          oldestBatchMonth
         );
         const savedInvoices: InvoiceRecord[] = [];
         for (const inv of updatedInvoices) {
@@ -1625,6 +1666,56 @@ function AppContent() {
       invoices: res.result,
     }));
     return true;
+  };
+
+  const handleSyncUnpaidInvoices = async (
+    targetMonth: string,
+    propertyId: string
+  ): Promise<number | false> => {
+    const prevState = datasetRef.current;
+
+    const res = await runVerifiedMutation(
+      async () => {
+        const { updatedInvoices } = recalculateOpenInvoices(
+          prevState,
+          (inv) =>
+            inv.billing_month === targetMonth &&
+            (propertyId === 'ALL' || inv.property_id === propertyId),
+          targetMonth
+        );
+        const savedInvoices: InvoiceRecord[] = [];
+        for (const inv of updatedInvoices) {
+          savedInvoices.push(await upsertInvoiceToSupabase(inv));
+        }
+        const savedInvMap = new Map(savedInvoices.map((i) => [i.id, i]));
+        const nextInvoices = prevState.invoices.map(
+          (i) => savedInvMap.get(i.id) ?? i
+        );
+        return { nextInvoices, syncedCount: savedInvoices.length };
+      },
+      {
+        fallbackError:
+          'Failed syncing unpaid invoices with latest utility and maintenance readings.',
+      }
+    );
+
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      invoices: res.result.nextInvoices,
+    }));
+    setFeedbackBanner({
+      type: 'success',
+      message:
+        res.result.syncedCount > 0
+          ? `Synced ${res.result.syncedCount} unpaid invoice(s) for ${formatBillingMonthLabel(
+              targetMonth
+            )}.`
+          : `All unpaid invoices for ${formatBillingMonthLabel(
+              targetMonth
+            )} are already up to date.`,
+    });
+    return res.result.syncedCount;
   };
 
   // OLTP Mutation Handlers — Expenses
@@ -1932,6 +2023,7 @@ function AppContent() {
             units={dataset.units}
             tenants={dataset.tenants}
             utilityReadings={dataset.utilityReadings}
+            houseMaintenanceBills={dataset.houseMaintenanceBills}
             billingMonth={billingMonth}
             selectedPropertyId={selectedPropertyId}
             onBack={() => setActiveView('dashboard')}
@@ -1960,6 +2052,7 @@ function AppContent() {
             onChangeBillingMonth={setBillingMonth}
             onCreateInvoice={handleCreateInvoice}
             onUpdateInvoice={handleUpdateInvoice}
+            onSyncUnpaidInvoices={handleSyncUnpaidInvoices}
             isReadOnly={isReadOnly}
             senderSignature={senderSignature}
           />

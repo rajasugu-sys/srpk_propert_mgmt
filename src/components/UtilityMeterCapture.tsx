@@ -3252,7 +3252,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                   ? ` — ${waterExportPayload.houseTitle}`
                   : ''}
               </div>
-              <table className="w-full min-w-[560px] border-collapse text-xs">
+              <table className="w-full min-w-[460px] border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-100 border-b border-slate-800 font-bold text-[#0f172a]">
                     <th className="py-2 px-3 text-left border-r border-slate-400">
@@ -3264,10 +3264,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                     <th className="py-2 px-3 text-right border-r border-slate-400">
                       Closing
                     </th>
-                    <th className="py-2 px-3 text-right border-r border-slate-400">
+                    <th className="py-2 px-3 text-right">
                       Total Liters
                     </th>
-                    <th className="py-2 px-3 text-right">Amount (₹)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -3279,7 +3278,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         }`}
                       >
                         <td
-                          colSpan={5}
+                          colSpan={4}
                           className="py-1.5 px-3 text-left font-extrabold text-[#0f172a]"
                         >
                           {grp.unitHeader}
@@ -3306,13 +3305,10 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               ? Math.round(m.closing).toLocaleString('en-IN')
                               : '—'}
                           </td>
-                          <td className="py-1.5 px-3 border-r border-slate-300 text-right font-mono tabular-nums font-bold">
+                          <td className="py-1.5 px-3 text-right font-mono tabular-nums font-bold text-[#166534]">
                             {m.totalLiters !== null
                               ? `${Math.round(m.totalLiters).toLocaleString('en-IN')} L`
                               : '—'}
-                          </td>
-                          <td className="py-1.5 px-3 text-right font-mono tabular-nums font-bold text-[#166534]">
-                            {m.amount !== null ? formatINR(m.amount) : '—'}
                           </td>
                         </tr>
                       ))}
@@ -3322,19 +3318,16 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                 <tfoot>
                   <tr className="border-t-2 border-slate-800 font-extrabold text-[#0f172a]">
                     <td className="py-2 px-3 bg-[#FFFF00] border-r border-slate-500">
-                      Total Consumption &amp; Water Charges
+                      Total Water Consumption
                     </td>
                     <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right">
                       —
                     </td>
                     <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right">
                       —
-                    </td>
-                    <td className="py-2 px-3 bg-[#FFC000] border-r border-slate-500 text-right font-mono tabular-nums">
-                      {waterExportPayload.totalLiters.toLocaleString('en-IN')} L
                     </td>
                     <td className="py-2 px-3 bg-[#FFC000] text-right font-mono tabular-nums">
-                      {formatINR(waterExportPayload.totalAmount)}
+                      {waterExportPayload.totalLiters.toLocaleString('en-IN')} L
                     </td>
                   </tr>
                 </tfoot>

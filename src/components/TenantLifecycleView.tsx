@@ -192,7 +192,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
   const [editMonthlyRent, setEditMonthlyRent] = useState('0');
   const [editSecurityDeposit, setEditSecurityDeposit] = useState('0');
   const [editLeaseDeposit, setEditLeaseDeposit] = useState('0');
-  const [editWaterCharge, setEditWaterCharge] = useState('0');
+  const [editWaterCharge, setEditWaterCharge] = useState('0.25');
   const [editAgreement, setEditAgreement] = useState<TenantAgreementFile | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -537,10 +537,22 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     }
   };
 
-  const handleCompleteOnboarding = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedUnitForOnboard) return;
+  const handleCompleteOnboarding = async () => {
+    if (step !== 3) return;
+    if (!selectedUnitForOnboard) {
+      setOnboardError('Select a vacant unit within the chosen House.');
+      return;
+    }
     setOnboardError(null);
+
+    if (!fullName.trim()) {
+      setOnboardError('Tenant full name is required.');
+      return;
+    }
+    if (whatsappPhone.replace(/\D/g, '').length < 10) {
+      setOnboardError('Enter a valid WhatsApp phone number with country code.');
+      return;
+    }
 
     const rate = Number(waterCharge);
     if (!Number.isFinite(rate) || rate < 0) {
@@ -645,7 +657,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
     setEditMonthlyRent(String(tenant.monthly_rent));
     setEditSecurityDeposit(String(tenant.security_deposit));
     setEditLeaseDeposit(String(tenant.lease_deposit));
-    setEditWaterCharge(String(tenant.water_charge));
+    setEditWaterCharge(String(tenant.water_charge ?? 0.25));
     setEditAgreement(tenant.agreement_file || null);
     setEditError(null);
   };
@@ -1517,7 +1529,15 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
               ))}
             </div>
 
-            <form onSubmit={handleCompleteOnboarding} className="mt-4 space-y-3.5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (step < 3) {
+                  handleNextStep();
+                }
+              }}
+              className="mt-4 space-y-3.5"
+            >
               {step === 1 && (
                 <>
                   <div>
@@ -1871,6 +1891,18 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                         disabled={agreementUploading}
                       />
                     </label>
+                    {onboardAgreement && (
+                      <div className="flex items-center justify-between text-[11px] text-[#3E8E41] font-semibold">
+                        <span>{onboardAgreement.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setOnboardAgreement(null)}
+                          className="text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -1884,8 +1916,12 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
               <div className="pt-2 flex items-center justify-between">
                 {step > 1 ? (
                   <button
+                    key="onboard-back-btn"
                     type="button"
-                    onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                    onClick={() => {
+                      setOnboardError(null);
+                      setStep((s) => (s === 3 ? 2 : 1));
+                    }}
                     className="inline-flex items-center gap-1 rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 cursor-pointer"
                   >
                     <ArrowLeft className="w-4 h-4" />
@@ -1897,6 +1933,7 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
 
                 {step < 3 ? (
                   <button
+                    key="onboard-next-btn"
                     type="button"
                     onClick={handleNextStep}
                     className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
@@ -1906,8 +1943,10 @@ export const TenantLifecycleView: React.FC<TenantLifecycleViewProps> = ({
                   </button>
                 ) : (
                   <button
-                    type="submit"
-                    disabled={isSavingOnboard}
+                    key="onboard-complete-btn"
+                    type="button"
+                    disabled={isSavingOnboard || agreementUploading}
+                    onClick={() => void handleCompleteOnboarding()}
                     className="inline-flex items-center gap-1 rounded-xl bg-[#489E44] px-5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer disabled:opacity-60"
                   >
                     <Check className="w-4 h-4" />

@@ -7,7 +7,7 @@ export interface WaterReadingRegisterMeterRow {
   opening: number | null;
   closing: number | null;
   totalLiters: number | null;
-  amount: number | null;
+  amount?: number | null;
 }
 
 export interface WaterReadingRegisterGroup {
@@ -21,7 +21,7 @@ export interface WaterReadingExportPayload {
   houseTitle?: string;
   groups: WaterReadingRegisterGroup[];
   totalLiters: number;
-  totalAmount: number;
+  totalAmount?: number;
 }
 
 function formatNum(val: number | null): string {
@@ -32,16 +32,6 @@ function formatNum(val: number | null): string {
 function formatLiters(val: number | null): string {
   if (val === null || !Number.isFinite(val)) return '—';
   return `${Math.round(val).toLocaleString('en-IN')} L`;
-}
-
-function formatRupeesPng(val: number | null): string {
-  if (val === null || !Number.isFinite(val)) return '—';
-  return `₹${Math.round(val).toLocaleString('en-IN')}`;
-}
-
-function formatRupeesPdf(val: number | null): string {
-  if (val === null || !Number.isFinite(val)) return '—';
-  return `Rs. ${Math.round(val).toLocaleString('en-IN')}`;
 }
 
 export function buildWaterReadingFileName(
@@ -66,7 +56,7 @@ export async function renderWaterReadingSheetPngBlob(
 
   const scale = 2;
   const width = 760;
-  const colWidths = [300, 105, 105, 125, 125]; // Sum = 760
+  const colWidths = [350, 125, 125, 160]; // Sum = 760
   const padOuter = 16;
 
   type RowSpec =
@@ -79,16 +69,17 @@ export async function renderWaterReadingSheetPngBlob(
       }
     | {
         kind: 'cols' | 'data' | 'total';
-        cells: [string, string, string, string, string];
+        cells: [string, string, string, string];
         bg: string;
         bold?: boolean;
         height: number;
       };
 
   const monthHeading = formatFullMonthOnlyYearHeading(payload.billingMonth);
-  const bannerTitle = payload.houseTitle && payload.houseTitle !== 'All Houses'
-    ? `${monthHeading} Water Reading — ${payload.houseTitle}`
-    : `${monthHeading} Water Reading`;
+  const bannerTitle =
+    payload.houseTitle && payload.houseTitle !== 'All Houses'
+      ? `${monthHeading} Water Reading — ${payload.houseTitle}`
+      : `${monthHeading} Water Reading`;
 
   const rows: RowSpec[] = [
     {
@@ -100,7 +91,7 @@ export async function renderWaterReadingSheetPngBlob(
     },
     {
       kind: 'cols',
-      cells: ['Floor Details', 'Opening', 'Closing', 'Total Liters', 'Amount (₹)'],
+      cells: ['Floor Details', 'Opening', 'Closing', 'Total Liters'],
       bg: '#F1F5F9',
       bold: true,
       height: 32,
@@ -123,7 +114,6 @@ export async function renderWaterReadingSheetPngBlob(
           formatNum(m.opening),
           formatNum(m.closing),
           formatLiters(m.totalLiters),
-          formatRupeesPng(m.amount),
         ],
         bg: '#FFFFFF',
         height: 29,
@@ -134,11 +124,10 @@ export async function renderWaterReadingSheetPngBlob(
   rows.push({
     kind: 'total',
     cells: [
-      'Total Consumption & Water Charges',
+      'Total Water Consumption',
       '—',
       '—',
       formatLiters(payload.totalLiters),
-      formatRupeesPng(payload.totalAmount),
     ],
     bg: '#FFC000',
     bold: true,
@@ -189,9 +178,8 @@ export async function renderWaterReadingSheetPngBlob(
         ctx.strokeRect(cx, y, cw, row.height);
 
         ctx.fillStyle =
-          row.kind === 'data' && idx === 4 ? '#166534' : '#0F172A';
-        const isBold =
-          row.bold || (row.kind === 'data' && (idx === 3 || idx === 4));
+          row.kind === 'data' && idx === 3 ? '#166534' : '#0F172A';
+        const isBold = row.bold || (row.kind === 'data' && idx === 3);
         ctx.font = `${isBold ? '700' : '500'} 12px Arial, Helvetica, sans-serif`;
         ctx.textBaseline = 'middle';
         if (idx === 0) {
@@ -239,13 +227,15 @@ export function exportWaterReadingSheetPdf(payload: WaterReadingExportPayload): 
   doc.setTextColor(15, 23, 42);
   doc.text(bannerTitle, pageWidth / 2, 47, { align: 'center' });
 
-  const bodyRows: Array<Array<string | { content: string; colSpan?: number; styles?: Record<string, unknown> }>> = [];
+  const bodyRows: Array<
+    Array<string | { content: string; colSpan?: number; styles?: Record<string, unknown> }>
+  > = [];
 
   payload.groups.forEach((group) => {
     bodyRows.push([
       {
         content: group.unitHeader,
-        colSpan: 5,
+        colSpan: 4,
         styles: {
           fillColor: group.isGeneral ? [253, 224, 71] : [254, 240, 138],
           textColor: [15, 23, 42],
@@ -261,7 +251,6 @@ export function exportWaterReadingSheetPdf(payload: WaterReadingExportPayload): 
         formatNum(m.opening),
         formatNum(m.closing),
         formatLiters(m.totalLiters),
-        formatRupeesPdf(m.amount),
       ]);
     });
   });
@@ -269,24 +258,18 @@ export function exportWaterReadingSheetPdf(payload: WaterReadingExportPayload): 
   autoTable(doc, {
     startY: 58,
     margin: { left: marginX, right: marginX, bottom: 32 },
-    head: [
-      ['Floor Details', 'Opening', 'Closing', 'Total Liters', 'Amount (Rs.)'],
-    ],
+    head: [['Floor Details', 'Opening', 'Closing', 'Total Liters']],
     body: bodyRows,
     foot: [
       [
         {
-          content: 'Total Consumption & Water Charges',
+          content: 'Total Water Consumption',
           styles: { fillColor: [255, 255, 0], halign: 'left' },
         },
         { content: '—', styles: { fillColor: [255, 192, 0] } },
         { content: '—', styles: { fillColor: [255, 192, 0] } },
         {
           content: formatLiters(payload.totalLiters),
-          styles: { fillColor: [255, 192, 0] },
-        },
-        {
-          content: formatRupeesPdf(payload.totalAmount),
           styles: { fillColor: [255, 192, 0] },
         },
       ],
@@ -315,11 +298,10 @@ export function exportWaterReadingSheetPdf(payload: WaterReadingExportPayload): 
       fontSize: 9,
     },
     columnStyles: {
-      0: { cellWidth: 205, halign: 'left' },
-      1: { cellWidth: 72, halign: 'right' },
-      2: { cellWidth: 72, halign: 'right' },
-      3: { cellWidth: 88, halign: 'right', fontStyle: 'bold' },
-      4: { cellWidth: 94, halign: 'right', fontStyle: 'bold' },
+      0: { cellWidth: 251, halign: 'left' },
+      1: { cellWidth: 88, halign: 'right' },
+      2: { cellWidth: 88, halign: 'right' },
+      3: { cellWidth: 104, halign: 'right', fontStyle: 'bold' },
     },
     didParseCell: (data) => {
       if (

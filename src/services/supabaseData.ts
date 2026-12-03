@@ -193,6 +193,8 @@ const SETTINGS_KEY_UTILITY_META = 'estate_utility_meta';
 const SETTINGS_KEY_INVOICE_META = 'estate_invoice_meta';
 
 function toNum(v: unknown, fallback = 0): number {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'string' && v.trim() === '') return fallback;
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 }

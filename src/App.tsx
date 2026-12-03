@@ -181,7 +181,7 @@ function recalculateOpenInvoices(
         ]
       : [];
 
-    const waterRate = reading?.water_rate ?? tenant?.water_charge ?? inv.water_rate;
+    const waterRate = reading?.water_rate ?? tenant?.water_charge ?? inv.water_rate ?? 0.25;
     const prev1 = reading?.prev_reading_1 ?? inv.water_prev_1;
     const curr1 = reading?.curr_reading_1 ?? inv.water_curr_1;
     const prev2 = reading?.prev_reading_2 ?? inv.water_prev_2;

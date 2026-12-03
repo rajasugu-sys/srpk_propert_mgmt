@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   Check,
   Download,
@@ -8,8 +9,10 @@ import {
   ExternalLink,
   FileSpreadsheet,
   Gauge,
+  Images,
   Loader2,
   Printer,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -37,8 +40,14 @@ import {
   WaterReadingExportPayload,
   WaterReadingRegisterGroup,
 } from '../utils/waterReadingExport';
-import { uploadMeterReadingScreenshot } from '../lib/supabase';
 import {
+  compressImageForUpload,
+  uploadMeterReadingScreenshot,
+} from '../lib/supabase';
+import {
+  analyzeBulkMeterPhotoWithGemini,
+  BulkMeterUnitCandidate,
+  BulkPhotoMeterKind,
   EbOcrResult,
   extractBillOrMeterWithGemini,
   isGeminiOcrConfigured,
@@ -84,6 +93,49 @@ interface UnitMeterDraft {
   ebOcrNote: string | null;
   waterOcrNote: string | null;
   errorMsg: string | null;
+}
+
+type BulkAssignTarget =
+  | ''
+  | `water1:${string}`
+  | `water2:${string}`
+  | `eb:${string}`;
+
+interface BulkReviewItem {
+  localId: string;
+  fileName: string;
+  thumbnailUrl: string;
+  uploadedUrl: string;
+  status: 'processing' | 'saved' | 'needs_review' | 'error';
+  errorMsg?: string;
+  photoKind: BulkPhotoMeterKind;
+  assignTarget: BulkAssignTarget;
+  detectedSerialOrRr: string;
+  detectedAccountId: string;
+  handwrittenFloorHint: string;
+  lowConfidence: boolean;
+  confidenceReason: string;
+  ocrSkipped: boolean;
+  waterReadingInput: string;
+  ebPresentReadingInput: string;
+  ebBillAmountInput: string;
+  dirtyInModal: boolean;
+}
+
+function parseBulkAssignTarget(target: BulkAssignTarget): {
+  kind: 'water1' | 'water2' | 'eb';
+  unitId: string;
+} | null {
+  if (!target) return null;
+  const idx = target.indexOf(':');
+  if (idx <= 0) return null;
+  const kind = target.slice(0, idx);
+  const unitId = target.slice(idx + 1);
+  if (!unitId) return null;
+  if (kind === 'water1' || kind === 'water2' || kind === 'eb') {
+    return { kind, unitId };
+  }
+  return null;
 }
 
 function buildInitialDraftForUnit(
@@ -190,11 +242,19 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     Record<string, { opening: string; closing: string }>
   >({});
 
+  // Bulk Upload & Review Drawer State
+  const [bulkItems, setBulkItems] = useState<BulkReviewItem[]>([]);
+  const [showBulkReviewModal, setShowBulkReviewModal] = useState(false);
+  const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const [isBulkSavingModal, setIsBulkSavingModal] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0 });
+
   const unitCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastMonthRef = useRef<string>(billingMonth);
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const debounceTimersRef = useRef<Record<string, number>>({});
+  const bulkThumbUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
     return () => {
@@ -202,6 +262,8 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         window.clearTimeout(timerId);
       });
       debounceTimersRef.current = {};
+      bulkThumbUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      bulkThumbUrlsRef.current = [];
     };
   }, []);
 
@@ -256,6 +318,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     if (monthChanged) {
       setGlobalError(null);
       setSavedToast(null);
+      setShowBulkReviewModal(false);
+      setBulkItems([]);
+      setBulkProgress({ done: 0, total: 0 });
+      bulkThumbUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      bulkThumbUrlsRef.current = [];
     }
   }, [units, utilityReadings, tenants, billingMonth]);
 
@@ -657,6 +724,568 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
+    }
+  };
+
+  const buildRecordsFromBulkReviewItems = useCallback(
+    (
+      itemsToApply: BulkReviewItem[],
+      options?: { allowLowConfidenceOverride?: boolean }
+    ): {
+      records: UtilityReading[];
+      appliedIds: Set<string>;
+      validationWarnings: Record<string, string>;
+    } => {
+      const grouped = new Map<string, BulkReviewItem[]>();
+      const validationWarnings: Record<string, string> = {};
+
+      itemsToApply.forEach((item) => {
+        if (!item.uploadedUrl || item.status === 'error') return;
+        const parsed = parseBulkAssignTarget(item.assignTarget);
+        if (!parsed) return;
+        const arr = grouped.get(parsed.unitId) || [];
+        arr.push(item);
+        grouped.set(parsed.unitId, arr);
+      });
+
+      const records: UtilityReading[] = [];
+      const appliedIds = new Set<string>();
+
+      grouped.forEach((unitItems, unitId) => {
+        const unit = units.find((u) => u.unit_id === unitId);
+        if (!unit) return;
+
+        const existing = readingMapForMonth.get(unitId) || null;
+        const draft =
+          draftsRef.current[unitId] ||
+          buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants);
+        const activeTenant = resolveActiveTenantForUnit(unit);
+        const hasMeter2 = Boolean(unit.water_rr_number2);
+
+        const parsedRate = Number(draft.waterRate);
+        const waterRate =
+          draft.waterRate.trim() !== '' &&
+          Number.isFinite(parsedRate) &&
+          parsedRate >= 0
+            ? parsedRate
+            : activeTenant?.water_charge ?? existing?.water_rate ?? 0.25;
+
+        let ebPrev = Math.max(0, Number(draft.ebPrevReading) || existing?.eb_prev_reading || 0);
+        let ebCurr = Math.max(0, Number(draft.ebCurrReading) || existing?.eb_curr_reading || 0);
+        let ebBill = Math.max(0, Number(draft.ebBillAmount) || existing?.eb_bill_amount || 0);
+        let ebUrl = draft.ebScreenshotUrl || existing?.eb_screenshot_url || '';
+
+        let prev1 = Number(draft.prevReading1) || existing?.prev_reading_1 || 0;
+        let curr1 = Number(draft.currReading1) || existing?.curr_reading_1 || 0;
+        let prev2 = hasMeter2
+          ? Number(draft.prevReading2) || existing?.prev_reading_2 || 0
+          : 0;
+        let curr2 = hasMeter2
+          ? Number(draft.currReading2) || existing?.curr_reading_2 || 0
+          : 0;
+        let waterUrl = draft.waterScreenshotUrl || existing?.water_screenshot_url || '';
+
+        let unitHasAppliedItem = false;
+
+        unitItems.forEach((item) => {
+          const parsed = parseBulkAssignTarget(item.assignTarget);
+          if (!parsed) return;
+
+          if (parsed.kind === 'eb') {
+            ebUrl = item.uploadedUrl;
+            const canApplyEbNumeric =
+              !item.lowConfidence || Boolean(options?.allowLowConfidenceOverride);
+            if (canApplyEbNumeric) {
+              const presStr = item.ebPresentReadingInput.trim();
+              if (presStr !== '') {
+                const presVal = Number(presStr);
+                if (Number.isFinite(presVal) && presVal >= 0) {
+                  ebCurr = presVal;
+                }
+              }
+              const billStr = item.ebBillAmountInput.trim();
+              if (billStr !== '') {
+                const billVal = Number(billStr);
+                if (Number.isFinite(billVal) && billVal >= 0) {
+                  ebBill = billVal;
+                }
+              }
+            }
+            appliedIds.add(item.localId);
+            unitHasAppliedItem = true;
+          } else {
+            waterUrl = item.uploadedUrl;
+            const readingStr = item.waterReadingInput.trim();
+            const canApplyNumeric =
+              readingStr !== '' &&
+              (!item.lowConfidence || Boolean(options?.allowLowConfidenceOverride));
+            if (canApplyNumeric) {
+              const val = Number(readingStr);
+              if (Number.isFinite(val) && val >= 0) {
+                if (parsed.kind === 'water1') {
+                  if (val < prev1) {
+                    validationWarnings[item.localId] =
+                      `Reading (${val}) is lower than opening (${prev1}) — photo saved, please verify digits.`;
+                  } else {
+                    curr1 = val;
+                  }
+                } else if (parsed.kind === 'water2') {
+                  if (val < prev2) {
+                    validationWarnings[item.localId] =
+                      `Reading (${val}) is lower than opening #2 (${prev2}) — photo saved, please verify digits.`;
+                  } else {
+                    curr2 = val;
+                  }
+                }
+              }
+            }
+            appliedIds.add(item.localId);
+            unitHasAppliedItem = true;
+          }
+        });
+
+        if (!unitHasAppliedItem) return;
+
+        const netConsumption =
+          Math.max(0, curr1 - prev1) +
+          (hasMeter2 ? Math.max(0, curr2 - prev2) : 0);
+        const waterBillAmount = Math.round(netConsumption * waterRate);
+
+        records.push({
+          id:
+            existing?.id ||
+            `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
+          property_id: unit.property_id,
+          unit_id: unit.unit_id,
+          tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+          billing_month: billingMonth,
+          eb_prev_reading: ebPrev,
+          eb_curr_reading: ebCurr,
+          eb_bill_amount: ebBill,
+          eb_screenshot_url: ebUrl,
+          eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+          prev_reading_1: prev1,
+          curr_reading_1: curr1,
+          prev_reading_2: prev2,
+          curr_reading_2: curr2,
+          net_consumption: netConsumption,
+          water_rate: waterRate,
+          water_bill_amount: waterBillAmount,
+          water_screenshot_url: waterUrl,
+          captured_at: new Date().toISOString(),
+        });
+      });
+
+      return { records, appliedIds, validationWarnings };
+    },
+    [
+      units,
+      readingMapForMonth,
+      billingMonth,
+      utilityReadings,
+      tenants,
+      resolveActiveTenantForUnit,
+    ]
+  );
+
+  const persistRecordsAndSyncDrafts = useCallback(
+    async (recordsToSave: UtilityReading[]): Promise<boolean> => {
+      if (recordsToSave.length === 0) return true;
+      let ok = true;
+      if (onSaveUtilityReadingsBatch) {
+        const res = await onSaveUtilityReadingsBatch(recordsToSave);
+        ok = res !== false;
+      } else if (onSaveUtilityReading) {
+        for (const rec of recordsToSave) {
+          const res = await onSaveUtilityReading(
+            rec,
+            !readingMapForMonth.has(rec.unit_id),
+            { silent: true }
+          );
+          if (res === false) {
+            ok = false;
+            break;
+          }
+        }
+      }
+
+      if (!ok) return false;
+
+      setDrafts((prev) => {
+        const next = { ...prev };
+        recordsToSave.forEach((rec) => {
+          const unit = units.find((u) => u.unit_id === rec.unit_id);
+          const cur =
+            next[rec.unit_id] ||
+            (unit
+              ? buildInitialDraftForUnit(unit, billingMonth, utilityReadings, tenants)
+              : undefined);
+          if (!cur) return;
+          next[rec.unit_id] = {
+            ...cur,
+            ebPrevReading: String(rec.eb_prev_reading ?? cur.ebPrevReading),
+            ebCurrReading: String(rec.eb_curr_reading ?? cur.ebCurrReading),
+            ebBillAmount: String(rec.eb_bill_amount),
+            ebScreenshotUrl: rec.eb_screenshot_url || cur.ebScreenshotUrl,
+            prevReading1: String(rec.prev_reading_1),
+            currReading1: String(rec.curr_reading_1),
+            prevReading2: String(rec.prev_reading_2),
+            currReading2: String(rec.curr_reading_2),
+            waterRate: String(rec.water_rate),
+            waterScreenshotUrl: rec.water_screenshot_url || cur.waterScreenshotUrl,
+            isDirty: false,
+            errorMsg: null,
+          };
+        });
+        return next;
+      });
+
+      setUnitAutoSaveState((prev) => {
+        const next = { ...prev };
+        recordsToSave.forEach((rec) => {
+          next[rec.unit_id] = 'saved';
+        });
+        return next;
+      });
+
+      return true;
+    },
+    [
+      onSaveUtilityReadingsBatch,
+      onSaveUtilityReading,
+      readingMapForMonth,
+      units,
+      billingMonth,
+      utilityReadings,
+      tenants,
+    ]
+  );
+
+  const handleBulkPhotoUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0 || isReadOnly || isBulkProcessing) {
+      return;
+    }
+    const files: File[] = Array.from(fileList);
+    e.target.value = '';
+
+    setGlobalError(null);
+    setSavedToast(null);
+
+    // Revoke previous batch object URLs cleanly
+    bulkThumbUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+    bulkThumbUrlsRef.current = [];
+
+    const initialItems: BulkReviewItem[] = files.map((file, idx) => {
+      const thumb = URL.createObjectURL(file);
+      bulkThumbUrlsRef.current.push(thumb);
+      return {
+        localId: `bulk-${Date.now()}-${idx}`,
+        fileName: file.name,
+        thumbnailUrl: thumb,
+        uploadedUrl: '',
+        status: 'processing',
+        photoKind: 'unknown',
+        assignTarget: '',
+        detectedSerialOrRr: '',
+        detectedAccountId: '',
+        handwrittenFloorHint: '',
+        lowConfidence: false,
+        confidenceReason: 'Uploading & analyzing...',
+        ocrSkipped: false,
+        waterReadingInput: '',
+        ebPresentReadingInput: '',
+        ebBillAmountInput: '',
+        dirtyInModal: false,
+      };
+    });
+
+    setBulkItems(initialItems);
+    setBulkProgress({ done: 0, total: files.length });
+    setIsBulkProcessing(true);
+    setShowBulkReviewModal(true);
+
+    const candidateUnits: BulkMeterUnitCandidate[] = propertyUnits.map((u) => {
+      const prop = properties.find((p) => p.property_id === u.property_id);
+      const activeT = resolveActiveTenantForUnit(u);
+      return {
+        id: u.unit_id,
+        unit_name: getUnitDisplayName(
+          u,
+          tenants,
+          getUnitOriginalName(u) || u.unit_name
+        ),
+        property_name: prop?.property_name,
+        floor: u.floor,
+        tenant_name: activeT?.full_name || '',
+        eb_rr_number: u.eb_rr_number || '',
+        eb_account_number: u.eb_account_number || '',
+        water_rr_number_1: u.water_rr_number || '',
+        water_rr_number_2: u.water_rr_number2 || '',
+      };
+    });
+
+    const ocrConfigured = isGeminiOcrConfigured();
+    const processedResults: BulkReviewItem[] = [...initialItems];
+    let doneCount = 0;
+
+    const processSingleIndex = async (idx: number) => {
+      const file = files[idx];
+      const baseItem = initialItems[idx];
+
+      let compressed = file;
+      try {
+        compressed = await compressImageForUpload(file);
+      } catch {
+        compressed = file;
+      }
+
+      const [uploadRes, visionRes] = await Promise.all([
+        uploadMeterReadingScreenshot(
+          compressed,
+          `bulk/${billingMonth}/${selectedPropertyId === 'ALL' ? 'all-houses' : selectedPropertyId}`
+        )
+          .then((url) => ({ ok: true as const, url }))
+          .catch((err) => ({ ok: false as const, err })),
+        ocrConfigured
+          ? analyzeBulkMeterPhotoWithGemini(compressed, candidateUnits)
+              .then((res) => ({ ok: true as const, res }))
+              .catch((err) => ({ ok: false as const, err }))
+          : Promise.resolve({ ok: false as const, skipped: true as const }),
+      ]);
+
+      let nextItem: BulkReviewItem = { ...baseItem };
+
+      if (!uploadRes.ok) {
+        nextItem = {
+          ...nextItem,
+          status: 'error',
+          errorMsg: formatErrorMessage(
+            uploadRes.err,
+            'Failed uploading image to "meter-readings" bucket.'
+          ),
+        };
+      } else {
+        nextItem.uploadedUrl = uploadRes.url;
+      }
+
+      if (visionRes.ok) {
+        const vr = visionRes.res;
+        let assignTarget: BulkAssignTarget = '';
+        if (vr.matched_unit_id) {
+          if (vr.photo_kind === 'eb_bill') {
+            assignTarget = `eb:${vr.matched_unit_id}`;
+          } else if (vr.photo_kind === 'water_meter') {
+            assignTarget = `${
+              vr.matched_water_meter_slot === 2 ? 'water2' : 'water1'
+            }:${vr.matched_unit_id}`;
+          }
+        }
+
+        nextItem = {
+          ...nextItem,
+          photoKind: vr.photo_kind,
+          assignTarget,
+          detectedSerialOrRr: vr.detected_serial_or_rr,
+          detectedAccountId: vr.detected_account_id,
+          handwrittenFloorHint: vr.handwritten_floor_hint,
+          lowConfidence: vr.low_confidence,
+          confidenceReason: vr.confidence_reason,
+          ocrSkipped: false,
+          waterReadingInput:
+            vr.water_odometer_reading !== null
+              ? String(vr.water_odometer_reading)
+              : '',
+          ebPresentReadingInput:
+            vr.eb_present_reading !== null ? String(vr.eb_present_reading) : '',
+          ebBillAmountInput:
+            vr.eb_bill_amount !== null ? String(vr.eb_bill_amount) : '',
+        };
+      } else {
+        nextItem = {
+          ...nextItem,
+          ocrSkipped: true,
+          lowConfidence: true,
+          confidenceReason: ocrConfigured
+            ? 'OCR could not auto-read this photo — select unit & type digits manually.'
+            : 'Manual assignment (Gemini OCR key not configured).',
+        };
+      }
+
+      if (nextItem.status !== 'error') {
+        nextItem.status =
+          nextItem.assignTarget && !nextItem.lowConfidence
+            ? 'needs_review'
+            : 'needs_review';
+      }
+
+      processedResults[idx] = nextItem;
+      doneCount += 1;
+      setBulkProgress({ done: doneCount, total: files.length });
+      setBulkItems((prev) =>
+        prev.map((p) => (p.localId === nextItem.localId ? nextItem : p))
+      );
+    };
+
+    // Process up to 3 photos concurrently for fast throughput without rate-limit spikes
+    const concurrency = 3;
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(concurrency, files.length) },
+      async () => {
+        while (cursor < files.length) {
+          const myIdx = cursor++;
+          await processSingleIndex(myIdx);
+        }
+      }
+    );
+    await Promise.all(workers);
+
+    // Auto-save all matched items immediately to Supabase utility_readings
+    const { records, appliedIds, validationWarnings } =
+      buildRecordsFromBulkReviewItems(processedResults, {
+        allowLowConfidenceOverride: false,
+      });
+
+    let batchSaveOk = true;
+    if (records.length > 0) {
+      batchSaveOk = await persistRecordsAndSyncDrafts(records);
+      if (!batchSaveOk) {
+        setGlobalError(
+          'Uploaded photos, but failed auto-saving matched readings to Supabase. Click Save All Reviewed Changes to retry.'
+        );
+      }
+    }
+
+    setBulkItems((prev) =>
+      prev.map((item) => {
+        if (item.status === 'error') return item;
+        const warning = validationWarnings[item.localId];
+        if (batchSaveOk && appliedIds.has(item.localId)) {
+          return {
+            ...item,
+            status: item.lowConfidence || warning ? 'needs_review' : 'saved',
+            confidenceReason: warning || item.confidenceReason,
+            dirtyInModal: false,
+          };
+        }
+        return { ...item, status: 'needs_review' };
+      })
+    );
+
+    if (records.length > 0 && batchSaveOk) {
+      setSavedToast(
+        `Bulk uploaded ${files.length} photo(s) and auto-saved ${records.length} unit reading(s) to Supabase.`
+      );
+      window.setTimeout(() => setSavedToast(null), 5000);
+    }
+
+    setIsBulkProcessing(false);
+  };
+
+  const updateBulkItemField = (
+    localId: string,
+    patch: Partial<BulkReviewItem>
+  ) => {
+    setBulkItems((prev) =>
+      prev.map((item) =>
+        item.localId === localId
+          ? {
+              ...item,
+              ...patch,
+              dirtyInModal: true,
+              status: item.status === 'error' ? 'error' : 'needs_review',
+            }
+          : item
+      )
+    );
+  };
+
+  const handleApplySingleBulkItem = async (item: BulkReviewItem) => {
+    if (isReadOnly || isBulkSavingModal || !item.uploadedUrl || !item.assignTarget) {
+      return;
+    }
+    setIsBulkSavingModal(true);
+    try {
+      const { records, validationWarnings } = buildRecordsFromBulkReviewItems(
+        [item],
+        { allowLowConfidenceOverride: true }
+      );
+      if (records.length === 0) return;
+      const ok = await persistRecordsAndSyncDrafts(records);
+      if (!ok) {
+        setGlobalError('Failed saving photo assignment to Supabase. Please retry.');
+        return;
+      }
+      const warning = validationWarnings[item.localId];
+      setBulkItems((prev) =>
+        prev.map((cur) =>
+          cur.localId === item.localId
+            ? {
+                ...cur,
+                status: warning ? 'needs_review' : 'saved',
+                lowConfidence: Boolean(warning),
+                confidenceReason: warning || cur.confidenceReason,
+                dirtyInModal: false,
+              }
+            : cur
+        )
+      );
+      setSavedToast(`Saved ${item.fileName} to unit readings.`);
+      window.setTimeout(() => setSavedToast(null), 4000);
+    } finally {
+      setIsBulkSavingModal(false);
+    }
+  };
+
+  const handleSaveAllBulkReviewItems = async () => {
+    if (isReadOnly || isBulkSavingModal) return;
+    const candidates = bulkItems.filter(
+      (i) => i.uploadedUrl && i.assignTarget && i.status !== 'error'
+    );
+    if (candidates.length === 0) {
+      setShowBulkReviewModal(false);
+      return;
+    }
+    setIsBulkSavingModal(true);
+    try {
+      const { records, appliedIds, validationWarnings } =
+        buildRecordsFromBulkReviewItems(candidates, {
+          allowLowConfidenceOverride: true,
+        });
+      if (records.length === 0) {
+        setShowBulkReviewModal(false);
+        return;
+      }
+      const ok = await persistRecordsAndSyncDrafts(records);
+      if (!ok) {
+        setGlobalError(
+          'Failed saving reviewed meter readings to Supabase. Please check and retry.'
+        );
+        return;
+      }
+      setBulkItems((prev) =>
+        prev.map((cur) => {
+          if (!appliedIds.has(cur.localId)) return cur;
+          const warning = validationWarnings[cur.localId];
+          return {
+            ...cur,
+            status: warning ? 'needs_review' : 'saved',
+            lowConfidence: Boolean(warning),
+            confidenceReason: warning || cur.confidenceReason,
+            dirtyInModal: false,
+          };
+        })
+      );
+      setSavedToast(
+        `Saved ${records.length} unit reading(s) from Bulk Photo Review.`
+      );
+      window.setTimeout(() => setSavedToast(null), 5000);
+      setShowBulkReviewModal(false);
+    } finally {
+      setIsBulkSavingModal(false);
     }
   };
 
@@ -1272,6 +1901,56 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           </div>
         )}
 
+        {/* Bulk Upload Meter Photos Action Bar (Water & BESCOM) */}
+        {!isReadOnly && (
+          <div className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50/90 via-white to-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#0f172a]">
+                <Images className="w-4 h-4 text-[#489E44] shrink-0" />
+                <span>Bulk Upload Meter Photos (Water &amp; BESCOM)</span>
+              </div>
+              <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                Select multiple Water Meter &amp; BESCOM Bill photos — auto-matched by Serial / RR No., compressed &amp; saved to Supabase.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {bulkItems.length > 0 && !showBulkReviewModal && (
+                <button
+                  type="button"
+                  onClick={() => setShowBulkReviewModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-2 text-xs font-bold text-[#3E8E41] hover:bg-emerald-50 cursor-pointer min-h-[38px]"
+                >
+                  <span>Review Photos ({bulkItems.length})</span>
+                </button>
+              )}
+              <label
+                className={`inline-flex items-center gap-2 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] shadow-xs cursor-pointer min-h-[38px] ${
+                  isBulkProcessing ? 'opacity-65 pointer-events-none' : ''
+                }`}
+              >
+                {isBulkProcessing ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <Upload className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {isBulkProcessing
+                    ? `Processing (${bulkProgress.done}/${bulkProgress.total})...`
+                    : 'Bulk Upload Meter Photos'}
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => void handleBulkPhotoUpload(e)}
+                  disabled={isBulkProcessing || Boolean(ocrBusyKey)}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
         {/* Status Summary Strip + Export Water Reading */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -1602,17 +2281,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                 )}
                                 {ebImgUrl && (
                                   <div className="inline-flex items-center gap-1.5">
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
-                                      <Check className="w-2.5 h-2.5" />
-                                      <span>Photo Uploaded</span>
-                                    </span>
                                     <a
                                       href={ebImgUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
                                       title="View EB Bill Photo"
                                     >
+                                      <img
+                                        src={ebImgUrl}
+                                        alt={`${rowDisplayTitle} EB`}
+                                        className="w-6 h-6 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                                      />
                                       <span>View Photo</span>
                                       <ExternalLink className="w-2.5 h-2.5" />
                                     </a>
@@ -1755,17 +2435,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                 )}
                                 {waterImgUrl && (
                                   <div className="inline-flex items-center gap-1.5">
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
-                                      <Check className="w-2.5 h-2.5" />
-                                      <span>Photo Uploaded</span>
-                                    </span>
                                     <a
                                       href={waterImgUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
                                       title="View Water Meter Photo"
                                     >
+                                      <img
+                                        src={waterImgUrl}
+                                        alt={`${rowDisplayTitle} Water`}
+                                        className="w-6 h-6 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                                      />
                                       <span>View Photo</span>
                                       <ExternalLink className="w-2.5 h-2.5" />
                                     </a>
@@ -1835,8 +2516,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                     </span>
                                   </span>
                                 </div>
-                                {!isReadOnly && (
-                                  <div onClick={(e) => e.stopPropagation()}>
+                                <div
+                                  className="flex items-center gap-1.5 shrink-0"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {!isReadOnly && (
                                     <label className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer whitespace-nowrap">
                                       {isW2Busy ? (
                                         <Loader2 className="w-3 h-3 animate-spin" />
@@ -1856,8 +2540,25 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                         disabled={Boolean(ocrBusyKey)}
                                       />
                                     </label>
-                                  </div>
-                                )}
+                                  )}
+                                  {waterImgUrl && (
+                                    <a
+                                      href={waterImgUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
+                                      title="View Water Meter Photo"
+                                    >
+                                      <img
+                                        src={waterImgUrl}
+                                        alt={`${rowDisplayTitle} Water #2`}
+                                        className="w-6 h-6 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                                      />
+                                      <span>View Photo</span>
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                    </a>
+                                  )}
+                                </div>
                               </div>
                             </td>
                             <td className="py-1.5 px-2 border-r border-slate-200 text-right">
@@ -2137,21 +2838,20 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           Unit EB Bill Amount (INR)
                         </label>
                         {(draft.ebScreenshotUrl || existing?.eb_screenshot_url) && (
-                          <div className="inline-flex items-center gap-1.5">
-                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
-                              <Check className="w-2.5 h-2.5" />
-                              <span>Photo Uploaded</span>
-                            </span>
-                            <a
-                              href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
-                            >
-                              <span>View Photo</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </a>
-                          </div>
+                          <a
+                            href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
+                          >
+                            <img
+                              src={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                              alt="EB Bill"
+                              className="w-5 h-5 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                            />
+                            <span>View Photo</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
                         )}
                       </div>
                       <input
@@ -2336,21 +3036,20 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                       </span>
                       <div className="flex items-center gap-2">
                         {(draft.waterScreenshotUrl || existing?.water_screenshot_url) && (
-                          <div className="inline-flex items-center gap-1.5">
-                            <span className="inline-flex items-center gap-0.5 rounded bg-white border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-[#3E8E41]">
-                              <Check className="w-2.5 h-2.5" />
-                              <span>Photo Uploaded</span>
-                            </span>
-                            <a
-                              href={draft.waterScreenshotUrl || existing?.water_screenshot_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3E8E41] hover:underline"
-                            >
-                              <span>View Photo</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </a>
-                          </div>
+                          <a
+                            href={draft.waterScreenshotUrl || existing?.water_screenshot_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-50"
+                          >
+                            <img
+                              src={draft.waterScreenshotUrl || existing?.water_screenshot_url}
+                              alt="Water Meter"
+                              className="w-5 h-5 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                            />
+                            <span>View Photo</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
                         )}
                         <span className="font-mono font-bold text-[#3E8E41] tabular-nums">
                           {formatINR(waterBillAmount)}
@@ -2668,6 +3367,411 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                 <Printer className="w-4 h-4" />
                 <span>Print Sheet</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Bulk Photo Review & Assignment Modal */}
+      {showBulkReviewModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#0f172a]/60 backdrop-blur-xs p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-review-modal-title"
+        >
+          <div className="w-full sm:w-[96vw] sm:max-w-3xl max-h-[92vh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-gray-200 bg-white shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-4 py-3.5 border-b border-slate-200 bg-slate-50 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-mono font-bold text-[#3E8E41]">
+                    {selectedHouseObj?.property_name || 'All Houses'} ·{' '}
+                    {formatBillingMonthLabel(billingMonth)}
+                  </span>
+                  {isBulkProcessing ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>
+                        Scanning {bulkProgress.done}/{bulkProgress.total}
+                      </span>
+                    </span>
+                  ) : (
+                    <>
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                        {bulkItems.filter((i) => i.status === 'saved').length} Saved
+                      </span>
+                      {bulkItems.filter((i) => i.status === 'needs_review').length > 0 && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                          {bulkItems.filter((i) => i.status === 'needs_review').length}{' '}
+                          Needs Review
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                <h3
+                  id="bulk-review-modal-title"
+                  className="text-sm sm:text-base font-extrabold text-[#0f172a] mt-0.5"
+                >
+                  Bulk Meter Photo Review &amp; Assignment
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkReviewModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer shrink-0"
+                aria-label="Close bulk review modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3 bg-slate-50/40">
+              {bulkItems.map((item) => {
+                const parsedTarget = parseBulkAssignTarget(item.assignTarget);
+                const matchedUnit = parsedTarget
+                  ? units.find((u) => u.unit_id === parsedTarget.unitId) || null
+                  : null;
+                const matchedDraft = matchedUnit
+                  ? drafts[matchedUnit.unit_id] ||
+                    buildInitialDraftForUnit(
+                      matchedUnit,
+                      billingMonth,
+                      utilityReadings,
+                      tenants
+                    )
+                  : null;
+                const isWaterMode =
+                  parsedTarget?.kind === 'water1' ||
+                  parsedTarget?.kind === 'water2' ||
+                  (!parsedTarget && item.photoKind === 'water_meter');
+                const isEbMode =
+                  parsedTarget?.kind === 'eb' ||
+                  (!parsedTarget && item.photoKind === 'eb_bill');
+
+                const openingReference =
+                  matchedDraft && parsedTarget?.kind === 'water2'
+                    ? matchedDraft.prevReading2
+                    : matchedDraft?.prevReading1;
+
+                return (
+                  <div
+                    key={item.localId}
+                    className={`rounded-xl border bg-white p-3 shadow-2xs transition-colors ${
+                      item.status === 'error'
+                        ? 'border-rose-300 bg-rose-50/40'
+                        : item.status === 'saved' && !item.dirtyInModal
+                          ? 'border-emerald-200'
+                          : 'border-amber-300 bg-amber-50/20'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      {/* Clickable Photo Thumbnail */}
+                      <a
+                        href={item.uploadedUrl || item.thumbnailUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="shrink-0 group relative rounded-lg overflow-hidden border border-slate-200 w-16 h-16 sm:w-20 sm:h-20 bg-slate-100 block"
+                        title="Open full-size photo"
+                      >
+                        <img
+                          src={item.thumbnailUrl}
+                          alt={item.fileName}
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-0 inset-x-0 bg-black/55 text-white text-[9px] font-bold text-center py-0.5 opacity-90 group-hover:opacity-100">
+                          Zoom
+                        </span>
+                      </a>
+
+                      {/* Details & Controls */}
+                      <div className="flex-1 min-w-0 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-bold text-[#0f172a] truncate max-w-[180px] sm:max-w-[240px]">
+                              {item.fileName}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                item.photoKind === 'water_meter'
+                                  ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                                  : item.photoKind === 'eb_bill'
+                                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                    : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {item.photoKind === 'water_meter'
+                                ? 'Water Meter'
+                                : item.photoKind === 'eb_bill'
+                                  ? 'BESCOM Bill'
+                                  : 'Unclassified'}
+                            </span>
+                          </div>
+
+                          {item.status === 'processing' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-700">
+                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              <span>Analyzing...</span>
+                            </span>
+                          ) : item.status === 'error' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                              Upload Error
+                            </span>
+                          ) : item.status === 'saved' && !item.dirtyInModal ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-[#3E8E41]">
+                              <Check className="w-2.5 h-2.5" />
+                              <span>Saved ✓</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                              <AlertTriangle className="w-2.5 h-2.5" />
+                              <span>
+                                {item.lowConfidence && !item.ocrSkipped
+                                  ? 'Verify / Obscured Digits'
+                                  : 'Needs Assignment'}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Detected Serial / RR / Cap Note */}
+                        {item.status !== 'processing' && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+                            {item.detectedSerialOrRr && (
+                              <span>
+                                Serial / RR:{' '}
+                                <strong className="font-mono text-[#0f172a]">
+                                  {item.detectedSerialOrRr}
+                                </strong>
+                              </span>
+                            )}
+                            {item.detectedAccountId && (
+                              <span>
+                                Acct ID:{' '}
+                                <strong className="font-mono text-[#0f172a]">
+                                  {item.detectedAccountId}
+                                </strong>
+                              </span>
+                            )}
+                            {item.handwrittenFloorHint && (
+                              <span>
+                                Cap Note:{' '}
+                                <strong className="text-[#3E8E41]">
+                                  &ldquo;{item.handwrittenFloorHint}&rdquo;
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {item.errorMsg ? (
+                          <div className="text-[11px] font-semibold text-rose-700">
+                            {safeUiText(item.errorMsg)}
+                          </div>
+                        ) : item.confidenceReason && item.status !== 'processing' ? (
+                          <div className="text-[10px] text-slate-500 leading-snug">
+                            {safeUiText(item.confidenceReason)}
+                          </div>
+                        ) : null}
+
+                        {/* Unit / Meter Selector + Inline Numeric Inputs */}
+                        {item.status !== 'processing' && item.status !== 'error' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1 items-end">
+                            <div className="sm:col-span-6">
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                Matched Tenant / Unit &amp; Meter
+                              </label>
+                              <select
+                                value={item.assignTarget}
+                                onChange={(e) => {
+                                  const nextTarget = e.target
+                                    .value as BulkAssignTarget;
+                                  const parsed = parseBulkAssignTarget(nextTarget);
+                                  updateBulkItemField(item.localId, {
+                                    assignTarget: nextTarget,
+                                    photoKind: parsed
+                                      ? parsed.kind === 'eb'
+                                        ? 'eb_bill'
+                                        : 'water_meter'
+                                      : item.photoKind,
+                                  });
+                                }}
+                                className={`w-full rounded-lg border px-2 py-1.5 text-[11px] font-semibold text-[#0f172a] bg-white min-h-[34px] ${
+                                  !item.assignTarget
+                                    ? 'border-amber-400 bg-amber-50/40'
+                                    : 'border-slate-300'
+                                }`}
+                              >
+                                <option value="">— Select Unit &amp; Meter —</option>
+                                {propertyUnits.map((u) => {
+                                  const uTitle = getUnitDisplayName(
+                                    u,
+                                    tenants,
+                                    getUnitOriginalName(u) || u.unit_name
+                                  );
+                                  return (
+                                    <React.Fragment key={u.unit_id}>
+                                      <option value={`water1:${u.unit_id}`}>
+                                        {uTitle} ({u.floor}) — Water #1 (
+                                        {u.water_rr_number || 'N/A'})
+                                      </option>
+                                      {u.water_rr_number2 && (
+                                        <option value={`water2:${u.unit_id}`}>
+                                          {uTitle} ({u.floor}) — Water #2 (
+                                          {u.water_rr_number2})
+                                        </option>
+                                      )}
+                                      <option value={`eb:${u.unit_id}`}>
+                                        {uTitle} ({u.floor}) — BESCOM/EB (
+                                        {formatUnitEbDisplay(
+                                          u.eb_rr_number,
+                                          u.eb_account_number
+                                        )}
+                                        )
+                                      </option>
+                                    </React.Fragment>
+                                  );
+                                })}
+                              </select>
+                            </div>
+
+                            {isEbMode ? (
+                              <>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                    Present (kWh)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    inputMode="numeric"
+                                    placeholder="kWh"
+                                    value={item.ebPresentReadingInput}
+                                    onChange={(e) =>
+                                      updateBulkItemField(item.localId, {
+                                        ebPresentReadingInput: e.target.value,
+                                      })
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-right font-mono text-xs font-bold text-[#0f172a] min-h-[34px]"
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                    EB Bill (₹)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    inputMode="numeric"
+                                    placeholder="Amount ₹"
+                                    value={item.ebBillAmountInput}
+                                    onChange={(e) =>
+                                      updateBulkItemField(item.localId, {
+                                        ebBillAmountInput: e.target.value,
+                                      })
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-right font-mono text-xs font-bold text-[#0f172a] min-h-[34px]"
+                                  />
+                                </div>
+                              </>
+                            ) : (
+                              <div className="sm:col-span-4">
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                  Closing Reading (L)
+                                  {openingReference !== undefined
+                                    ? ` · Open: ${openingReference}`
+                                    : ''}
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  inputMode="numeric"
+                                  placeholder={
+                                    item.lowConfidence || !isWaterMode
+                                      ? 'Type obscured digits'
+                                      : 'Closing reading'
+                                  }
+                                  value={item.waterReadingInput}
+                                  onChange={(e) =>
+                                    updateBulkItemField(item.localId, {
+                                      waterReadingInput: e.target.value,
+                                    })
+                                  }
+                                  className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-bold text-[#0f172a] min-h-[34px] ${
+                                    item.lowConfidence && item.waterReadingInput === ''
+                                      ? 'border-amber-400 bg-amber-50/50'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                />
+                              </div>
+                            )}
+
+                            <div className="sm:col-span-2 flex justify-end">
+                              <button
+                                type="button"
+                                disabled={
+                                  !item.assignTarget ||
+                                  !item.uploadedUrl ||
+                                  isBulkSavingModal ||
+                                  (item.status === 'saved' && !item.dirtyInModal)
+                                }
+                                onClick={() => void handleApplySingleBulkItem(item)}
+                                className="w-full inline-flex items-center justify-center gap-1 rounded-lg bg-[#0f172a] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 cursor-pointer disabled:cursor-not-allowed min-h-[34px]"
+                              >
+                                <Check className="w-3 h-3" />
+                                <span>
+                                  {item.status === 'saved' && !item.dirtyInModal
+                                    ? 'Saved'
+                                    : 'Apply'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-4 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+              <div className="text-[11px] text-slate-500">
+                Matched photos save automatically; obscured or unassigned photos can be updated here.
+              </div>
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setShowBulkReviewModal(false)}
+                  className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer min-h-[38px]"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isBulkProcessing ||
+                    isBulkSavingModal ||
+                    bulkItems.every(
+                      (i) => !i.assignTarget || !i.uploadedUrl || i.status === 'error'
+                    )
+                  }
+                  onClick={() => void handleSaveAllBulkReviewItems()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-4 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] disabled:opacity-50 cursor-pointer min-h-[38px]"
+                >
+                  {isBulkSavingModal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isBulkSavingModal ? 'Saving...' : 'Save All Reviewed Changes'}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -160,3 +160,319 @@ export async function extractBillOrMeterWithGemini(
 
   return JSON.parse((response.text || '{}').trim()) as EbOcrResult;
 }
+
+export interface BulkMeterUnitCandidate {
+  id: string;
+  unit_name: string;
+  property_name?: string;
+  floor: string;
+  tenant_name: string;
+  eb_rr_number: string;
+  eb_account_number: string;
+  water_rr_number_1: string;
+  water_rr_number_2: string;
+}
+
+export type BulkPhotoMeterKind = 'water_meter' | 'eb_bill' | 'unknown';
+
+export interface BulkMeterVisionResult {
+  photo_kind: BulkPhotoMeterKind;
+  matched_unit_id: string | null;
+  matched_water_meter_slot: 1 | 2 | null;
+  detected_serial_or_rr: string;
+  detected_account_id: string;
+  handwritten_floor_hint: string;
+  water_odometer_reading: number | null;
+  eb_present_reading: number | null;
+  eb_bill_amount: number | null;
+  low_confidence: boolean;
+  confidence_reason: string;
+}
+
+function normalizeIdentifier(raw: string | undefined | null): string {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function identifiersMatch(a: string | undefined | null, b: string | undefined | null): boolean {
+  const na = normalizeIdentifier(a);
+  const nb = normalizeIdentifier(b);
+  if (!na || !nb || na.length < 4 || nb.length < 4) return false;
+  if (na === nb) return true;
+  // Compare core numeric portion if both share a long >=6 digit serial prefix (e.g. 1052360-11/22 vs 1052360)
+  const digitsA = na.replace(/\D/g, '');
+  const digitsB = nb.replace(/\D/g, '');
+  if (digitsA.length >= 6 && digitsB.length >= 6) {
+    if (digitsA === digitsB) return true;
+    const minLen = Math.min(digitsA.length, digitsB.length);
+    if (minLen >= 6 && (digitsA.startsWith(digitsB) || digitsB.startsWith(digitsA))) {
+      return true;
+    }
+  }
+  return na.includes(nb) || nb.includes(na);
+}
+
+function normalizeFloorHintToken(raw: string | undefined | null): string {
+  const s = String(raw || '').toLowerCase().trim();
+  if (!s) return '';
+  if (/\b(g|gf|ground)\b/.test(s) || s.includes('g floor') || s.includes('ground')) {
+    return 'ground';
+  }
+  const numMatch = /\b(\d+)\s*(st|nd|rd|th)?\b/.exec(s);
+  if (numMatch) {
+    return `floor_${numMatch[1]}`;
+  }
+  if (s.includes('first')) return 'floor_1';
+  if (s.includes('second')) return 'floor_2';
+  if (s.includes('third')) return 'floor_3';
+  if (s.includes('fourth')) return 'floor_4';
+  if (s.includes('fifth')) return 'floor_5';
+  return s.replace(/[^a-z0-9]/g, '');
+}
+
+function toNullableFiniteNumber(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function applyDeterministicUnitMatching(
+  parsed: Partial<BulkMeterVisionResult>,
+  candidateUnits: BulkMeterUnitCandidate[]
+): BulkMeterVisionResult {
+  let kind: BulkPhotoMeterKind =
+    parsed.photo_kind === 'water_meter' || parsed.photo_kind === 'eb_bill'
+      ? parsed.photo_kind
+      : 'unknown';
+
+  const serialOrRr = String(parsed.detected_serial_or_rr || '').trim();
+  const accountId = String(parsed.detected_account_id || '').trim();
+  const floorHint = String(parsed.handwritten_floor_hint || '').trim();
+  let matchedUnitId: string | null =
+    parsed.matched_unit_id &&
+    candidateUnits.some((u) => u.id === parsed.matched_unit_id)
+      ? parsed.matched_unit_id
+      : null;
+  let waterSlot: 1 | 2 | null =
+    parsed.matched_water_meter_slot === 1 || parsed.matched_water_meter_slot === 2
+      ? parsed.matched_water_meter_slot
+      : null;
+
+  // 1. Strongest match: Printed Serial / RR / Account ID comparison
+  for (const unit of candidateUnits) {
+    if (
+      unit.water_rr_number_1 &&
+      identifiersMatch(serialOrRr, unit.water_rr_number_1)
+    ) {
+      kind = 'water_meter';
+      matchedUnitId = unit.id;
+      waterSlot = 1;
+      break;
+    }
+    if (
+      unit.water_rr_number_2 &&
+      identifiersMatch(serialOrRr, unit.water_rr_number_2)
+    ) {
+      kind = 'water_meter';
+      matchedUnitId = unit.id;
+      waterSlot = 2;
+      break;
+    }
+  }
+
+  if (!matchedUnitId || kind === 'eb_bill' || kind === 'unknown') {
+    for (const unit of candidateUnits) {
+      const rrMatched =
+        unit.eb_rr_number &&
+        (identifiersMatch(serialOrRr, unit.eb_rr_number) ||
+          identifiersMatch(accountId, unit.eb_rr_number));
+      const acctMatched =
+        unit.eb_account_number &&
+        (identifiersMatch(accountId, unit.eb_account_number) ||
+          identifiersMatch(serialOrRr, unit.eb_account_number));
+      if (rrMatched || acctMatched) {
+        kind = 'eb_bill';
+        matchedUnitId = unit.id;
+        waterSlot = null;
+        break;
+      }
+    }
+  }
+
+  // 2. Backup match hint: handwritten floor label inside red cap (e.g. 'G floor', '1st floor')
+  if (!matchedUnitId && floorHint) {
+    const hintToken = normalizeFloorHintToken(floorHint);
+    if (hintToken) {
+      const floorMatches = candidateUnits.filter(
+        (u) => normalizeFloorHintToken(u.floor) === hintToken
+      );
+      if (floorMatches.length === 1) {
+        matchedUnitId = floorMatches[0].id;
+      } else {
+        // Also try matching tenant name or unit name inside handwritten cap note
+        const lowerHint = floorHint.toLowerCase();
+        const nameMatch = candidateUnits.find(
+          (u) =>
+            (u.tenant_name && lowerHint.includes(u.tenant_name.toLowerCase())) ||
+            (u.unit_name && lowerHint.includes(u.unit_name.toLowerCase()))
+        );
+        if (nameMatch) {
+          matchedUnitId = nameMatch.id;
+        } else if (floorMatches.length > 0) {
+          matchedUnitId = floorMatches[0].id;
+        }
+      }
+    }
+  }
+
+  if (kind === 'water_meter' && matchedUnitId && !waterSlot) {
+    waterSlot = 1;
+  }
+  if (kind === 'eb_bill') {
+    waterSlot = null;
+  }
+
+  const lowConfidence = Boolean(parsed.low_confidence);
+  const waterReading = lowConfidence
+    ? null
+    : toNullableFiniteNumber(parsed.water_odometer_reading);
+  const ebReading = toNullableFiniteNumber(parsed.eb_present_reading);
+  const ebBillAmount = toNullableFiniteNumber(parsed.eb_bill_amount);
+
+  return {
+    photo_kind: kind,
+    matched_unit_id: matchedUnitId,
+    matched_water_meter_slot: waterSlot,
+    detected_serial_or_rr: serialOrRr,
+    detected_account_id: accountId,
+    handwritten_floor_hint: floorHint,
+    water_odometer_reading: waterReading,
+    eb_present_reading: ebReading,
+    eb_bill_amount: ebBillAmount,
+    low_confidence: lowConfidence,
+    confidence_reason: String(parsed.confidence_reason || '').trim(),
+  };
+}
+
+export async function analyzeBulkMeterPhotoWithGemini(
+  file: File,
+  candidateUnits: BulkMeterUnitCandidate[]
+): Promise<BulkMeterVisionResult> {
+  const env = (import.meta.env || {}) as Record<string, string | undefined>;
+  const apiKey = (env.VITE_GEMINI_API_KEY || '').trim();
+
+  if (!apiKey) {
+    throw new Error('OCR skipped because Gemini API key is not configured.');
+  }
+
+  const imageBase64 = await fileToBase64(file);
+  const mimeType = file.type || 'image/jpeg';
+  const cleanBase64 = imageBase64.includes(',')
+    ? imageBase64.split(',')[1]
+    : imageBase64;
+
+  const ai = new GoogleGenAI({ apiKey });
+
+  const promptText = [
+    'You are inspecting a utility meter or electricity bill photo for an Indian residential rental building.',
+    'Classify the image as "water_meter" or "eb_bill" (BESCOM/TNEB electricity bill or sub-meter), match it to one of the candidate units below, and extract the reading/bill fields.',
+    '',
+    'Candidate Units JSON:',
+    JSON.stringify(candidateUnits),
+    '',
+    'Rules for WATER METERS:',
+    '- Read the printed serial number at the bottom of the dial (often formatted like 1052360-11/22) and match it against water_rr_number_1 (slot 1) or water_rr_number_2 (slot 2).',
+    '- Also inspect the inside of the red flip cap / housing for any handwritten floor label or note (e.g., "G floor", "1st floor", "2nd floor", tenant name) as a backup match hint.',
+    '- Extract the main odometer digits as water_odometer_reading ONLY if every digit is clearly legible. If condensation, water droplets, fog, or glare obscure digits, return water_odometer_reading: null and low_confidence: true.',
+    '',
+    'Rules for BESCOM / TNEB ELECTRICITY BILLS:',
+    '- Read the printed RR No. and/or Account ID and match against eb_rr_number or eb_account_number.',
+    '- Extract Present Reading (kWh) as eb_present_reading if visible, and Net Payable / Bill Amount (INR) as eb_bill_amount.',
+    '- If any critical bill number is unreadable, set low_confidence: true.',
+    '',
+    'Return JSON only matching the schema.',
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-2.5-flash',
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: cleanBase64,
+          },
+        },
+        { text: promptText },
+      ],
+    },
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          photo_kind: {
+            type: Type.STRING,
+            description: 'One of "water_meter", "eb_bill", or "unknown".',
+          },
+          matched_unit_id: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'The id of the matching unit from Candidate Units, or null if unmatched.',
+          },
+          matched_water_meter_slot: {
+            type: Type.INTEGER,
+            nullable: true,
+            description: '1 if matched water_rr_number_1, 2 if matched water_rr_number_2, otherwise null.',
+          },
+          detected_serial_or_rr: {
+            type: Type.STRING,
+            description: 'Printed water meter serial (e.g. 1052360-11/22) or BESCOM RR No.',
+          },
+          detected_account_id: {
+            type: Type.STRING,
+            description: 'Printed BESCOM Account ID if separately shown.',
+          },
+          handwritten_floor_hint: {
+            type: Type.STRING,
+            description: 'Handwritten floor label inside red cap or margin, if any.',
+          },
+          water_odometer_reading: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Clearly legible water meter odometer digits, or null if obscured by condensation/droplets.',
+          },
+          eb_present_reading: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Present electricity reading (kWh) from BESCOM bill, or null if not shown.',
+          },
+          eb_bill_amount: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Net payable BESCOM electricity bill amount in INR, or null if not clearly visible.',
+          },
+          low_confidence: {
+            type: Type.BOOLEAN,
+            description: 'True if condensation, droplets, blur, or glare obscure the digits or ID.',
+          },
+          confidence_reason: {
+            type: Type.STRING,
+            description: 'Short explanation of match and legibility.',
+          },
+        },
+        required: [
+          'photo_kind',
+          'detected_serial_or_rr',
+          'handwritten_floor_hint',
+          'low_confidence',
+          'confidence_reason',
+        ],
+      },
+    },
+  });
+
+  const parsed = JSON.parse((response.text || '{}').trim()) as Partial<BulkMeterVisionResult>;
+  return applyDeterministicUnitMatching(parsed, candidateUnits);
+}

@@ -834,16 +834,16 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           </div>
         ) : viewMode === 'table' ? (
           <div className="rounded-2xl border border-gray-200 bg-white shadow-xs overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+            <div className="max-h-[75vh] overflow-auto">
+              <table className="w-full min-w-[760px] border-separate border-spacing-0 text-left text-xs">
                 <thead>
                   <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
-                    <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
-                    <th className="py-2.5 px-3 whitespace-nowrap">Category / Title</th>
-                    <th className="py-2.5 px-3 whitespace-nowrap">Property / Unit</th>
-                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Amount</th>
-                    <th className="py-2.5 px-3 whitespace-nowrap">Notes / Description</th>
-                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 whitespace-nowrap">Date</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 whitespace-nowrap">Category / Title</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 whitespace-nowrap">Property / Unit</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 text-right whitespace-nowrap">Amount</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 whitespace-nowrap">Notes / Description</th>
+                    <th className="sticky top-0 z-20 bg-[#3E8E41] py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">

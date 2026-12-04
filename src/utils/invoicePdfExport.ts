@@ -57,7 +57,7 @@ export function exportInvoicesSummaryPdf({
   });
 
   const pageWidth = doc.internal.pageSize.getWidth();
-  const marginX = 32;
+  const marginX = 24;
 
   // Brand Accent Strip
   doc.setFillColor(62, 142, 65);
@@ -65,9 +65,9 @@ export function exportInvoicesSummaryPdf({
 
   // Report Header
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
+  doc.setFontSize(14);
   doc.setTextColor(15, 23, 42);
-  doc.text(reportTitle, marginX, 34);
+  doc.text(reportTitle, marginX, 32);
 
   const generatedLabel = `Generated: ${new Date().toLocaleDateString('en-IN', {
     day: '2-digit',
@@ -79,23 +79,25 @@ export function exportInvoicesSummaryPdf({
   })}`;
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setTextColor(71, 85, 105);
-  doc.text(generatedLabel, pageWidth - marginX, 34, { align: 'right' });
+  doc.text(generatedLabel, pageWidth - marginX, 32, { align: 'right' });
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9.5);
+  doc.setFontSize(9);
   doc.setTextColor(62, 142, 65);
-  doc.text(filterSummary, marginX, 51);
+  doc.text(filterSummary, marginX, 49);
 
   let sumRent = 0;
   let sumWater = 0;
   let sumMaint = 0;
   let sumMotor = 0;
   let sumOthers = 0;
+  let sumLastBal = 0;
   let sumTotal = 0;
+  let sumPaid = 0;
+  let sumPending = 0;
   let sumEb = 0;
-  let sumCollected = 0;
 
   const unitById = new Map(units.map((u) => [u.unit_id, u]));
   const propertyOrderMap = new Map(
@@ -109,9 +111,11 @@ export function exportInvoicesSummaryPdf({
     sumMaint += b.cleaning;
     sumMotor += b.motor;
     sumOthers += b.others;
+    sumLastBal += b.lastMonthBalance;
     sumTotal += b.totalAmount;
+    sumPaid += b.paidAmount;
+    sumPending += b.pendingBalance;
     sumEb += b.eb;
-    sumCollected += Math.round(inv.amount_paid || 0);
 
     const matchedUnit = unitById.get(inv.unit_id);
     const ebDisplay = matchedUnit
@@ -119,34 +123,41 @@ export function exportInvoicesSummaryPdf({
           matchedUnit.eb_rr_number,
           matchedUnit.eb_account_number
         )
-      : (inv.keb_account_id || '').trim() || 'N/A';
+      : (inv.keb_account_id || '').trim() || '';
 
-    const hasDistinctUnitName =
+    const houseLabel = inv.property_name || '';
+    const floorOrUnit =
       inv.unit_name &&
       inv.tenant_name &&
-      inv.unit_name.trim().toLowerCase() !== inv.tenant_name.trim().toLowerCase();
-    const baseUnitLine = hasDistinctUnitName
-      ? `${inv.unit_name} (${inv.floor})\n${inv.tenant_name}`
-      : `${inv.tenant_name || inv.unit_name} (${inv.floor})`;
-    const unitAndTenantCell =
-      ebDisplay && ebDisplay !== 'N/A'
-        ? `${baseUnitLine}\n${ebDisplay}`
-        : baseUnitLine;
+      inv.unit_name.trim().toLowerCase() !== inv.tenant_name.trim().toLowerCase()
+        ? `${inv.unit_name} (${inv.floor})`
+        : inv.floor || inv.unit_name;
+
+    const houseUnitLines = [
+      houseLabel ? `${houseLabel} · ${floorOrUnit}` : floorOrUnit,
+      ebDisplay && ebDisplay !== 'N/A' ? ebDisplay : '',
+    ].filter(Boolean);
+
+    const statusDateCell = b.paidDateLabel
+      ? `${inv.payment_status}\n${b.paidDateLabel}`
+      : inv.payment_status;
 
     return [
-      unitAndTenantCell,
-      formatBillingMonthLabel(inv.billing_month),
+      `${inv.tenant_name}\n${formatBillingMonthLabel(inv.billing_month)}`,
+      houseUnitLines.join('\n'),
       formatPdfINR(b.rent),
       formatPdfINR(b.water),
       formatPdfINR(b.cleaning),
       formatPdfINR(b.motor),
       formatPdfINR(b.others),
+      formatPdfINR(b.lastMonthBalance),
       formatPdfINR(b.totalAmount),
+      formatPdfINR(b.paidAmount),
+      formatPdfINR(b.pendingBalance),
+      statusDateCell,
       `${formatPdfINR(b.eb)}\n${b.ebCollectionMode}${
         b.ebPaidDateLabel ? `\n${b.ebPaidDateLabel}` : ''
       }`,
-      inv.payment_status,
-      b.paidDateLabel || '-',
     ];
   };
 
@@ -195,12 +206,12 @@ export function exportInvoicesSummaryPdf({
           content: `${group.houseName}  (${sortedHouseInvoices.length} ${
             sortedHouseInvoices.length === 1 ? 'Unit' : 'Units'
           })`,
-          colSpan: 11,
+          colSpan: 13,
           styles: {
             fillColor: [220, 252, 231],
             textColor: [20, 83, 45],
             fontStyle: 'bold',
-            fontSize: 8.5,
+            fontSize: 8,
             halign: 'left',
           },
         },
@@ -211,7 +222,10 @@ export function exportInvoicesSummaryPdf({
       let hMaint = 0;
       let hMotor = 0;
       let hOthers = 0;
+      let hLastBal = 0;
       let hTotal = 0;
+      let hPaid = 0;
+      let hPending = 0;
       let hEb = 0;
 
       sortedHouseInvoices.forEach((inv) => {
@@ -221,7 +235,10 @@ export function exportInvoicesSummaryPdf({
         hMaint += b.cleaning;
         hMotor += b.motor;
         hOthers += b.others;
+        hLastBal += b.lastMonthBalance;
         hTotal += b.totalAmount;
+        hPaid += b.paidAmount;
+        hPending += b.pendingBalance;
         hEb += b.eb;
         rows.push(buildInvoiceBodyRow(inv));
       });
@@ -231,7 +248,7 @@ export function exportInvoicesSummaryPdf({
         fillColor: [241, 245, 249],
         textColor: [15, 23, 42],
         fontStyle: 'bold',
-        fontSize: 8,
+        fontSize: 7.2,
       };
       rows.push([
         {
@@ -244,13 +261,18 @@ export function exportInvoicesSummaryPdf({
         { content: formatPdfINR(hMaint), styles: { ...subStyles, halign: 'right' } },
         { content: formatPdfINR(hMotor), styles: { ...subStyles, halign: 'right' } },
         { content: formatPdfINR(hOthers), styles: { ...subStyles, halign: 'right' } },
+        { content: formatPdfINR(hLastBal), styles: { ...subStyles, halign: 'right' } },
         {
           content: formatPdfINR(hTotal),
           styles: { ...subStyles, textColor: [22, 101, 52], halign: 'right' },
         },
+        { content: formatPdfINR(hPaid), styles: { ...subStyles, halign: 'right' } },
+        {
+          content: formatPdfINR(hPending),
+          styles: { ...subStyles, textColor: [180, 83, 9], halign: 'right' },
+        },
+        { content: '', styles: subStyles },
         { content: formatPdfINR(hEb), styles: { ...subStyles, halign: 'right' } },
-        { content: '', styles: subStyles },
-        { content: '', styles: subStyles },
       ]);
     });
   } else {
@@ -262,32 +284,36 @@ export function exportInvoicesSummaryPdf({
 
   // Summary KPI line right above table
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.setTextColor(51, 65, 85);
   doc.text(
-    `Invoices: ${invoices.length}   |   Rent + Utilities Total: ${formatPdfINR(
+    `Invoices: ${invoices.length}   |   Total Payable: ${formatPdfINR(
       sumTotal
-    )}   |   KEB Total: ${formatPdfINR(sumEb)}   |   Collected: ${formatPdfINR(sumCollected)}`,
+    )}   |   Paid: ${formatPdfINR(sumPaid)}   |   Pending: ${formatPdfINR(
+      sumPending
+    )}   |   KEB Total: ${formatPdfINR(sumEb)}`,
     marginX,
-    67
+    64
   );
 
   autoTable(doc, {
-    startY: 78,
-    margin: { left: marginX, right: marginX, bottom: 32 },
+    startY: 74,
+    margin: { left: marginX, right: marginX, bottom: 30 },
     head: [
       [
-        'Unit & Tenant',
-        'Month',
+        'Tenant',
+        'House & Unit',
         'Rent',
         'Water',
-        'Maint',
+        'Maintenance',
         'Motor',
         'Others',
-        'Total Amt',
-        'KEB Bill',
-        'Status',
-        'Paid Date',
+        'Last Month Balance',
+        'Total Amount',
+        'Paid Amount',
+        'Pending Balance',
+        'Paid Date / Status',
+        'KEB (BESCOM) Bill',
       ],
     ],
     body: rows,
@@ -300,18 +326,20 @@ export function exportInvoicesSummaryPdf({
         formatPdfINR(sumMaint),
         formatPdfINR(sumMotor),
         formatPdfINR(sumOthers),
+        formatPdfINR(sumLastBal),
         formatPdfINR(sumTotal),
+        formatPdfINR(sumPaid),
+        formatPdfINR(sumPending),
+        '',
         formatPdfINR(sumEb),
-        '',
-        '',
       ],
     ],
     showFoot: 'lastPage',
     theme: 'grid',
     styles: {
       font: 'helvetica',
-      fontSize: 8,
-      cellPadding: { top: 5, right: 5, bottom: 5, left: 5 },
+      fontSize: 7.2,
+      cellPadding: { top: 4, right: 3.5, bottom: 4, left: 3.5 },
       textColor: [15, 23, 42],
       lineColor: [203, 213, 225],
       lineWidth: 0.5,
@@ -321,36 +349,37 @@ export function exportInvoicesSummaryPdf({
       fillColor: [62, 142, 65],
       textColor: [255, 255, 255],
       fontStyle: 'bold',
-      fontSize: 8,
+      fontSize: 7.2,
     },
     footStyles: {
       fillColor: [236, 253, 245],
       textColor: [15, 23, 42],
       fontStyle: 'bold',
-      fontSize: 8.5,
+      fontSize: 7.5,
     },
     alternateRowStyles: {
       fillColor: [248, 250, 252],
     },
     columnStyles: {
-      0: { cellWidth: 138, halign: 'left' },
-      1: { cellWidth: 56, halign: 'left' },
-      2: { cellWidth: 62, halign: 'right' },
-      3: { cellWidth: 56, halign: 'right' },
-      4: { cellWidth: 54, halign: 'right' },
-      5: { cellWidth: 54, halign: 'right' },
-      6: { cellWidth: 54, halign: 'right' },
-      7: { cellWidth: 66, halign: 'right', fontStyle: 'bold' },
-      8: { cellWidth: 66, halign: 'right' },
-      9: { cellWidth: 96, halign: 'left' },
-      10: { cellWidth: 64, halign: 'left' },
+      0: { cellWidth: 88, halign: 'left' },
+      1: { cellWidth: 102, halign: 'left' },
+      2: { cellWidth: 52, halign: 'right' },
+      3: { cellWidth: 48, halign: 'right' },
+      4: { cellWidth: 50, halign: 'right' },
+      5: { cellWidth: 46, halign: 'right' },
+      6: { cellWidth: 46, halign: 'right' },
+      7: { cellWidth: 56, halign: 'right' },
+      8: { cellWidth: 58, halign: 'right', fontStyle: 'bold' },
+      9: { cellWidth: 54, halign: 'right' },
+      10: { cellWidth: 56, halign: 'right' },
+      11: { cellWidth: 75, halign: 'left' },
+      12: { cellWidth: 62, halign: 'right' },
     },
     didParseCell: (data) => {
-      // Align numeric head, body, & foot columns right while preserving colSpan section headers
       if (
         data.cell.colSpan === 1 &&
-        data.column.index >= 2 &&
-        data.column.index <= 8
+        ((data.column.index >= 2 && data.column.index <= 10) ||
+          data.column.index === 12)
       ) {
         data.cell.styles.halign = 'right';
       }
@@ -365,12 +394,12 @@ export function exportInvoicesSummaryPdf({
       doc.text(
         `SRKP Rental Tool · Confidential Owner Statement`,
         marginX,
-        pageHeight - 16
+        pageHeight - 14
       );
       doc.text(
         `Page ${currentPage} of ${pageCount}`,
         pageWidth - marginX,
-        pageHeight - 16,
+        pageHeight - 14,
         { align: 'right' }
       );
     },

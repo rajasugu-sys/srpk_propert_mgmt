@@ -527,11 +527,7 @@ function makeSeedInvoice(params: {
   const totalBillValue =
     rentAmount + cleaningFee + bldgShare + reading.water_bill_amount + reading.eb_bill_amount;
   const totalPayableToOwner =
-    rentAmount +
-    cleaningFee +
-    bldgShare +
-    reading.water_bill_amount +
-    (reading.eb_paid_to_owner ? reading.eb_bill_amount : 0);
+    rentAmount + cleaningFee + bldgShare + reading.water_bill_amount;
 
   const amountPaid = status === 'Paid & Closed' ? totalPayableToOwner : 0;
   const balanceDue = Math.max(0, totalPayableToOwner - amountPaid);
@@ -539,6 +535,7 @@ function makeSeedInvoice(params: {
   const motorBillAmount =
     houseMaint && unitCount > 0 ? Math.round(houseMaint.common_eb_amount / unitCount) : 0;
   const othersAmount = Math.max(0, bldgShare - motorBillAmount);
+  const ebMode = status === 'Paid & Closed' ? 'Paid' : 'Unpaid';
 
   return {
     id,
@@ -560,7 +557,9 @@ function makeSeedInvoice(params: {
     building_maintenance_share: bldgShare,
     building_maintenance_items: bldgItems,
     eb_amount: reading.eb_bill_amount,
-    eb_paid_to_owner: reading.eb_paid_to_owner,
+    eb_paid_to_owner: false,
+    eb_collection_mode: ebMode,
+    eb_paid_date: ebMode === 'Paid' ? paidAt : null,
     water_prev_1: reading.prev_reading_1,
     water_curr_1: reading.curr_reading_1,
     water_prev_2: reading.prev_reading_2,

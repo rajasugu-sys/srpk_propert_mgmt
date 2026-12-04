@@ -52,6 +52,7 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
     cleaning: cleaningAmount,
     motor: motorBill,
     others: othersAmount,
+    lastMonthBalance,
     totalAmount,
     eb: ebBillAmount,
     paidDateLabel,
@@ -178,6 +179,16 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
               {formatINR(othersAmount)}
             </td>
           </tr>
+
+          {/* Optional Row 7b: Last Month Balance */}
+          {lastMonthBalance > 0 && (
+            <tr>
+              <td style={CELL_BASE}>Last Month Balance</td>
+              <td style={{ ...AMOUNT_CELL, fontWeight: 600 }}>
+                {formatINR(lastMonthBalance)}
+              </td>
+            </tr>
+          )}
 
           {/* Row 8: Total Amount */}
           <tr>

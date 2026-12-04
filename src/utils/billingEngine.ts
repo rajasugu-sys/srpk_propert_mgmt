@@ -227,33 +227,27 @@ export function isInvoiceProtectedFromAutoSync(
   return false;
 }
 
+export function normalizeEbCollectionMode(raw: unknown): EbCollectionMode {
+  const s = String(raw || '').trim();
+  if (s === 'Paid' || s === 'Paid to Owner' || s === 'Paid Directly') {
+    return 'Paid';
+  }
+  return 'Unpaid';
+}
+
 export function resolveEbCollectionMode(
   inv: Pick<
     InvoiceRecord,
     | 'eb_collection_mode'
-    | 'eb_paid_to_owner'
     | 'eb_paid_date'
-    | 'payment_status'
-    | 'is_locked'
-    | 'amount_paid'
   >
 ): EbCollectionMode {
-  if (
-    inv.eb_collection_mode === 'Unpaid' ||
-    inv.eb_collection_mode === 'Paid to Owner' ||
-    inv.eb_collection_mode === 'Paid Directly'
-  ) {
-    return inv.eb_collection_mode;
+  const rawMode = String(inv.eb_collection_mode || '').trim();
+  if (rawMode === 'Paid' || rawMode === 'Paid to Owner' || rawMode === 'Paid Directly') {
+    return 'Paid';
   }
   if (inv.eb_paid_date && String(inv.eb_paid_date).trim() !== '') {
-    return inv.eb_paid_to_owner ? 'Paid to Owner' : 'Paid Directly';
-  }
-  if (
-    inv.is_locked ||
-    isInvoiceLockedStatus(inv.payment_status) ||
-    (inv.amount_paid || 0) > 0
-  ) {
-    return inv.eb_paid_to_owner ? 'Paid to Owner' : 'Paid Directly';
+    return 'Paid';
   }
   return 'Unpaid';
 }
@@ -264,10 +258,13 @@ export interface InvoiceBreakdownSummary {
   cleaning: number;
   motor: number;
   others: number;
+  lastMonthBalance: number;
   totalAmount: number;
+  paidAmount: number;
+  pendingBalance: number;
   eb: number;
   ebCollectionMode: EbCollectionMode;
-  ebModeLabel: 'Unpaid' | 'Owner' | 'Direct';
+  ebModeLabel: 'Unpaid' | 'Paid';
   ebPaidDateLabel: string;
   paidDateLabel: string;
 }
@@ -289,27 +286,27 @@ export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary
         ? Math.round(motorFromItems.amount / inv.building_unit_count)
         : 0;
 
+  const lastMonthBalance = Math.max(0, Math.round(inv.carried_forward_balance || 0));
+  const computedBldgOthers = Math.max(
+    0,
+    Math.round((inv.building_maintenance_share || 0) - motor)
+  );
+
+  // Guard against legacy saved others_amount that used to include carried_forward_balance
   const others =
     inv.others_amount !== undefined
-      ? Math.round(inv.others_amount)
-      : Math.max(
-          0,
-          Math.round(
-            inv.building_maintenance_share -
-              motor +
-              (inv.carried_forward_balance || 0)
-          )
-        );
+      ? lastMonthBalance > 0 &&
+        Math.round(inv.others_amount) === computedBldgOthers + lastMonthBalance
+        ? computedBldgOthers
+        : Math.max(0, Math.round(inv.others_amount))
+      : computedBldgOthers;
 
-  const totalAmount = rent + water + cleaning + motor + others;
+  const totalAmount = rent + water + cleaning + motor + others + lastMonthBalance;
+  const paidAmount = Math.max(0, Math.round(inv.amount_paid || 0));
+  const pendingBalance = Math.max(0, totalAmount - paidAmount);
   const eb = Math.round(inv.eb_amount || 0);
   const ebCollectionMode = resolveEbCollectionMode(inv);
-  const ebModeLabel: 'Unpaid' | 'Owner' | 'Direct' =
-    ebCollectionMode === 'Paid to Owner'
-      ? 'Owner'
-      : ebCollectionMode === 'Paid Directly'
-        ? 'Direct'
-        : 'Unpaid';
+  const ebModeLabel: 'Unpaid' | 'Paid' = ebCollectionMode;
   const ebPaidDateLabel =
     ebCollectionMode === 'Unpaid' ? '' : formatInvoicePaidDate(inv.eb_paid_date);
   const paidDateLabel = formatInvoicePaidDate(inv.paid_at);
@@ -320,7 +317,10 @@ export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary
     cleaning,
     motor,
     others,
+    lastMonthBalance,
     totalAmount,
+    paidAmount,
+    pendingBalance,
     eb,
     ebCollectionMode,
     ebModeLabel,
@@ -835,17 +835,17 @@ export function formatWhatsAppInvoiceMessage(
     `• Water Sub-Meter (${inv.water_net_units.toLocaleString('en-IN')} L × ₹${inv.water_rate}/L): ${formatINR(breakdown.water)}`,
     `• Cleaning / Fixed Maint: ${formatINR(breakdown.cleaning)}`,
     `• Building Maint Share: ${formatINR(inv.building_maintenance_share)}`,
-    ...(inv.carried_forward_balance > 0
-      ? [`• Previous Arrears: ${formatINR(inv.carried_forward_balance)}`]
+    ...(breakdown.lastMonthBalance > 0
+      ? [`• Last Month Balance: ${formatINR(breakdown.lastMonthBalance)}`]
       : []),
     `• Unit EB (${breakdown.ebCollectionMode}): ${formatINR(breakdown.eb)}`,
     `--------------------------------`,
-    `*Total Payable to Owner: ${formatINR(inv.total_payable_to_owner)}*`,
+    `*Total Payable to Owner: ${formatINR(breakdown.totalAmount)}*`,
     `Status: *${inv.payment_status}*`,
-    ...(inv.amount_paid > 0
+    ...(breakdown.paidAmount > 0
       ? [
-          `Amount Paid: ${formatINR(inv.amount_paid)}`,
-          `Balance Due: *${formatINR(inv.balance_due)}*`,
+          `Amount Paid: ${formatINR(breakdown.paidAmount)}`,
+          `Pending Balance: *${formatINR(breakdown.pendingBalance)}*`,
         ]
       : []),
     ``,

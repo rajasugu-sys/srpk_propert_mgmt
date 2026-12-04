@@ -6,7 +6,7 @@ export type PaymentStatus =
   | 'Partially Paid & Closed'
   | 'Paid & Closed';
 export type UtilityProvider = 'BESCOM' | 'TNEB';
-export type EbCollectionMode = 'Unpaid' | 'Paid to Owner' | 'Paid Directly';
+export type EbCollectionMode = 'Unpaid' | 'Paid';
 export type CommonEbMode = 'shared' | 'fixed' | 'exempt';
 
 export interface PropertyHouse {
@@ -110,9 +110,11 @@ export interface UtilityReading {
   unit_id: string;
   tenant_id?: string | null;
   billing_month: string; // YYYY-MM (stored in Postgres as YYYY-MM-01)
-  eb_prev_reading?: number;
-  eb_curr_reading?: number;
   eb_bill_amount: number;
+  eb_bill_date?: string | null;
+  eb_due_date?: string | null;
+  eb_status?: EbCollectionMode;
+  eb_paid_date?: string | null;
   eb_screenshot_url?: string;
   eb_paid_to_owner: boolean;
   prev_reading_1: number;

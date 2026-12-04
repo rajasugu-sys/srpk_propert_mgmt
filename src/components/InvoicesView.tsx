@@ -63,13 +63,15 @@ type InvoiceViewMode = 'card' | 'table';
 type InvoiceSortKey =
   | 'tenant'
   | 'unit'
-  | 'month'
   | 'rent'
   | 'water'
   | 'cleaning'
   | 'motor'
   | 'others'
+  | 'lastBalance'
   | 'total'
+  | 'paidAmount'
+  | 'pendingBalance'
   | 'eb'
   | 'status';
 
@@ -159,6 +161,7 @@ async function renderInvoiceToCanvasBlob(
     cleaning,
     motor,
     others,
+    lastMonthBalance,
     totalAmount,
     eb,
     paidDateLabel,
@@ -245,6 +248,17 @@ async function renderInvoiceToCanvasBlob(
       rightBg: '#FFFFFF',
       boldRight: true,
     },
+    ...(lastMonthBalance > 0
+      ? [
+          {
+            left: 'Last Month Balance',
+            right: formatINR(lastMonthBalance),
+            leftBg: '#FFFFFF',
+            rightBg: '#FFFFFF',
+            boldRight: true,
+          },
+        ]
+      : []),
     {
       left: 'Total Amount',
       right: formatINR(totalAmount),
@@ -424,7 +438,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     } else {
       setSortKey(key);
       setSortDir(
-        key === 'total' || key === 'rent' || key === 'eb' || key === 'water'
+        key === 'total' ||
+          key === 'rent' ||
+          key === 'eb' ||
+          key === 'water' ||
+          key === 'lastBalance' ||
+          key === 'paidAmount' ||
+          key === 'pendingBalance'
           ? 'desc'
           : 'asc'
       );
@@ -455,6 +475,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [editEbPaidDate, setEditEbPaidDate] = useState<string>('');
   const [isSavingStatus, setIsSavingStatus] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Inline KEB (BESCOM) independent status + Paid Date drafts (works even on locked invoices)
+  const [inlineEbDrafts, setInlineEbDrafts] = useState<
+    Record<string, { mode: EbCollectionMode; paidDate: string }>
+  >({});
+  const [savingInlineEbId, setSavingInlineEbId] = useState<string | null>(null);
 
   const scopedUnits = useMemo(
     () =>
@@ -609,10 +635,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       tenantCleaningFee +
       bldgShare +
       waterAmount +
-      (ebPaidToOwner ? ebAmount : 0) +
       carriedForwardBalance;
 
-    const othersAmount = Math.max(0, bldgShare - motorBillAmount) + carriedForwardBalance;
+    const othersAmount = Math.max(0, bldgShare - motorBillAmount);
 
     const displayUnitName = getUnitDisplayName(unit, tenants);
     const invId = `INV-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`;
@@ -828,35 +853,97 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
   const editPreviewTotalPayable = useMemo(() => {
     if (!editingInvoice || !editingBreakdown) return 0;
-    return (
-      editingBreakdown.totalAmount +
-      (editEbCollectionMode === 'Paid to Owner' ? editingBreakdown.eb : 0)
-    );
-  }, [editingInvoice, editingBreakdown, editEbCollectionMode]);
+    return editingBreakdown.totalAmount;
+  }, [editingInvoice, editingBreakdown]);
 
-  const isEbUnpaidBlockingClose = Boolean(
-    editingInvoice &&
-      (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
-      editEbCollectionMode !== 'Paid to Owner' &&
-      editEbCollectionMode !== 'Paid Directly'
-  );
+  const getInlineEbDraft = (
+    inv: InvoiceRecord
+  ): { mode: EbCollectionMode; paidDate: string } => {
+    const existing = inlineEbDrafts[inv.id];
+    if (existing) return existing;
+    const mode = resolveEbCollectionMode(inv);
+    return {
+      mode,
+      paidDate:
+        mode === 'Paid' && inv.eb_paid_date
+          ? String(inv.eb_paid_date).slice(0, 10)
+          : '',
+    };
+  };
+
+  const handleChangeInlineEbMode = (
+    inv: InvoiceRecord,
+    nextMode: EbCollectionMode
+  ) => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const savedPaidDate = inv.eb_paid_date
+      ? String(inv.eb_paid_date).slice(0, 10)
+      : '';
+    setInlineEbDrafts((prev) => ({
+      ...prev,
+      [inv.id]: {
+        mode: nextMode,
+        paidDate:
+          nextMode === 'Paid'
+            ? prev[inv.id]?.paidDate || savedPaidDate || todayIso
+            : '',
+      },
+    }));
+  };
+
+  const handleChangeInlineEbDate = (inv: InvoiceRecord, nextDate: string) => {
+    setInlineEbDrafts((prev) => ({
+      ...prev,
+      [inv.id]: {
+        mode: 'Paid',
+        paidDate: nextDate,
+      },
+    }));
+  };
+
+  const handleSaveInlineEb = async (inv: InvoiceRecord) => {
+    if (isReadOnly || savingInlineEbId) return;
+    const draft = getInlineEbDraft(inv);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const nextMode: EbCollectionMode = draft.mode === 'Paid' ? 'Paid' : 'Unpaid';
+    const nextEbPaidDate =
+      nextMode === 'Paid' ? draft.paidDate.trim() || todayIso : null;
+
+    setSavingInlineEbId(inv.id);
+    setGenWarning(null);
+    setGenSuccess(null);
+    try {
+      const ok = await onUpdateInvoice({
+        ...inv,
+        eb_collection_mode: nextMode,
+        eb_paid_to_owner: false,
+        eb_paid_date: nextEbPaidDate,
+      });
+      if (ok === false) {
+        setGenWarning(
+          `Failed updating KEB status for ${inv.tenant_name || inv.unit_name}. Please retry.`
+        );
+        return;
+      }
+      setInlineEbDrafts((prev) => {
+        const next = { ...prev };
+        delete next[inv.id];
+        return next;
+      });
+      setGenSuccess(
+        `KEB status updated to ${nextMode}${
+          nextEbPaidDate ? ` (${nextEbPaidDate})` : ''
+        } for ${inv.tenant_name || inv.unit_name}.`
+      );
+    } finally {
+      setSavingInlineEbId(null);
+    }
+  };
 
   const handleSaveStatusUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingInvoice || editingInvoice.is_locked) return;
     setEditError(null);
-
-    if (
-      isInvoiceLockedStatus(editStatus) &&
-      (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
-      editEbCollectionMode !== 'Paid to Owner' &&
-      editEbCollectionMode !== 'Paid Directly'
-    ) {
-      setEditError(
-        'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
-      );
-      return;
-    }
 
     let nextPaid = 0;
     if (editStatus === 'Unpaid') {
@@ -871,7 +958,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       }
       if (parsed > editPreviewTotalPayable) {
         setEditError(
-          `Amount Paid cannot exceed Total Payable to Owner (${formatINR(
+          `Amount Paid cannot exceed Total Amount (${formatINR(
             editPreviewTotalPayable
           )}).`
         );
@@ -892,7 +979,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         : Math.max(0, editPreviewTotalPayable - nextPaid);
     const nextLocked = isInvoiceLockedStatus(editStatus);
     const todayIso = new Date().toISOString().slice(0, 10);
-    const nextEbPaidToOwner = editEbCollectionMode === 'Paid to Owner';
+    const nextEbPaidToOwner = false;
     const nextEbPaidDate =
       editEbCollectionMode === 'Unpaid'
         ? null
@@ -952,9 +1039,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             b.tenant_name || b.unit_name
           );
           break;
-        case 'month':
-          cmp = a.billing_month.localeCompare(b.billing_month);
-          break;
         case 'rent':
           cmp = ba.rent - bb.rent;
           break;
@@ -970,8 +1054,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         case 'others':
           cmp = ba.others - bb.others;
           break;
+        case 'lastBalance':
+          cmp = ba.lastMonthBalance - bb.lastMonthBalance;
+          break;
         case 'total':
           cmp = ba.totalAmount - bb.totalAmount;
+          break;
+        case 'paidAmount':
+          cmp = ba.paidAmount - bb.paidAmount;
+          break;
+        case 'pendingBalance':
+          cmp = ba.pendingBalance - bb.pendingBalance;
           break;
         case 'eb':
           cmp = ba.eb - bb.eb;
@@ -1260,7 +1353,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   Monthly Tenant Bill Generator
                 </h2>
                 <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">
-                  Rent + Cleaning + Bldg Share + Water + EB + Carried Arrears
+                  Rent + Water + Maintenance + Motor + Others + Last Month Balance
                 </p>
               </div>
             </div>
@@ -1541,17 +1634,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             </div>
           ) : activeDisplayMode === 'table' ? (
             <div className="rounded-2xl border border-gray-200 bg-white shadow-xs overflow-hidden">
-              <div className="overflow-x-auto">
+              <div className="max-h-[75vh] overflow-auto">
                 <table
                   className={`w-full border-separate border-spacing-0 text-left text-xs ${
-                    isDesktopLayout ? 'min-w-[960px] md:min-w-[1260px]' : 'min-w-[960px]'
+                    isDesktopLayout ? 'min-w-[1180px] md:min-w-[1540px]' : 'min-w-[1180px]'
                   }`}
                 >
                   <thead>
                     <tr className="bg-[#3E8E41] text-white text-[11px] font-bold">
                       {/* Compact Combined Sticky Column (Mobile View or < md) */}
                       <th
-                        className={`sticky left-0 z-30 bg-[#3E8E41] w-[140px] min-w-[140px] max-w-[140px] py-2.5 px-2.5 whitespace-nowrap border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)] text-left ${
+                        className={`sticky top-0 left-0 z-40 bg-[#3E8E41] w-[140px] min-w-[140px] max-w-[140px] py-2.5 px-2.5 whitespace-nowrap border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)] text-left ${
                           isDesktopLayout ? 'md:hidden' : ''
                         }`}
                       >
@@ -1577,15 +1670,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         [
                           { key: 'tenant', label: 'Tenant', align: 'left' },
                           { key: 'unit', label: 'House & Unit', align: 'left' },
-                          { key: 'month', label: 'Month & Year', align: 'left' },
                           { key: 'rent', label: 'Rent', align: 'right' },
                           { key: 'water', label: 'Water', align: 'right' },
                           { key: 'cleaning', label: 'Maintenance', align: 'right' },
                           { key: 'motor', label: 'Motor', align: 'right' },
                           { key: 'others', label: 'Others', align: 'right' },
+                          { key: 'lastBalance', label: 'Last Month Balance', align: 'right' },
                           { key: 'total', label: 'Total Amount', align: 'right' },
-                          { key: 'eb', label: 'KEB (BESCOM) Bill', align: 'right' },
+                          { key: 'paidAmount', label: 'Paid Amount', align: 'right' },
+                          { key: 'pendingBalance', label: 'Pending Balance', align: 'right' },
                           { key: 'status', label: 'Paid Date / Status', align: 'left' },
+                          { key: 'eb', label: 'KEB (BESCOM) Bill', align: 'right' },
                         ] as Array<{ key: InvoiceSortKey; label: string; align: 'left' | 'right' }>
                       ).map((col) => {
                         if (!isDesktopLayout && (col.key === 'tenant' || col.key === 'unit')) {
@@ -1599,10 +1694,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           : ArrowUpDown;
                         const stickyHeaderClasses =
                           col.key === 'tenant'
-                            ? 'hidden md:table-cell sticky left-0 z-30 bg-[#3E8E41] w-[210px] min-w-[210px] max-w-[210px]'
+                            ? 'hidden md:table-cell sticky top-0 left-0 z-40 bg-[#3E8E41] w-[210px] min-w-[210px] max-w-[210px]'
                             : col.key === 'unit'
-                              ? 'hidden md:table-cell sticky left-[210px] z-30 bg-[#3E8E41] w-[220px] min-w-[220px] max-w-[220px] border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)]'
-                              : 'bg-[#3E8E41]';
+                              ? 'hidden md:table-cell sticky top-0 left-[210px] z-40 bg-[#3E8E41] w-[220px] min-w-[220px] max-w-[220px] border-r border-emerald-700/60 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.12)]'
+                              : 'sticky top-0 z-20 bg-[#3E8E41]';
                         return (
                           <th
                             key={col.key}
@@ -1627,12 +1722,24 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           </th>
                         );
                       })}
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-[#3E8E41]">Actions</th>
+                      <th className="sticky top-0 z-20 py-2.5 px-3 text-right whitespace-nowrap bg-[#3E8E41]">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="[&_td]:border-b [&_td]:border-gray-100">
                     {filteredInvoices.map((inv) => {
                       const b = getInvoiceBreakdown(inv);
+                      const inlineDraft = getInlineEbDraft(inv);
+                      const savedEbMode = b.ebCollectionMode;
+                      const savedEbDate =
+                        savedEbMode === 'Paid' && inv.eb_paid_date
+                          ? String(inv.eb_paid_date).slice(0, 10)
+                          : '';
+                      const isEbDirty =
+                        inlineDraft.mode !== savedEbMode ||
+                        inlineDraft.paidDate !== savedEbDate;
+
                       return (
                         <tr
                           key={inv.id}
@@ -1651,6 +1758,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               <div className="text-[10px] text-slate-600 font-medium truncate">
                                 {inv.property_name} · {inv.floor} / {inv.unit_name}
                               </div>
+                              <div className="text-[10px] text-slate-400 font-mono truncate">
+                                {formatBillingMonthLabel(inv.billing_month)}
+                              </div>
                             </div>
                           </td>
 
@@ -1663,9 +1773,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                     {inv.tenant_name || inv.unit_name}
                                   </div>
                                   <div className="text-[10px] text-slate-500 font-mono truncate">
-                                    {inv.lease_type}
-                                    {inv.whatsapp_phone ? ` · ${inv.whatsapp_phone}` : ''}
+                                    {formatBillingMonthLabel(inv.billing_month)} · {inv.lease_type}
                                   </div>
+                                  {inv.whatsapp_phone && (
+                                    <div className="text-[10px] text-slate-400 font-mono truncate">
+                                      {inv.whatsapp_phone}
+                                    </div>
+                                  )}
                                 </div>
                               </td>
                               <td className="hidden md:table-cell sticky left-[210px] z-20 bg-white group-hover:bg-slate-50 transition-colors w-[220px] min-w-[220px] max-w-[220px] py-2.5 px-3 border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">
@@ -1680,9 +1794,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               </td>
                             </>
                           )}
-                          <td className="py-2.5 px-3 whitespace-nowrap font-medium text-gray-700">
-                            {formatBillingMonthLabel(inv.billing_month)}
-                          </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-[#0f172a]">
                             {formatINR(b.rent)}
                           </td>
@@ -1698,29 +1809,21 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-[#0f172a]">
                             {formatINR(b.others)}
                           </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-purple-700 font-semibold">
+                            {formatINR(b.lastMonthBalance)}
+                          </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap font-extrabold text-[#3E8E41]">
                             {formatINR(b.totalAmount)}
                           </td>
-                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                              {formatINR(b.eb)}
-                            </div>
-                            <span
-                              className={`mt-0.5 inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                                b.ebCollectionMode === 'Paid to Owner'
-                                  ? 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
-                                  : b.ebCollectionMode === 'Paid Directly'
-                                    ? 'border-gray-200 bg-gray-100 text-gray-700'
-                                    : 'border-amber-200 bg-amber-50 text-amber-800'
-                              }`}
-                            >
-                              {b.ebCollectionMode}
-                            </span>
-                            {b.ebPaidDateLabel && (
-                              <div className="mt-0.5 text-[10px] font-mono text-gray-500">
-                                {b.ebPaidDateLabel}
-                              </div>
-                            )}
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap font-semibold text-[#0f172a]">
+                            {formatINR(b.paidAmount)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap font-bold ${
+                              b.pendingBalance > 0 ? 'text-rose-700' : 'text-gray-400'
+                            }`}
+                          >
+                            {formatINR(b.pendingBalance)}
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             <span
@@ -1738,6 +1841,87 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             <div className="mt-1 text-[10px] font-mono text-gray-500">
                               {b.paidDateLabel ? `Paid: ${b.paidDateLabel}` : 'Not Paid'}
                             </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
+                              {formatINR(b.eb)}
+                            </div>
+                            {!isReadOnly ? (
+                              <div className="mt-1 flex flex-col items-end gap-1">
+                                <div className="inline-flex rounded-lg border border-gray-200 bg-gray-100 p-0.5">
+                                  {(['Unpaid', 'Paid'] as const).map((mode) => (
+                                    <button
+                                      key={mode}
+                                      type="button"
+                                      onClick={() => handleChangeInlineEbMode(inv, mode)}
+                                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition-colors ${
+                                        inlineDraft.mode === mode
+                                          ? mode === 'Paid'
+                                            ? 'bg-[#489E44] text-white'
+                                            : 'bg-amber-500 text-white'
+                                          : 'text-gray-600 hover:text-[#0f172a]'
+                                      }`}
+                                    >
+                                      {mode}
+                                    </button>
+                                  ))}
+                                </div>
+                                {inlineDraft.mode === 'Paid' && (
+                                  <div className="inline-flex items-center gap-1">
+                                    <input
+                                      type="date"
+                                      aria-label={`KEB Paid Date for ${inv.tenant_name || inv.unit_name}`}
+                                      value={inlineDraft.paidDate}
+                                      onChange={(e) =>
+                                        handleChangeInlineEbDate(inv, e.target.value)
+                                      }
+                                      className="rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-[10px] font-mono text-[#0f172a]"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={savingInlineEbId === inv.id}
+                                      onClick={() => void handleSaveInlineEb(inv)}
+                                      className="inline-flex items-center gap-1 rounded-md bg-[#0f172a] px-2 py-1 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <Check className="w-2.5 h-2.5" />
+                                      <span>
+                                        {savingInlineEbId === inv.id ? '...' : 'Save'}
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
+                                {inlineDraft.mode === 'Unpaid' && isEbDirty && (
+                                  <button
+                                    type="button"
+                                    disabled={savingInlineEbId === inv.id}
+                                    onClick={() => void handleSaveInlineEb(inv)}
+                                    className="inline-flex items-center gap-1 rounded-md bg-[#0f172a] px-2 py-0.5 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Check className="w-2.5 h-2.5" />
+                                    <span>
+                                      {savingInlineEbId === inv.id ? '...' : 'Save'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <>
+                                <span
+                                  className={`mt-0.5 inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                    b.ebCollectionMode === 'Paid'
+                                      ? 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
+                                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                                  }`}
+                                >
+                                  {b.ebCollectionMode}
+                                </span>
+                                {b.ebPaidDateLabel && (
+                                  <div className="mt-0.5 text-[10px] font-mono text-gray-500">
+                                    {b.ebPaidDateLabel}
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1.5">
@@ -1800,7 +1984,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           acc.cleaning += b.cleaning;
                           acc.motor += b.motor;
                           acc.others += b.others;
+                          acc.lastMonthBalance += b.lastMonthBalance;
                           acc.totalAmount += b.totalAmount;
+                          acc.paidAmount += b.paidAmount;
+                          acc.pendingBalance += b.pendingBalance;
                           acc.eb += b.eb;
                           return acc;
                         },
@@ -1810,7 +1997,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           cleaning: 0,
                           motor: 0,
                           others: 0,
+                          lastMonthBalance: 0,
                           totalAmount: 0,
+                          paidAmount: 0,
+                          pendingBalance: 0,
                           eb: 0,
                         }
                       );
@@ -1833,7 +2023,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               </td>
                             </>
                           )}
-                          <td className="py-2.5 px-3 whitespace-nowrap" />
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatINR(totals.rent)}
                           </td>
@@ -1849,13 +2038,23 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatINR(totals.others)}
                           </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-purple-700">
+                            {formatINR(totals.lastMonthBalance)}
+                          </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-[#3E8E41]">
                             {formatINR(totals.totalAmount)}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {formatINR(totals.paidAmount)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-rose-700">
+                            {formatINR(totals.pendingBalance)}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap" />
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatINR(totals.eb)}
                           </td>
-                          <td className="py-2.5 px-3" colSpan={2} />
+                          <td className="py-2.5 px-3" />
                         </tr>
                       );
                     })()}
@@ -1867,6 +2066,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <div className={isDesktopLayout ? 'grid grid-cols-1 md:grid-cols-2 gap-4' : 'space-y-3'}>
               {filteredInvoices.map((inv) => {
                 const b = getInvoiceBreakdown(inv);
+                const inlineDraft = getInlineEbDraft(inv);
+                const savedEbMode = b.ebCollectionMode;
+                const savedEbDate =
+                  savedEbMode === 'Paid' && inv.eb_paid_date
+                    ? String(inv.eb_paid_date).slice(0, 10)
+                    : '';
+                const isEbDirty =
+                  inlineDraft.mode !== savedEbMode ||
+                  inlineDraft.paidDate !== savedEbDate;
+
                 return (
                   <article
                     key={inv.id}
@@ -1886,7 +2095,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             inv.unit_name.trim().toLowerCase()
                             ? `${inv.tenant_name} · `
                             : ''}
-                          {inv.lease_type}
+                          {inv.lease_type} · {formatBillingMonthLabel(inv.billing_month)}
                         </div>
                       </div>
 
@@ -1904,9 +2113,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       </span>
                     </div>
 
-                    {inv.carried_forward_balance > 0 && (
+                    {b.lastMonthBalance > 0 && (
                       <div className="inline-flex items-center rounded-lg bg-purple-50 px-2.5 py-1 text-[11px] font-bold text-purple-700 font-mono tabular-nums">
-                        + Carried Arrears: {formatINR(inv.carried_forward_balance)}
+                        + Last Month Balance: {formatINR(b.lastMonthBalance)}
                       </div>
                     )}
 
@@ -1914,85 +2123,145 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       <div>
                         <div className="text-[10px] text-gray-500">Rent</div>
                         <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                          {formatINR(inv.rent_amount)}
+                          {formatINR(b.rent)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[10px] text-gray-500">Cleaning Fee</div>
+                        <div className="text-[10px] text-gray-500">Maintenance</div>
                         <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                          {formatINR(inv.tenant_cleaning_fee)}
+                          {formatINR(b.cleaning)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[10px] text-gray-500">
-                          Bldg Maint
-                          {inv.building_unit_count > 0
-                            ? ` (÷${inv.building_unit_count})`
-                            : ''}
-                        </div>
+                        <div className="text-[10px] text-gray-500">Motor</div>
                         <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                          {formatINR(inv.building_maintenance_share)}
+                          {formatINR(b.motor)}
                         </div>
                       </div>
                       <div>
+                        <div className="text-[10px] text-gray-500">Others</div>
+                        <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
+                          {formatINR(b.others)}
+                        </div>
+                      </div>
+                      <div className="col-span-2">
                         <div className="text-[10px] text-gray-500">
                           Water ({inv.water_net_units.toLocaleString('en-IN')} L)
                         </div>
                         <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                          {formatINR(inv.water_amount)}
+                          {formatINR(b.water)}
                         </div>
                       </div>
-                      <div className="col-span-2 pt-2 border-t border-gray-200 flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[10px] text-gray-500">Unit EB</div>
-                          <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
-                            {formatINR(inv.eb_amount)}
+                      <div className="col-span-2 pt-2 border-t border-gray-200 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[10px] text-gray-500">KEB (BESCOM) Bill</div>
+                            <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
+                              {formatINR(b.eb)}
+                            </div>
                           </div>
-                        </div>
-                        <div className="text-right">
-                          <span
-                            className={`inline-flex items-center rounded-lg border px-2 py-1 text-[10px] font-bold ${
-                              b.ebCollectionMode === 'Paid to Owner'
-                                ? 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
-                                : b.ebCollectionMode === 'Paid Directly'
-                                  ? 'border-gray-200 bg-white text-gray-700'
-                                  : 'border-amber-200 bg-amber-50 text-amber-800'
-                            }`}
-                          >
-                            EB: {b.ebCollectionMode}
-                          </span>
-                          {b.ebPaidDateLabel && (
-                            <div className="mt-0.5 text-[10px] font-mono text-gray-500">
-                              EB Paid: {b.ebPaidDateLabel}
+                          {!isReadOnly ? (
+                            <div className="inline-flex rounded-lg border border-gray-200 bg-white p-0.5">
+                              {(['Unpaid', 'Paid'] as const).map((mode) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  onClick={() => handleChangeInlineEbMode(inv, mode)}
+                                  className={`px-2.5 py-1 rounded-md text-[10px] font-bold cursor-pointer transition-colors ${
+                                    inlineDraft.mode === mode
+                                      ? mode === 'Paid'
+                                        ? 'bg-[#489E44] text-white'
+                                        : 'bg-amber-500 text-white'
+                                      : 'text-gray-600 hover:text-[#0f172a]'
+                                  }`}
+                                >
+                                  {mode}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-right">
+                              <span
+                                className={`inline-flex items-center rounded-lg border px-2 py-1 text-[10px] font-bold ${
+                                  b.ebCollectionMode === 'Paid'
+                                    ? 'border-emerald-200 bg-emerald-50 text-[#3E8E41]'
+                                    : 'border-amber-200 bg-amber-50 text-amber-800'
+                                }`}
+                              >
+                                EB: {b.ebCollectionMode}
+                              </span>
+                              {b.ebPaidDateLabel && (
+                                <div className="mt-0.5 text-[10px] font-mono text-gray-500">
+                                  EB Paid: {b.ebPaidDateLabel}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
+
+                        {!isReadOnly && inlineDraft.mode === 'Paid' && (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="date"
+                              aria-label={`KEB Paid Date for ${inv.tenant_name || inv.unit_name}`}
+                              value={inlineDraft.paidDate}
+                              onChange={(e) =>
+                                handleChangeInlineEbDate(inv, e.target.value)
+                              }
+                              className="flex-1 min-w-0 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-[#0f172a]"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingInlineEbId === inv.id}
+                              onClick={() => void handleSaveInlineEb(inv)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#0f172a] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer shrink-0"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>
+                                {savingInlineEbId === inv.id ? 'Saving...' : 'Save'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                        {!isReadOnly && inlineDraft.mode === 'Unpaid' && isEbDirty && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={savingInlineEbId === inv.id}
+                              onClick={() => void handleSaveInlineEb(inv)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#0f172a] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>
+                                {savingInlineEbId === inv.id ? 'Saving...' : 'Save'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 rounded-xl bg-gradient-to-r from-[#3E8E41] to-[#489E44] px-3.5 py-2.5 text-white">
                       <div>
                         <div className="text-[10px] text-emerald-100">
-                          Payable to Owner
+                          Total Amount
                         </div>
                         <div className="text-base font-extrabold font-mono tabular-nums">
-                          {formatINR(inv.total_payable_to_owner)}
+                          {formatINR(b.totalAmount)}
                         </div>
                       </div>
-                      {(inv.amount_paid > 0 || inv.balance_due > 0) && (
-                        <div className="text-right font-mono tabular-nums text-[11px]">
-                          {inv.amount_paid > 0 && (
-                            <div className="text-emerald-100 font-semibold">
-                              Paid: {formatINR(inv.amount_paid)}
-                            </div>
-                          )}
-                          {inv.balance_due > 0 && inv.amount_paid > 0 && (
-                            <div className="text-[#FACC15] font-extrabold">
-                              Due: {formatINR(inv.balance_due)}
-                            </div>
-                          )}
+                      <div className="text-right font-mono tabular-nums text-[11px]">
+                        <div className="text-emerald-100 font-semibold">
+                          Paid: {formatINR(b.paidAmount)}
                         </div>
-                      )}
+                        <div
+                          className={`font-extrabold ${
+                            b.pendingBalance > 0 ? 'text-[#FACC15]' : 'text-emerald-100'
+                          }`}
+                        >
+                          Pending: {formatINR(b.pendingBalance)}
+                        </div>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-2.5">
@@ -2160,6 +2429,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             {formatINR(editingBreakdown.others)}
                           </span>
                         </div>
+                        {editingBreakdown.lastMonthBalance > 0 && (
+                          <div className="flex items-center justify-between px-2.5 py-1.5 bg-purple-50/70">
+                            <span className="text-purple-800 font-semibold">
+                              Last Month Balance
+                            </span>
+                            <span className="font-mono tabular-nums font-bold text-purple-800">
+                              {formatINR(editingBreakdown.lastMonthBalance)}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between px-2.5 py-2 bg-emerald-50/70 font-bold">
                           <span className="text-[#0f172a]">Total Amount</span>
                           <span className="font-mono tabular-nums text-[#3E8E41]">
@@ -2183,70 +2462,46 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 </div>
               )}
 
-              {/* EB Collection Mode (3 options) & Conditional Paid Date */}
+              {/* KEB (BESCOM) Status (Independent of Invoice Total) & Paid Date */}
               <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2.5">
                 <div className="text-xs font-bold text-[#0f172a]">
-                  EB Collection Mode (Unit EB: {formatINR(editingInvoice.eb_amount)})
+                  KEB (BESCOM) Status (Unit EB: {formatINR(editingInvoice.eb_amount)})
                 </div>
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-gray-200/80">
-                  {(['Unpaid', 'Paid to Owner', 'Paid Directly'] as const).map(
-                    (mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => {
-                          setEditEbCollectionMode(mode);
-                          if (mode === 'Unpaid') {
-                            setEditEbPaidDate('');
-                            if (
-                              (editingBreakdown?.eb ?? editingInvoice.eb_amount ?? 0) > 0 &&
-                              isInvoiceLockedStatus(editStatus)
-                            ) {
-                              setEditStatus(
-                                (Number(editAmountPaid) || 0) > 0
-                                  ? 'Partially Paid'
-                                  : 'Unpaid'
-                              );
-                              setEditError(
-                                'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
-                              );
-                            }
-                          } else {
-                            setEditError((prev) =>
-                              prev ===
-                              'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
-                                ? null
-                                : prev
-                            );
-                            setEditEbPaidDate((prev) =>
-                              prev.trim() ? prev : new Date().toISOString().slice(0, 10)
-                            );
-                          }
-                        }}
-                        className={`py-2 px-1.5 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
-                          editEbCollectionMode === mode
-                            ? mode === 'Paid to Owner'
-                              ? 'bg-white text-[#3E8E41] shadow-xs'
-                              : mode === 'Paid Directly'
-                                ? 'bg-white text-[#0f172a] shadow-xs'
-                                : 'bg-white text-amber-700 shadow-xs'
-                            : 'text-gray-600 hover:text-[#0f172a]'
-                        }`}
-                      >
-                        {mode}
-                      </button>
-                    )
-                  )}
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-gray-200/80">
+                  {(['Unpaid', 'Paid'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setEditEbCollectionMode(mode);
+                        if (mode === 'Unpaid') {
+                          setEditEbPaidDate('');
+                        } else {
+                          setEditEbPaidDate((prev) =>
+                            prev.trim() ? prev : new Date().toISOString().slice(0, 10)
+                          );
+                        }
+                      }}
+                      className={`py-2 px-2 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                        editEbCollectionMode === mode
+                          ? mode === 'Paid'
+                            ? 'bg-white text-[#3E8E41] shadow-xs'
+                            : 'bg-white text-amber-700 shadow-xs'
+                          : 'text-gray-600 hover:text-[#0f172a]'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  ))}
                 </div>
 
-                {(editEbCollectionMode === 'Paid to Owner' ||
-                  editEbCollectionMode === 'Paid Directly') && (
+                {editEbCollectionMode === 'Paid' && (
                   <div className="pt-1">
                     <label
                       htmlFor="eb-paid-date-input"
                       className="block text-[11px] font-semibold text-gray-700 mb-1"
                     >
-                      EB Paid Date
+                      KEB Paid Date
                     </label>
                     <input
                       id="eb-paid-date-input"
@@ -2267,56 +2522,33 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   {ALL_STATUSES.map((st) => {
                     const isClosedOption = isInvoiceLockedStatus(st);
-                    const disabledByUnpaidEb =
-                      isClosedOption && isEbUnpaidBlockingClose;
                     return (
                       <button
                         key={st}
                         type="button"
-                        disabled={disabledByUnpaidEb}
                         onClick={() => {
-                          if (disabledByUnpaidEb) return;
                           setEditStatus(st);
                           if (st === 'Unpaid') setEditAmountPaid('0');
                           if (st === 'Paid & Closed') {
                             setEditAmountPaid(String(editPreviewTotalPayable));
                           }
                         }}
-                        className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors ${
-                          disabledByUnpaidEb
-                            ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed opacity-60'
-                            : editStatus === st
-                              ? 'border-[#489E44] bg-emerald-50 text-[#3E8E41] cursor-pointer'
-                              : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 cursor-pointer'
+                        className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                          editStatus === st
+                            ? 'border-[#489E44] bg-emerald-50 text-[#3E8E41]'
+                            : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span>{st}</span>
                           {isClosedOption && (
-                            <Lock
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                disabledByUnpaidEb ? 'text-gray-400' : 'text-gray-500'
-                              }`}
-                            />
+                            <Lock className="w-3.5 h-3.5 shrink-0 text-gray-500" />
                           )}
                         </div>
-                        {disabledByUnpaidEb && (
-                          <div className="mt-0.5 text-[10px] font-semibold text-red-600">
-                            (Pay EB bill first)
-                          </div>
-                        )}
                       </button>
                     );
                   })}
                 </div>
-                {isEbUnpaidBlockingClose && (
-                  <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-900">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                    <span>
-                      Cannot close invoice: Please mark the KEB (EB) bill as Paid first.
-                    </span>
-                  </div>
-                )}
               </div>
 
               {(editStatus === 'Partially Paid' ||

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   FileText,
   Fingerprint,
@@ -54,6 +55,11 @@ import {
   isPlatformBiometricSupported,
   registerPlatformBiometric,
 } from './services/biometricAuth';
+import {
+  dispatchDailyEbDueNotifications,
+  getUpcomingUnpaidEbDueItems,
+  requestEbNotificationPermission,
+} from './services/ebDueNotification';
 import {
   deleteExpenseFromSupabase,
   deleteHouseOnlyFromSupabase,
@@ -215,7 +221,7 @@ function recalculateOpenInvoices(
 
     const ebAmount = reading?.eb_bill_amount ?? inv.eb_amount;
     const ebCollectionMode = resolveEbCollectionMode(inv);
-    const ebPaidToOwner = ebCollectionMode === 'Paid to Owner';
+    const ebPaidToOwner = false;
     const ebPaidDate =
       ebCollectionMode === 'Unpaid'
         ? null
@@ -250,14 +256,13 @@ function recalculateOpenInvoices(
       tenantCleaningFee +
       bldgShare +
       waterAmount +
-      (ebPaidToOwner ? ebAmount : 0) +
       carriedForward;
 
     const cappedPaid = Math.min(inv.amount_paid, totalPayableToOwner);
     const balanceDue = Math.max(0, totalPayableToOwner - cappedPaid);
 
     const motorFromMaint = isUnitOccupied ? shareCalc.motorBillAmount : 0;
-    const othersFromMaint = Math.max(0, bldgShare - motorFromMaint) + carriedForward;
+    const othersFromMaint = Math.max(0, bldgShare - motorFromMaint);
 
     const rebuiltWaterRef = buildDefaultWaterReference({
       waterRr1: unit?.water_rr_number,
@@ -359,9 +364,42 @@ function AppContent() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
 
+  // BESCOM Daily Due Push Notification Permission Banner
+  const [notifPermission, setNotifPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
+  const [ebNotifBannerDismissed, setEbNotifBannerDismissed] = useState(false);
+
   const initialFetchDoneForUserRef = useRef<string | null>(null);
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
+
+  const upcomingEbDueItems = useMemo(
+    () => (hasLoadedFromSupabase ? getUpcomingUnpaidEbDueItems(dataset) : []),
+    [hasLoadedFromSupabase, dataset]
+  );
+
+  // Trigger daily BESCOM due push notifications (7 days prior until Due Date or Marked Paid)
+  useEffect(() => {
+    if (!hasLoadedFromSupabase || !session) return;
+    void dispatchDailyEbDueNotifications(dataset).then((res) => {
+      setNotifPermission(res.permission);
+    });
+  }, [hasLoadedFromSupabase, session, dataset]);
+
+  useEffect(() => {
+    if (!hasLoadedFromSupabase || !session) return;
+    const timer = window.setInterval(() => {
+      void dispatchDailyEbDueNotifications(datasetRef.current).then((res) => {
+        setNotifPermission(res.permission);
+      });
+    }, 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [hasLoadedFromSupabase, session]);
 
   // Auto-dismiss success banners after 5s; keep error banners visible until dismissed
   useEffect(() => {
@@ -1614,21 +1652,6 @@ function AppContent() {
   const handleUpdateInvoice = async (
     updatedInvoice: InvoiceRecord
   ): Promise<boolean> => {
-    const ebAmt = Number(updatedInvoice.eb_amount || 0);
-    const ebMode = resolveEbCollectionMode(updatedInvoice);
-    if (
-      isInvoiceLockedStatus(updatedInvoice.payment_status) &&
-      ebAmt > 0 &&
-      ebMode === 'Unpaid'
-    ) {
-      setFeedbackBanner({
-        type: 'error',
-        message:
-          'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.',
-      });
-      return false;
-    }
-
     const prevState = datasetRef.current;
 
     const res = await runVerifiedMutation(
@@ -2197,6 +2220,56 @@ function AppContent() {
     </div>
   );
 
+  const ebDueReminderBanner =
+    upcomingEbDueItems.length > 0 &&
+    notifPermission === 'default' &&
+    !ebNotifBannerDismissed && (
+      <div
+        className={`${
+          isDesktopLayout ? 'rounded-2xl' : 'mx-3 mt-3 rounded-2xl'
+        } border border-amber-200 bg-amber-50 px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3 print:hidden`}
+      >
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+            <Bell className="w-4 h-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-amber-950">
+              {upcomingEbDueItems.length} BESCOM Bill
+              {upcomingEbDueItems.length === 1 ? '' : 's'} Due Within 7 Days
+            </div>
+            <p className="text-[11px] text-amber-800 mt-0.5 truncate">
+              {upcomingEbDueItems[0].message}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setEbNotifBannerDismissed(true)}
+            className="rounded-xl border border-amber-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer"
+          >
+            Dismiss
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void requestEbNotificationPermission().then((perm) => {
+                setNotifPermission(perm);
+                if (perm === 'granted') {
+                  void dispatchDailyEbDueNotifications(datasetRef.current, true);
+                }
+              });
+            }}
+            className="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 cursor-pointer"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Enable Daily Reminders</span>
+          </button>
+        </div>
+      </div>
+    );
+
   return (
     <>
       {isDesktopLayout ? (
@@ -2323,6 +2396,7 @@ function AppContent() {
 
             <main className="w-full max-w-7xl mx-auto px-6 py-6 flex-1 min-w-0 space-y-5 print:p-0 print:max-w-none">
               {biometricBanner}
+              {ebDueReminderBanner}
               {syncNotificationBanner}
               {mainViewContent}
             </main>
@@ -2331,6 +2405,7 @@ function AppContent() {
       ) : (
         <div className="min-h-screen w-full max-w-md mx-auto bg-gray-50 shadow-xl relative overflow-x-hidden text-[#0f172a] print:max-w-none print:bg-white print:shadow-none print:overflow-visible">
           {biometricBanner}
+          {ebDueReminderBanner}
           {syncNotificationBanner}
 
           {/* Active Screen Canvas */}

@@ -679,17 +679,17 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                 No building maintenance bills logged for {formatBillingMonthLabel(billingMonth)}.
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
+              <div className="max-h-[75vh] overflow-auto">
+                <table className="w-full border-separate border-spacing-0 text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                      <th className="py-2.5 px-4 whitespace-nowrap">House / Property</th>
-                      <th className="py-2.5 px-3 whitespace-nowrap">Common EB RR</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Common EB</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Additional</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Total Bill</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Per-Unit Share</th>
-                      <th className="py-2.5 px-4 text-right whitespace-nowrap">Action</th>
+                    <tr className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600 [&_th]:border-b [&_th]:border-slate-200">
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-4 whitespace-nowrap">House / Property</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-3 whitespace-nowrap">Common EB RR</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-3 text-right whitespace-nowrap">Common EB</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-3 text-right whitespace-nowrap">Additional</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-3 text-right whitespace-nowrap">Total Bill</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-3 text-right whitespace-nowrap">Per-Unit Share</th>
+                      <th className="sticky top-0 z-20 bg-slate-50 py-2.5 px-4 text-right whitespace-nowrap">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">

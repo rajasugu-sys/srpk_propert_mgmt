@@ -31,6 +31,7 @@ import {
   getFloorSortRank,
   getUnitDisplayName,
   isInvoiceLockedStatus,
+  normalizeEbCollectionMode,
   normalizeWaterRate,
   resolveTenantCommonEbMode,
   toSqlBillingMonth,
@@ -154,6 +155,10 @@ interface UtilityMetaEntry {
   water_rate_custom?: boolean;
   water_bill_amount?: number;
   eb_paid_to_owner?: boolean;
+  eb_bill_date?: string | null;
+  eb_due_date?: string | null;
+  eb_status?: EbCollectionMode;
+  eb_paid_date?: string | null;
 }
 
 interface InvoiceMetaEntry {
@@ -562,12 +567,27 @@ export function mapUtilityRow(
     unit_id: r.property_id,
     tenant_id: r.tenant_id || null,
     billing_month: fromSqlBillingMonth(r.billing_month),
-    eb_prev_reading: toNum(r.eb_prev_reading, 0),
-    eb_curr_reading: toNum(r.eb_curr_reading, 0),
     eb_bill_amount: toNum(r.eb_bill_amount, 0),
+    eb_bill_date:
+      prevReading?.eb_bill_date !== undefined
+        ? prevReading.eb_bill_date
+        : utilityMeta?.eb_bill_date ?? null,
+    eb_due_date:
+      prevReading?.eb_due_date !== undefined
+        ? prevReading.eb_due_date
+        : utilityMeta?.eb_due_date ?? null,
+    eb_status:
+      prevReading?.eb_status ??
+      (utilityMeta?.eb_status
+        ? normalizeEbCollectionMode(utilityMeta.eb_status)
+        : undefined),
+    eb_paid_date:
+      prevReading?.eb_paid_date !== undefined
+        ? prevReading.eb_paid_date
+        : utilityMeta?.eb_paid_date ?? null,
     eb_screenshot_url: r.eb_screenshot_url || '',
     eb_paid_to_owner:
-      prevReading?.eb_paid_to_owner ?? utilityMeta?.eb_paid_to_owner ?? true,
+      prevReading?.eb_paid_to_owner ?? utilityMeta?.eb_paid_to_owner ?? false,
     prev_reading_1: prev1,
     curr_reading_1: curr1,
     prev_reading_2: prev2,
@@ -964,11 +984,17 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
           : 0;
 
     const carriedForward = toNum(invMeta?.carried_forward_balance, 0);
+    const computedAdditionalOthers = Math.max(0, bldgShare - motorBillAmount);
+    const rawSavedOthers =
+      invMeta?.others_amount !== undefined ? toNum(invMeta.others_amount, 0) : null;
     const othersAmount = isOpenActiveInvoice
-      ? Math.max(0, bldgShare - motorBillAmount) + carriedForward
-      : invMeta?.others_amount !== undefined
-        ? toNum(invMeta.others_amount, 0)
-        : Math.max(0, bldgShare - motorBillAmount) + carriedForward;
+      ? computedAdditionalOthers
+      : rawSavedOthers !== null
+        ? carriedForward > 0 &&
+          rawSavedOthers === computedAdditionalOthers + carriedForward
+          ? computedAdditionalOthers
+          : rawSavedOthers
+        : computedAdditionalOthers;
 
     const bldgItems =
       invMeta?.building_maintenance_items && invMeta.building_maintenance_items.length > 0
@@ -986,14 +1012,13 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
             ]
           : [];
 
-    const ebCollectionMode: EbCollectionMode =
-      invMeta?.eb_collection_mode ||
-      (status === 'Paid & Closed' ? 'Paid to Owner' : 'Unpaid');
-    const ebPaidToOwner =
-      invMeta?.eb_paid_to_owner !== undefined
-        ? Boolean(invMeta.eb_paid_to_owner)
-        : ebCollectionMode === 'Paid to Owner';
     const ebPaidDate = invMeta?.eb_paid_date ?? null;
+    const ebCollectionMode: EbCollectionMode = invMeta?.eb_collection_mode
+      ? normalizeEbCollectionMode(invMeta.eb_collection_mode)
+      : ebPaidDate && String(ebPaidDate).trim() !== ''
+        ? 'Paid'
+        : 'Unpaid';
+    const ebPaidToOwner = false;
 
     const computedBillValue =
       rentAmount +
@@ -1010,22 +1035,27 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
           ? toNum(invMeta.total_bill_value, 0)
           : computedBillValue;
 
+    // Total Payable to Owner strictly = Rent + Water + Maintenance + Motor + Others + Last Month Balance (NEVER includes KEB)
     const computedPayable =
       rentAmount +
       tenantCleaningFee +
-      bldgShare +
+      motorBillAmount +
+      othersAmount +
       waterAmount +
-      (ebPaidToOwner ? ebAmount : 0) +
       carriedForward;
+
+    const rawDbPayable =
+      toNum(inv.total_payable, 0) > 0
+        ? toNum(inv.total_payable, 0)
+        : toNum(invMeta?.total_payable_to_owner, 0);
 
     const totalPayable =
       isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
         ? computedPayable
-        : toNum(inv.total_payable, 0) > 0
-          ? toNum(inv.total_payable, 0)
-          : invMeta?.total_payable_to_owner !== undefined &&
-              toNum(invMeta.total_payable_to_owner, 0) > 0
-            ? toNum(invMeta.total_payable_to_owner, 0)
+        : !isLocked && rawDbPayable > 0 && ebAmount > 0 && rawDbPayable === computedPayable + ebAmount
+          ? computedPayable
+          : rawDbPayable > 0
+            ? rawDbPayable
             : computedPayable;
 
     const amountPaid =
@@ -1036,9 +1066,9 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
           : 0;
     const balanceDue =
       isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
-        ? Math.max(0, totalPayable - amountPaid)
+        ? Math.max(0, computedPayable - amountPaid)
         : invMeta?.balance_due !== undefined
-          ? toNum(invMeta.balance_due, 0)
+          ? Math.max(0, totalPayable - amountPaid)
           : status === 'Paid & Closed'
             ? 0
             : Math.max(0, totalPayable - amountPaid);
@@ -1524,8 +1554,8 @@ export async function upsertUtilityReadingsToSupabase(
         tenant_id: r.tenant_id || activeTenant?.id || null,
         property_id: r.unit_id,
         billing_month: toSqlBillingMonth(r.billing_month),
-        eb_prev_reading: toNum(r.eb_prev_reading, 0),
-        eb_curr_reading: toNum(r.eb_curr_reading, 0),
+        eb_prev_reading: 0,
+        eb_curr_reading: 0,
         eb_bill_amount: toNum(r.eb_bill_amount, 0),
         eb_screenshot_url: r.eb_screenshot_url || '',
         water_prev_reading: toNum(r.prev_reading_1, 0),
@@ -1588,7 +1618,7 @@ export async function upsertUtilityReadingsToSupabase(
     savedRows.push(rowData);
   }
 
-  // Persist dual water meter & rate metadata in settings
+  // Persist dual water meter, rate, and BESCOM Bill/Due Date metadata in settings
   const utilityMetaMap = await readJsonSettingFromSupabase<Record<string, UtilityMetaEntry>>(
     SETTINGS_KEY_UTILITY_META,
     {}
@@ -1612,7 +1642,11 @@ export async function upsertUtilityReadingsToSupabase(
       water_rate: rate,
       water_rate_custom: isRateCustom,
       water_bill_amount: Math.round(netUnits * rate),
-      eb_paid_to_owner: r.eb_paid_to_owner,
+      eb_paid_to_owner: false,
+      eb_bill_date: r.eb_bill_date ?? null,
+      eb_due_date: r.eb_due_date ?? null,
+      eb_status: r.eb_status ? normalizeEbCollectionMode(r.eb_status) : undefined,
+      eb_paid_date: r.eb_paid_date ?? null,
     };
   });
   await writeJsonSettingToSupabase(SETTINGS_KEY_UTILITY_META, utilityMetaMap);
@@ -1799,16 +1833,6 @@ export async function insertInvoiceToSupabase(
 export async function upsertInvoiceToSupabase(
   invoice: InvoiceRecord
 ): Promise<InvoiceRecord> {
-  const ebAmt = toNum(invoice.eb_amount, 0);
-  const isEbPaid =
-    invoice.eb_collection_mode === 'Paid to Owner' ||
-    invoice.eb_collection_mode === 'Paid Directly' ||
-    Boolean(invoice.eb_paid_to_owner);
-  if (isInvoiceLockedStatus(invoice.payment_status) && ebAmt > 0 && !isEbPaid) {
-    throw new Error(
-      'Cannot close invoice: Please mark the KEB (EB) bill as Paid first.'
-    );
-  }
   const client = requireSupabaseClient();
   const row: SupabaseInvoiceRow = {
     id: invoice.id,

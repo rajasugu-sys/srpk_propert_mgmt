@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useLayoutMode } from '../context/LayoutModeContext';
 import {
+  EbCollectionMode,
   HouseMaintenanceBill,
   PropertyHouse,
   TenantRecord,
@@ -93,9 +94,11 @@ interface UtilityMeterCaptureProps {
 }
 
 interface UnitMeterDraft {
-  ebPrevReading: string;
-  ebCurrReading: string;
   ebBillAmount: string;
+  ebBillDate: string;
+  ebDueDate: string;
+  ebStatus: EbCollectionMode;
+  ebPaidDate: string;
   ebScreenshotUrl: string;
   prevReading1: string;
   currReading1: string;
@@ -132,8 +135,9 @@ interface BulkReviewItem {
   confidenceReason: string;
   ocrSkipped: boolean;
   waterReadingInput: string;
-  ebPresentReadingInput: string;
   ebBillAmountInput: string;
+  ebBillDateInput: string;
+  ebDueDateInput: string;
   dirtyInModal: boolean;
 }
 
@@ -179,9 +183,11 @@ function buildInitialDraftForUnit(
       DEFAULT_WATER_RATE
     );
     return {
-      ebPrevReading: String(existing.eb_prev_reading ?? 0),
-      ebCurrReading: String(existing.eb_curr_reading ?? 0),
       ebBillAmount: String(existing.eb_bill_amount),
+      ebBillDate: existing.eb_bill_date || '',
+      ebDueDate: existing.eb_due_date || '',
+      ebStatus: existing.eb_status === 'Paid' ? 'Paid' : 'Unpaid',
+      ebPaidDate: existing.eb_paid_date || '',
       ebScreenshotUrl: existing.eb_screenshot_url || '',
       prevReading1: String(existing.prev_reading_1),
       currReading1: String(existing.curr_reading_1),
@@ -201,11 +207,13 @@ function buildInitialDraftForUnit(
     .filter((r) => r.unit_id === unit.unit_id && r.billing_month < billingMonth)
     .sort((a, b) => b.billing_month.localeCompare(a.billing_month));
 
-  const prev1 =
-    priorReadings[0]?.curr_reading_1 ?? unit.last_water_reading_1 ?? 0;
-  const prev2 =
-    priorReadings[0]?.curr_reading_2 ?? unit.last_water_reading_2 ?? 0;
-  const ebPrev = priorReadings[0]?.eb_curr_reading ?? 0;
+  const isVacant = !activeTenant && unit.status === 'VACANT';
+  const prev1 = isVacant
+    ? 0
+    : priorReadings[0]?.curr_reading_1 ?? unit.last_water_reading_1 ?? 0;
+  const prev2 = isVacant
+    ? 0
+    : priorReadings[0]?.curr_reading_2 ?? unit.last_water_reading_2 ?? 0;
   const isDefaultRateCustom = Boolean(
     activeTenant?.water_rate_custom ?? priorReadings[0]?.water_rate_custom
   );
@@ -216,9 +224,11 @@ function buildInitialDraftForUnit(
   );
 
   return {
-    ebPrevReading: String(ebPrev),
-    ebCurrReading: String(ebPrev),
     ebBillAmount: '0',
+    ebBillDate: '',
+    ebDueDate: '',
+    ebStatus: 'Unpaid',
+    ebPaidDate: '',
     ebScreenshotUrl: '',
     prevReading1: String(prev1),
     currReading1: String(prev1),
@@ -494,9 +504,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
       const waterBillAmount = waterCalc.waterCost;
 
       const snapshot = {
-        ebPrevReading: draft.ebPrevReading,
-        ebCurrReading: draft.ebCurrReading,
         ebBillAmount: draft.ebBillAmount,
+        ebBillDate: draft.ebBillDate,
+        ebDueDate: draft.ebDueDate,
+        ebStatus: draft.ebStatus,
+        ebPaidDate: draft.ebPaidDate,
         prevReading1: draft.prevReading1,
         currReading1: draft.currReading1,
         prevReading2: draft.prevReading2,
@@ -512,14 +524,16 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
         property_id: unit.property_id,
         unit_id: unit.unit_id,
-        tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+        tenant_id: activeTenant?.id ?? null,
         billing_month: billingMonth,
-        eb_prev_reading: Math.max(0, Number(draft.ebPrevReading) || 0),
-        eb_curr_reading: Math.max(0, Number(draft.ebCurrReading) || 0),
         eb_bill_amount: Math.max(0, Number(draft.ebBillAmount) || 0),
+        eb_bill_date: draft.ebBillDate.trim() || null,
+        eb_due_date: draft.ebDueDate.trim() || null,
+        eb_status: draft.ebStatus,
+        eb_paid_date: draft.ebStatus === 'Paid' ? draft.ebPaidDate || new Date().toISOString().slice(0, 10) : null,
         eb_screenshot_url:
           draft.ebScreenshotUrl || existing?.eb_screenshot_url || '',
-        eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+        eb_paid_to_owner: false,
         prev_reading_1: prev1Num,
         curr_reading_1: curr1Num,
         prev_reading_2: prev2Num,
@@ -552,9 +566,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         const latest = prev[unitId];
         if (!latest) return prev;
         const stillMatchesSnapshot =
-          latest.ebPrevReading === snapshot.ebPrevReading &&
-          latest.ebCurrReading === snapshot.ebCurrReading &&
           latest.ebBillAmount === snapshot.ebBillAmount &&
+          latest.ebBillDate === snapshot.ebBillDate &&
+          latest.ebDueDate === snapshot.ebDueDate &&
+          latest.ebStatus === snapshot.ebStatus &&
+          latest.ebPaidDate === snapshot.ebPaidDate &&
           latest.prevReading1 === snapshot.prevReading1 &&
           latest.currReading1 === snapshot.currReading1 &&
           latest.prevReading2 === snapshot.prevReading2 &&
@@ -676,11 +692,24 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
 
       if (ocrRes.ok) {
         const res = ocrRes.res;
+        const notes: string[] = [];
         if (typeof res.bill_amount === 'number' && !Number.isNaN(res.bill_amount)) {
           patch.ebBillAmount = String(res.bill_amount);
-          patch.ebOcrNote = `✓ Photo Uploaded · OCR: ${formatINR(res.bill_amount)}${
-            res.rr_number ? ` · RR: ${res.rr_number}` : ''
-          }`;
+          notes.push(`OCR: ${formatINR(res.bill_amount)}`);
+        }
+        if (res.bill_date && res.bill_date.trim()) {
+          patch.ebBillDate = res.bill_date.trim();
+          notes.push(`Bill: ${res.bill_date.trim()}`);
+        }
+        if (res.due_date && res.due_date.trim()) {
+          patch.ebDueDate = res.due_date.trim();
+          notes.push(`Due: ${res.due_date.trim()}`);
+        }
+        if (res.rr_number) {
+          notes.push(`RR: ${res.rr_number}`);
+        }
+        if (notes.length > 0) {
+          patch.ebOcrNote = `✓ Photo Uploaded · ${notes.join(' · ')}`;
         }
       }
 
@@ -689,7 +718,16 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         setGlobalError(uploadErrorMsg);
       }
 
-      updateDraft(unit, patch, Boolean(patch.ebBillAmount || patch.ebScreenshotUrl));
+      updateDraft(
+        unit,
+        patch,
+        Boolean(
+          patch.ebBillAmount ||
+            patch.ebBillDate ||
+            patch.ebDueDate ||
+            patch.ebScreenshotUrl
+        )
+      );
     } finally {
       setOcrBusyKey(null);
       e.target.value = '';
@@ -826,9 +864,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
               existing?.water_rate ??
               DEFAULT_WATER_RATE;
 
-        let ebPrev = Math.max(0, Number(draft.ebPrevReading) || existing?.eb_prev_reading || 0);
-        let ebCurr = Math.max(0, Number(draft.ebCurrReading) || existing?.eb_curr_reading || 0);
         let ebBill = Math.max(0, Number(draft.ebBillAmount) || existing?.eb_bill_amount || 0);
+        let ebBillDate = draft.ebBillDate.trim() || existing?.eb_bill_date || '';
+        let ebDueDate = draft.ebDueDate.trim() || existing?.eb_due_date || '';
         let ebUrl = draft.ebScreenshotUrl || existing?.eb_screenshot_url || '';
 
         let prev1 = Number(draft.prevReading1) || existing?.prev_reading_1 || 0;
@@ -852,19 +890,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
             const canApplyEbNumeric =
               !item.lowConfidence || Boolean(options?.allowLowConfidenceOverride);
             if (canApplyEbNumeric) {
-              const presStr = item.ebPresentReadingInput.trim();
-              if (presStr !== '') {
-                const presVal = Number(presStr);
-                if (Number.isFinite(presVal) && presVal >= 0) {
-                  ebCurr = presVal;
-                }
-              }
               const billStr = item.ebBillAmountInput.trim();
               if (billStr !== '') {
                 const billVal = Number(billStr);
                 if (Number.isFinite(billVal) && billVal >= 0) {
                   ebBill = billVal;
                 }
+              }
+              if (item.ebBillDateInput.trim()) {
+                ebBillDate = item.ebBillDateInput.trim();
+              }
+              if (item.ebDueDateInput.trim()) {
+                ebDueDate = item.ebDueDateInput.trim();
               }
             }
             appliedIds.add(item.localId);
@@ -918,13 +955,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
             `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
           property_id: unit.property_id,
           unit_id: unit.unit_id,
-          tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+          tenant_id: activeTenant?.id ?? null,
           billing_month: billingMonth,
-          eb_prev_reading: ebPrev,
-          eb_curr_reading: ebCurr,
           eb_bill_amount: ebBill,
+          eb_bill_date: ebBillDate || null,
+          eb_due_date: ebDueDate || null,
+          eb_status: draft.ebStatus,
+          eb_paid_date:
+            draft.ebStatus === 'Paid'
+              ? draft.ebPaidDate || new Date().toISOString().slice(0, 10)
+              : null,
           eb_screenshot_url: ebUrl,
-          eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+          eb_paid_to_owner: false,
           prev_reading_1: prev1,
           curr_reading_1: curr1,
           prev_reading_2: prev2,
@@ -985,9 +1027,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           if (!cur) return;
           next[rec.unit_id] = {
             ...cur,
-            ebPrevReading: String(rec.eb_prev_reading ?? cur.ebPrevReading),
-            ebCurrReading: String(rec.eb_curr_reading ?? cur.ebCurrReading),
             ebBillAmount: String(rec.eb_bill_amount),
+            ebBillDate: rec.eb_bill_date || cur.ebBillDate,
+            ebDueDate: rec.eb_due_date || cur.ebDueDate,
+            ebStatus: rec.eb_status === 'Paid' ? 'Paid' : cur.ebStatus,
+            ebPaidDate: rec.eb_paid_date || cur.ebPaidDate,
             ebScreenshotUrl: rec.eb_screenshot_url || cur.ebScreenshotUrl,
             prevReading1: String(rec.prev_reading_1),
             currReading1: String(rec.curr_reading_1),
@@ -1058,8 +1102,9 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         confidenceReason: 'Uploading & analyzing...',
         ocrSkipped: false,
         waterReadingInput: '',
-        ebPresentReadingInput: '',
         ebBillAmountInput: '',
+        ebBillDateInput: '',
+        ebDueDateInput: '',
         dirtyInModal: false,
       };
     });
@@ -1160,10 +1205,10 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
             vr.water_odometer_reading !== null
               ? String(vr.water_odometer_reading)
               : '',
-          ebPresentReadingInput:
-            vr.eb_present_reading !== null ? String(vr.eb_present_reading) : '',
           ebBillAmountInput:
             vr.eb_bill_amount !== null ? String(vr.eb_bill_amount) : '',
+          ebBillDateInput: vr.eb_bill_date || '',
+          ebDueDateInput: vr.eb_due_date || '',
         };
       } else {
         nextItem = {
@@ -1439,13 +1484,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
           `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
         property_id: unit.property_id,
         unit_id: unit.unit_id,
-        tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+        tenant_id: activeTenant?.id ?? null,
         billing_month: billingMonth,
-        eb_prev_reading: Math.max(0, Number(draft.ebPrevReading) || 0),
-        eb_curr_reading: Math.max(0, Number(draft.ebCurrReading) || 0),
         eb_bill_amount: Math.max(0, Number(draft.ebBillAmount) || 0),
+        eb_bill_date: draft.ebBillDate.trim() || null,
+        eb_due_date: draft.ebDueDate.trim() || null,
+        eb_status: draft.ebStatus,
+        eb_paid_date:
+          draft.ebStatus === 'Paid'
+            ? draft.ebPaidDate || new Date().toISOString().slice(0, 10)
+            : null,
         eb_screenshot_url: draft.ebScreenshotUrl || existing?.eb_screenshot_url || '',
-        eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+        eb_paid_to_owner: false,
         prev_reading_1: prev1Num,
         curr_reading_1: curr1Num,
         prev_reading_2: prev2Num,
@@ -1629,13 +1679,18 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
         `UTIL-${billingMonth.replace('-', '')}-${unit.unit_id.replace('UNIT-', '')}`,
       property_id: unit.property_id,
       unit_id: unit.unit_id,
-      tenant_id: activeTenant?.id ?? existing?.tenant_id ?? null,
+      tenant_id: activeTenant?.id ?? null,
       billing_month: billingMonth,
-      eb_prev_reading: Math.max(0, Number(draft.ebPrevReading) || 0),
-      eb_curr_reading: Math.max(0, Number(draft.ebCurrReading) || 0),
       eb_bill_amount: Math.max(0, Number(draft.ebBillAmount) || 0),
+      eb_bill_date: draft.ebBillDate.trim() || null,
+      eb_due_date: draft.ebDueDate.trim() || null,
+      eb_status: draft.ebStatus,
+      eb_paid_date:
+        draft.ebStatus === 'Paid'
+          ? draft.ebPaidDate || new Date().toISOString().slice(0, 10)
+          : null,
       eb_screenshot_url: draft.ebScreenshotUrl || existing?.eb_screenshot_url || '',
-      eb_paid_to_owner: existing?.eb_paid_to_owner ?? true,
+      eb_paid_to_owner: false,
       prev_reading_1: prev1Num,
       curr_reading_1: curr1Num,
       prev_reading_2: prev2Num,
@@ -2364,23 +2419,23 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
               </div>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[900px] border-collapse text-xs">
+            <div className="max-h-[75vh] overflow-auto">
+              <table className="w-full min-w-[920px] border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-100 border-b border-slate-400 text-[11px] font-extrabold text-slate-900 uppercase tracking-wide">
-                    <th className="py-2.5 px-3 text-left border-r border-slate-300 w-[40%]">
+                    <th className="sticky top-0 z-20 bg-slate-100 py-2.5 px-3 text-left border-r border-slate-300 w-[36%]">
                       Meter &amp; Floor Details
                     </th>
-                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
-                      Opening Reading
+                    <th className="sticky top-0 z-20 bg-slate-100 py-2.5 px-3 text-right border-r border-slate-300 w-[16%]">
+                      Opening / Bill Date
                     </th>
-                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
-                      Closing Reading
+                    <th className="sticky top-0 z-20 bg-slate-100 py-2.5 px-3 text-right border-r border-slate-300 w-[16%]">
+                      Closing / Due Date
                     </th>
-                    <th className="py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
-                      Net Units
+                    <th className="sticky top-0 z-20 bg-slate-100 py-2.5 px-3 text-right border-r border-slate-300 w-[14%]">
+                      Net Liters / Status
                     </th>
-                    <th className="py-2.5 px-3 text-right w-[18%]">
+                    <th className="sticky top-0 z-20 bg-slate-100 py-2.5 px-3 text-right w-[18%]">
                       Bill Amount (₹)
                     </th>
                   </tr>
@@ -2420,9 +2475,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                           rowExisting?.water_rate ??
                           DEFAULT_WATER_RATE;
 
-                    const ebPrev = Math.max(0, Number(rowDraft.ebPrevReading) || 0);
-                    const ebCurr = Math.max(0, Number(rowDraft.ebCurrReading) || 0);
-                    const ebNetUnits = Math.max(0, ebCurr - ebPrev);
                     const rowEbAmount = Math.max(
                       0,
                       Number(rowDraft.ebBillAmount) || 0
@@ -2515,7 +2567,10 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                   {rowUnit.floor} {rowUnit.unit_type})
                                 </span>
                                 <span className="rounded bg-white/85 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-800">
-                                  EB: {formatINR(rowEbAmount)} ({ebNetUnits} kWh)
+                                  EB: {formatINR(rowEbAmount)}
+                                  {rowDraft.ebDueDate
+                                    ? ` · Due ${rowDraft.ebDueDate}`
+                                    : ''}
                                 </span>
                                 <span className="rounded bg-white/85 px-1.5 py-0.5 text-[10px] font-mono font-bold text-[#3E8E41]">
                                   Water: {formatINR(rowWaterCalc.waterCost)} (
@@ -2575,6 +2630,11 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                     rowUnit.eb_account_number
                                   )}
                                 </div>
+                                {rowDraft.ebOcrNote && (
+                                  <div className="text-[10px] font-semibold text-[#3E8E41] mt-0.5">
+                                    {safeUiText(rowDraft.ebOcrNote)}
+                                  </div>
+                                )}
                               </div>
 
                               <div
@@ -2625,65 +2685,109 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                             </div>
                           </td>
                           <td className="py-1.5 px-2 border-r border-slate-200 text-right">
-                            <input
-                              type="number"
-                              min={0}
-                              inputMode="numeric"
-                              aria-label={`${rowDisplayTitle} EB Opening Reading`}
-                              disabled={isReadOnly}
-                              value={rowDraft.ebPrevReading}
-                              onClick={(e) => e.stopPropagation()}
-                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
-                              onChange={(e) =>
-                                updateDraft(rowUnit, {
-                                  ebPrevReading: e.target.value,
-                                })
-                              }
-                              className="w-24 rounded-md border border-slate-200 bg-white px-2 py-1 text-right font-mono text-xs tabular-nums text-slate-800 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
-                            />
-                          </td>
-                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
-                            <input
-                              type="number"
-                              min={0}
-                              inputMode="numeric"
-                              aria-label={`${rowDisplayTitle} EB Closing Reading`}
-                              disabled={isReadOnly}
-                              value={rowDraft.ebCurrReading}
-                              onClick={(e) => e.stopPropagation()}
-                              onBlur={() => void flushAutoSave(rowUnit.unit_id)}
-                              onChange={(e) =>
-                                updateDraft(rowUnit, {
-                                  ebCurrReading: e.target.value,
-                                })
-                              }
-                              className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-bold tabular-nums text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
-                            />
-                          </td>
-                          <td className="py-2 px-3 border-r border-slate-200 text-right font-mono font-bold tabular-nums text-amber-800">
-                            {ebNetUnits} kWh
-                          </td>
-                          <td className="py-1.5 px-2 text-right">
-                            <div className="inline-flex items-center justify-end gap-1">
-                              <span className="text-[11px] font-mono font-bold text-slate-500">
-                                ₹
+                            <div className="inline-flex flex-col items-end">
+                              <span className="text-[9px] font-bold uppercase text-slate-500 mb-0.5">
+                                Bill Date
                               </span>
                               <input
-                                type="number"
-                                min={0}
-                                inputMode="numeric"
-                                aria-label={`${rowDisplayTitle} Unit EB Bill Amount`}
+                                type="date"
+                                aria-label={`${rowDisplayTitle} BESCOM Bill Date`}
                                 disabled={isReadOnly}
-                                value={rowDraft.ebBillAmount}
+                                value={rowDraft.ebBillDate}
                                 onClick={(e) => e.stopPropagation()}
                                 onBlur={() => void flushAutoSave(rowUnit.unit_id)}
                                 onChange={(e) =>
                                   updateDraft(rowUnit, {
-                                    ebBillAmount: e.target.value,
+                                    ebBillDate: e.target.value,
                                   })
                                 }
-                                className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-extrabold tabular-nums text-[#0f172a] focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                                className="w-[132px] rounded-md border border-slate-200 bg-white px-1.5 py-1 text-[11px] font-mono text-slate-800 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
                               />
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 border-r border-slate-200 text-right">
+                            <div className="inline-flex flex-col items-end">
+                              <span className="text-[9px] font-bold uppercase text-slate-500 mb-0.5">
+                                Due Date
+                              </span>
+                              <input
+                                type="date"
+                                aria-label={`${rowDisplayTitle} BESCOM Due Date`}
+                                disabled={isReadOnly}
+                                value={rowDraft.ebDueDate}
+                                onClick={(e) => e.stopPropagation()}
+                                onBlur={() => void flushAutoSave(rowUnit.unit_id)}
+                                onChange={(e) =>
+                                  updateDraft(rowUnit, {
+                                    ebDueDate: e.target.value,
+                                  })
+                                }
+                                className="w-[132px] rounded-md border border-slate-300 bg-white px-1.5 py-1 text-[11px] font-mono font-bold text-slate-900 focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                              />
+                            </div>
+                          </td>
+                          <td
+                            className="py-1.5 px-2 border-r border-slate-200 text-right"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {!rowTenant ? (
+                              <select
+                                aria-label={`${rowDisplayTitle} Vacant EB Status`}
+                                disabled={isReadOnly}
+                                value={rowDraft.ebStatus}
+                                onBlur={() => void flushAutoSave(rowUnit.unit_id)}
+                                onChange={(e) => {
+                                  const nextStatus = e.target.value as EbCollectionMode;
+                                  updateDraft(rowUnit, {
+                                    ebStatus: nextStatus,
+                                    ebPaidDate:
+                                      nextStatus === 'Paid'
+                                        ? rowDraft.ebPaidDate ||
+                                          new Date().toISOString().slice(0, 10)
+                                        : '',
+                                  });
+                                }}
+                                className={`rounded-md border px-2 py-1 text-[11px] font-bold cursor-pointer ${
+                                  rowDraft.ebStatus === 'Paid'
+                                    ? 'border-emerald-300 bg-emerald-50 text-[#3E8E41]'
+                                    : 'border-amber-300 bg-amber-50 text-amber-800'
+                                }`}
+                              >
+                                <option value="Unpaid">Unpaid</option>
+                                <option value="Paid">Paid</option>
+                              </select>
+                            ) : (
+                              <span className="text-[10px] font-semibold text-slate-500">
+                                Tenant Bill
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <div className="inline-flex flex-col items-end">
+                              <span className="text-[9px] font-bold uppercase text-slate-500 mb-0.5">
+                                EB Bill (₹)
+                              </span>
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <span className="text-[11px] font-mono font-bold text-slate-500">
+                                  ₹
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  inputMode="numeric"
+                                  aria-label={`${rowDisplayTitle} Unit EB Bill Amount`}
+                                  disabled={isReadOnly}
+                                  value={rowDraft.ebBillAmount}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onBlur={() => void flushAutoSave(rowUnit.unit_id)}
+                                  onChange={(e) =>
+                                    updateDraft(rowUnit, {
+                                      ebBillAmount: e.target.value,
+                                    })
+                                  }
+                                  className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-extrabold tabular-nums text-[#0f172a] focus:border-[#489E44] focus:outline-none disabled:bg-slate-100"
+                                />
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -3127,50 +3231,34 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                     <div className="grid grid-cols-2 gap-2">
                       <div>
                         <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                          EB Prev Reading
+                          Bill Date
                         </label>
                         <input
-                          type="number"
-                          min={0}
-                          inputMode="numeric"
+                          type="date"
                           disabled={isReadOnly}
-                          value={draft.ebPrevReading}
+                          value={draft.ebBillDate}
                           onBlur={() => void flushAutoSave(unit.unit_id)}
                           onChange={(e) =>
-                            updateDraft(unit, { ebPrevReading: e.target.value })
+                            updateDraft(unit, { ebBillDate: e.target.value })
                           }
-                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-sm font-mono tabular-nums text-gray-700 min-h-[40px] disabled:bg-gray-100"
+                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-xs font-mono text-gray-800 min-h-[40px] disabled:bg-gray-100"
                         />
                       </div>
                       <div>
                         <label className="block text-[10px] font-semibold text-gray-500 mb-0.5">
-                          EB Curr Reading
+                          Due Date
                         </label>
                         <input
-                          type="number"
-                          min={0}
-                          inputMode="numeric"
+                          type="date"
                           disabled={isReadOnly}
-                          value={draft.ebCurrReading}
+                          value={draft.ebDueDate}
                           onBlur={() => void flushAutoSave(unit.unit_id)}
                           onChange={(e) =>
-                            updateDraft(unit, { ebCurrReading: e.target.value })
+                            updateDraft(unit, { ebDueDate: e.target.value })
                           }
-                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-sm font-mono tabular-nums font-bold text-[#0f172a] min-h-[40px] disabled:bg-gray-100 disabled:text-gray-600"
+                          className="w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-xs font-mono font-bold text-[#0f172a] min-h-[40px] disabled:bg-gray-100 disabled:text-gray-600"
                         />
                       </div>
-                    </div>
-
-                    <div className="flex items-center justify-between rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-mono">
-                      <span className="text-amber-900 font-semibold">EB Net Units</span>
-                      <span className="font-bold text-[#0f172a] tabular-nums">
-                        {Math.max(
-                          0,
-                          (Number(draft.ebCurrReading) || 0) -
-                            (Number(draft.ebPrevReading) || 0)
-                        )}{' '}
-                        kWh
-                      </span>
                     </div>
 
                     <div>
@@ -3178,22 +3266,51 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         <label className="block text-[11px] font-semibold text-gray-600">
                           Unit EB Bill Amount (INR)
                         </label>
-                        {(draft.ebScreenshotUrl || existing?.eb_screenshot_url) && (
-                          <a
-                            href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
-                          >
-                            <img
-                              src={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
-                              alt="EB Bill"
-                              className="w-5 h-5 rounded object-cover border border-emerald-300 bg-white shrink-0"
-                            />
-                            <span>View Photo</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {!activeTenant && (
+                            <select
+                              aria-label="Vacant EB Status"
+                              disabled={isReadOnly}
+                              value={draft.ebStatus}
+                              onBlur={() => void flushAutoSave(unit.unit_id)}
+                              onChange={(e) => {
+                                const nextStatus = e.target.value as EbCollectionMode;
+                                updateDraft(unit, {
+                                  ebStatus: nextStatus,
+                                  ebPaidDate:
+                                    nextStatus === 'Paid'
+                                      ? draft.ebPaidDate ||
+                                        new Date().toISOString().slice(0, 10)
+                                      : '',
+                                });
+                              }}
+                              className={`rounded-lg border px-2 py-0.5 text-[10px] font-bold ${
+                                draft.ebStatus === 'Paid'
+                                  ? 'border-emerald-300 bg-emerald-50 text-[#3E8E41]'
+                                  : 'border-amber-300 bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              <option value="Unpaid">Unpaid</option>
+                              <option value="Paid">Paid</option>
+                            </select>
+                          )}
+                          {(draft.ebScreenshotUrl || existing?.eb_screenshot_url) && (
+                            <a
+                              href={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 pl-1 pr-2 py-0.5 text-[10px] font-bold text-[#3E8E41] hover:bg-emerald-100"
+                            >
+                              <img
+                                src={draft.ebScreenshotUrl || existing?.eb_screenshot_url}
+                                alt="EB Bill"
+                                className="w-5 h-5 rounded object-cover border border-emerald-300 bg-white shrink-0"
+                              />
+                              <span>View Photo</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          )}
+                        </div>
                       </div>
                       <input
                         type="number"
@@ -4135,7 +4252,7 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                         {/* Unit / Meter Selector + Inline Numeric Inputs */}
                         {item.status !== 'processing' && item.status !== 'error' && (
                           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1 items-end">
-                            <div className="sm:col-span-6">
+                            <div className={isEbMode ? 'sm:col-span-4' : 'sm:col-span-6'}>
                               <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
                                 Matched Tenant / Unit &amp; Meter
                               </label>
@@ -4197,24 +4314,6 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                               <>
                                 <div className="sm:col-span-2">
                                   <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                                    Present (kWh)
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    inputMode="numeric"
-                                    placeholder="kWh"
-                                    value={item.ebPresentReadingInput}
-                                    onChange={(e) =>
-                                      updateBulkItemField(item.localId, {
-                                        ebPresentReadingInput: e.target.value,
-                                      })
-                                    }
-                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-right font-mono text-xs font-bold text-[#0f172a] min-h-[34px]"
-                                  />
-                                </div>
-                                <div className="sm:col-span-2">
-                                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
                                     EB Bill (₹)
                                   </label>
                                   <input
@@ -4229,6 +4328,36 @@ export const UtilityMeterCapture: React.FC<UtilityMeterCaptureProps> = ({
                                       })
                                     }
                                     className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-right font-mono text-xs font-bold text-[#0f172a] min-h-[34px]"
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                    Bill Date
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={item.ebBillDateInput}
+                                    onChange={(e) =>
+                                      updateBulkItemField(item.localId, {
+                                        ebBillDateInput: e.target.value,
+                                      })
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-1.5 py-1.5 font-mono text-[11px] text-[#0f172a] min-h-[34px]"
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                    Due Date
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={item.ebDueDateInput}
+                                    onChange={(e) =>
+                                      updateBulkItemField(item.localId, {
+                                        ebDueDateInput: e.target.value,
+                                      })
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-1.5 py-1.5 font-mono text-[11px] font-bold text-[#0f172a] min-h-[34px]"
                                   />
                                 </div>
                               </>

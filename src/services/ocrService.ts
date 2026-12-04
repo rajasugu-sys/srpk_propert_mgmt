@@ -2,6 +2,8 @@ import { GoogleGenAI, Type } from '@google/genai';
 
 export interface EbOcrResult {
   bill_amount: number;
+  bill_date?: string;
+  due_date?: string;
   rr_number?: string;
   provider?: string;
   billing_period?: string;
@@ -107,8 +109,8 @@ export async function extractBillOrMeterWithGemini(
 
   const promptText =
     mode === 'common_eb'
-      ? 'Extract the total payable electricity bill amount (in INR) from this Indian common-area BESCOM / TNEB electricity bill screenshot or receipt, along with RR / Consumer Number, utility provider, and billing period.'
-      : 'Extract the total payable electricity bill amount (in INR) from this Indian BESCOM / TNEB electricity bill screenshot or photo, along with RR / Account ID / Consumer Number, utility provider, and billing month.';
+      ? 'Extract the total payable electricity bill amount (in INR), Bill Date (YYYY-MM-DD), Due Date (YYYY-MM-DD), RR / Consumer Number, utility provider, and billing period from this Indian common-area BESCOM / TNEB electricity bill screenshot or receipt. Return dates strictly in YYYY-MM-DD format if visible.'
+      : 'Extract the total payable electricity bill amount (in INR), Bill Date (YYYY-MM-DD), Due Date (YYYY-MM-DD), RR / Account ID / Consumer Number, utility provider, and billing month from this Indian BESCOM / TNEB electricity bill screenshot or photo. Return dates strictly in YYYY-MM-DD format if visible.';
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
@@ -132,6 +134,14 @@ export async function extractBillOrMeterWithGemini(
             type: Type.NUMBER,
             description: 'Total net payable electricity bill amount in INR.',
           },
+          bill_date: {
+            type: Type.STRING,
+            description: 'Electricity bill date in YYYY-MM-DD format if visible, else empty string.',
+          },
+          due_date: {
+            type: Type.STRING,
+            description: 'Electricity bill payment due date in YYYY-MM-DD format if visible, else empty string.',
+          },
           rr_number: {
             type: Type.STRING,
             description: 'Extracted BESCOM RR Number or TNEB Consumer Number if visible.',
@@ -150,7 +160,7 @@ export async function extractBillOrMeterWithGemini(
           },
           notes: {
             type: Type.STRING,
-            description: 'Short summary of extracted bill amount.',
+            description: 'Short summary of extracted bill amount and dates.',
           },
         },
         required: ['bill_amount', 'confidence', 'notes'],
@@ -158,7 +168,12 @@ export async function extractBillOrMeterWithGemini(
     },
   });
 
-  return JSON.parse((response.text || '{}').trim()) as EbOcrResult;
+  const parsed = JSON.parse((response.text || '{}').trim()) as EbOcrResult;
+  return {
+    ...parsed,
+    bill_date: normalizeIsoDateString(parsed.bill_date) || '',
+    due_date: normalizeIsoDateString(parsed.due_date) || '',
+  };
 }
 
 export interface BulkMeterUnitCandidate {
@@ -183,10 +198,39 @@ export interface BulkMeterVisionResult {
   detected_account_id: string;
   handwritten_floor_hint: string;
   water_odometer_reading: number | null;
-  eb_present_reading: number | null;
   eb_bill_amount: number | null;
+  eb_bill_date: string | null;
+  eb_due_date: string | null;
   low_confidence: boolean;
   confidence_reason: string;
+}
+
+function normalizeIsoDateString(raw: unknown): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const ddmmyyyy = /^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$/.exec(s);
+  if (ddmmyyyy) {
+    const dd = ddmmyyyy[1].padStart(2, '0');
+    const mm = ddmmyyyy[2].padStart(2, '0');
+    const yyyy = ddmmyyyy[3];
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  const ddmmyy = /^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2})$/.exec(s);
+  if (ddmmyy) {
+    const dd = ddmmyy[1].padStart(2, '0');
+    const mm = ddmmyy[2].padStart(2, '0');
+    const yyyy = `20${ddmmyy[3]}`;
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const yyyy = parsed.getFullYear();
+    const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+    const dd = String(parsed.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return null;
 }
 
 function normalizeIdentifier(raw: string | undefined | null): string {
@@ -337,8 +381,9 @@ function applyDeterministicUnitMatching(
   const waterReading = lowConfidence
     ? null
     : toNullableFiniteNumber(parsed.water_odometer_reading);
-  const ebReading = toNullableFiniteNumber(parsed.eb_present_reading);
   const ebBillAmount = toNullableFiniteNumber(parsed.eb_bill_amount);
+  const ebBillDate = normalizeIsoDateString(parsed.eb_bill_date);
+  const ebDueDate = normalizeIsoDateString(parsed.eb_due_date);
 
   return {
     photo_kind: kind,
@@ -348,8 +393,9 @@ function applyDeterministicUnitMatching(
     detected_account_id: accountId,
     handwritten_floor_hint: floorHint,
     water_odometer_reading: waterReading,
-    eb_present_reading: ebReading,
     eb_bill_amount: ebBillAmount,
+    eb_bill_date: ebBillDate,
+    eb_due_date: ebDueDate,
     low_confidence: lowConfidence,
     confidence_reason: String(parsed.confidence_reason || '').trim(),
   };
@@ -388,14 +434,15 @@ export async function analyzeBulkMeterPhotoWithGemini(
     '',
     'Rules for BESCOM / TNEB ELECTRICITY BILLS:',
     '- Read the printed RR No. and/or Account ID and match against eb_rr_number or eb_account_number.',
-    '- Extract Present Reading (kWh) as eb_present_reading if visible, and Net Payable / Bill Amount (INR) as eb_bill_amount.',
+    '- Extract Net Payable / Bill Amount (INR) as eb_bill_amount.',
+    '- Extract Bill Date as eb_bill_date (strict YYYY-MM-DD format) and Payment Due Date as eb_due_date (strict YYYY-MM-DD format).',
     '- If any critical bill number is unreadable, set low_confidence: true.',
     '',
     'Return JSON only matching the schema.',
   ].join('\n');
 
   const response = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-4-hydrogen',
     contents: {
       parts: [
         {
@@ -443,15 +490,20 @@ export async function analyzeBulkMeterPhotoWithGemini(
             nullable: true,
             description: 'Clearly legible water meter odometer digits, or null if obscured by condensation/droplets.',
           },
-          eb_present_reading: {
-            type: Type.NUMBER,
-            nullable: true,
-            description: 'Present electricity reading (kWh) from BESCOM bill, or null if not shown.',
-          },
           eb_bill_amount: {
             type: Type.NUMBER,
             nullable: true,
             description: 'Net payable BESCOM electricity bill amount in INR, or null if not clearly visible.',
+          },
+          eb_bill_date: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'BESCOM Bill Date in YYYY-MM-DD format, or null if not clearly shown.',
+          },
+          eb_due_date: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'BESCOM Payment Due Date in YYYY-MM-DD format, or null if not clearly shown.',
           },
           low_confidence: {
             type: Type.BOOLEAN,

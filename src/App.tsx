@@ -1939,10 +1939,12 @@ function AppContent() {
             houseMaintenanceBills={dataset.houseMaintenanceBills}
             utilityReadings={dataset.utilityReadings}
             invoices={dataset.invoices}
+            expenses={dataset.expenses || []}
             billingMonth={billingMonth}
             selectedPropertyId={selectedPropertyId}
             ownerWhatsappPhone={dataset.settings.owner_whatsapp_phone}
             onChangeSelectedPropertyId={setSelectedPropertyId}
+            onChangeBillingMonth={setBillingMonth}
             onOpenProperties={() => setActiveView('properties')}
             onOpenUnits={() => setActiveView('units')}
             onOpenTenants={() => setActiveView('tenants')}

@@ -4,7 +4,6 @@ import {
   Bell,
   Building2,
   Calendar,
-  Droplets,
   FileDown,
   FileText,
   Gauge,
@@ -15,18 +14,16 @@ import {
   Plus,
   Receipt,
   RefreshCw,
-  Search,
   Settings,
-  User,
   Users,
   Wallet,
   Wrench,
   X,
-  Zap,
 } from 'lucide-react';
 import { useLayoutMode, ViewModeSwitch } from '../context/LayoutModeContext';
 import {
   AuthSession,
+  ExpenseRecord,
   HouseMaintenanceBill,
   InvoiceRecord,
   PropertyHouse,
@@ -35,18 +32,18 @@ import {
   UtilityReading,
 } from '../types/estate';
 import {
+  buildWhatsAppInvoiceShareUrl,
   calculateLeaseEndDate,
   formatBillingMonthLabel,
-  formatCompactINR,
   formatINR,
   formatInvoiceExportFileName,
   formatTenureReminderWhatsApp,
   formatUnitEbDisplay,
-  getFloorSortRank,
+  getInvoiceBreakdown,
+  getRecentBillingMonthOptions,
   getTenureRemainingInfo,
-  getUnitDisplayName,
-  getUnitOriginalName,
   normalizeWhatsAppDigits,
+  TenureRemainingInfo,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
 import { safeUiText } from '../utils/errorFormat';
@@ -59,10 +56,12 @@ interface MasterDashboardProps {
   houseMaintenanceBills: HouseMaintenanceBill[];
   utilityReadings: UtilityReading[];
   invoices: InvoiceRecord[];
+  expenses?: ExpenseRecord[];
   billingMonth: string;
   selectedPropertyId: string;
   ownerWhatsappPhone: string;
   onChangeSelectedPropertyId: (propertyId: string) => void;
+  onChangeBillingMonth?: (month: string) => void;
   onOpenProperties: () => void;
   onOpenUnits: () => void;
   onOpenTenants: () => void;
@@ -83,10 +82,11 @@ interface MasterDashboardProps {
   senderSignature?: string;
 }
 
-type TenantFilterMode = 'active' | 'expiring' | 'vacated' | 'all';
+type WatchlistTab = 'past_due' | 'tenure';
+type MobileBottomTab = 'actions' | 'houses' | 'watchlist';
 
 const AVATAR_PALETTES = [
-  'bg-emerald-100 text-[#3E8E41]',
+  'bg-emerald-100 text-[#15803D]',
   'bg-amber-100 text-amber-800',
   'bg-teal-100 text-teal-800',
   'bg-sky-100 text-sky-800',
@@ -108,18 +108,56 @@ function getAvatarTone(name: string): string {
   return AVATAR_PALETTES[Math.abs(hash) % AVATAR_PALETTES.length];
 }
 
+function parseIsoDateLocal(dateStr: string): Date | null {
+  const parts = String(dateStr || '').trim().split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+function formatShortMonthDay(dateStr: string, includeYear: boolean): string {
+  const d = parseIsoDateLocal(dateStr);
+  if (!d) return dateStr;
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {}),
+  });
+}
+
+function getShortMonthWord(yyyyMm: string): string {
+  const [y, m] = String(yyyyMm || '').split('-').map(Number);
+  if (!y || !m) return yyyyMm;
+  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short' });
+}
+
+function getOverdueDaysForInvoice(inv: InvoiceRecord, today: Date): number {
+  const dueStr = inv.due_date || `${inv.billing_month}-05`;
+  const due = parseIsoDateLocal(dueStr);
+  if (!due) return 0;
+  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.floor((startToday.getTime() - due.getTime()) / 86400000);
+}
+
+interface TenantTenureItem {
+  tenant: TenantRecord;
+  property?: PropertyHouse;
+  unit?: Unit;
+  endDate: string;
+  tenureInfo: TenureRemainingInfo;
+}
+
 export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   session,
   properties,
   units,
   tenants,
-  houseMaintenanceBills,
-  utilityReadings,
   invoices,
+  expenses = [],
   billingMonth,
   selectedPropertyId,
   ownerWhatsappPhone,
   onChangeSelectedPropertyId,
+  onChangeBillingMonth,
   onOpenProperties,
   onOpenUnits,
   onOpenTenants,
@@ -130,32 +168,57 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   onOpenExpenses,
   onOpenAnnouncements,
   onOpenSettings,
-  onOpenProfile,
   onRefreshData,
   isRefreshing = false,
-  onQuickLock,
   onOpenOnboardUnit,
   onOpenMoveOutUnit,
   isReadOnly = false,
   senderSignature = 'SRKP Rental Management',
 }) => {
   const { isDesktopLayout } = useLayoutMode();
-  const [tenantFilter, setTenantFilter] = useState<TenantFilterMode>('active');
-  const [desktopUnitFilter, setDesktopUnitFilter] = useState<
-    'ALL' | 'OCCUPIED' | 'VACANT' | 'EXPIRING'
-  >('ALL');
-  const [desktopSearch, setDesktopSearch] = useState('');
+  const [watchlistTab, setWatchlistTab] = useState<WatchlistTab>('past_due');
+  const [mobileBottomTab, setMobileBottomTab] = useState<MobileBottomTab>('actions');
   const [showAlertsModal, setShowAlertsModal] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
 
+  const today = useMemo(() => new Date(), []);
+
   const todayFormatted = useMemo(() => {
-    return new Date().toLocaleDateString('en-US', {
+    return today.toLocaleDateString('en-US', {
       weekday: 'long',
       month: 'short',
       day: 'numeric',
     });
-  }, []);
+  }, [today]);
+
+  const monthSelectOptions = useMemo(() => {
+    const extra: string[] = [billingMonth];
+    invoices.forEach((inv) => {
+      if (inv.billing_month) extra.push(inv.billing_month);
+    });
+    expenses.forEach((exp) => {
+      if (exp.month) extra.push(exp.month);
+    });
+    return getRecentBillingMonthOptions(extra, 6);
+  }, [invoices, expenses, billingMonth]);
+
+  const monthLabel = useMemo(
+    () => formatBillingMonthLabel(billingMonth),
+    [billingMonth]
+  );
+  const shortMonthWord = useMemo(
+    () => getShortMonthWord(billingMonth),
+    [billingMonth]
+  );
+
+  const visibleProperties = useMemo(
+    () =>
+      selectedPropertyId === 'ALL'
+        ? properties
+        : properties.filter((p) => p.property_id === selectedPropertyId),
+    [properties, selectedPropertyId]
+  );
 
   const scopedUnits = useMemo(
     () =>
@@ -178,78 +241,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     [scopedTenants]
   );
 
-  const vacatedTenants = useMemo(
-    () => scopedTenants.filter((t) => !t.is_active),
-    [scopedTenants]
+  const vacantUnits = useMemo(
+    () => scopedUnits.filter((u) => u.status === 'VACANT'),
+    [scopedUnits]
   );
-
-  const expiringTenants = useMemo(() => {
-    return activeTenants
-      .filter((t) => {
-        const endDate =
-          t.lease_end_date ||
-          calculateLeaseEndDate(t.move_in_date, t.tenure_months || 11);
-        return getTenureRemainingInfo(endDate).isExpiringSoon;
-      })
-      .map((tenant) => {
-        const property = properties.find((p) => p.property_id === tenant.property_id);
-        const unit = units.find((u) => u.unit_id === tenant.unit_id);
-        const endDate =
-          tenant.lease_end_date ||
-          calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 11);
-        const tenureInfo = getTenureRemainingInfo(endDate);
-        return { tenant, property, unit, tenureInfo };
-      })
-      .sort((a, b) => a.tenureInfo.daysRemaining - b.tenureInfo.daysRemaining);
-  }, [activeTenants, properties, units]);
-
-  const monthStats = useMemo(() => {
-    const monthInvoices = invoices.filter((inv) => {
-      if (inv.billing_month !== billingMonth) return false;
-      if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
-        return false;
-      }
-      return true;
-    });
-    const payableToOwner = monthInvoices.reduce(
-      (s, inv) => s + inv.total_payable_to_owner,
-      0
-    );
-    const collectedAmount = monthInvoices.reduce(
-      (s, inv) => s + (inv.amount_paid || 0),
-      0
-    );
-    const pendingInvoices = invoices.filter((inv) => {
-      if (inv.billing_month !== billingMonth) return false;
-      if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
-        return false;
-      }
-      return (
-        inv.payment_status === 'Unpaid' || inv.payment_status === 'Partially Paid'
-      );
-    });
-    const pendingInvoicesCount = pendingInvoices.length;
-    const pendingDuesAmount = pendingInvoices.reduce(
-      (s, inv) => s + Math.max(0, inv.balance_due ?? inv.total_payable_to_owner - (inv.amount_paid || 0)),
-      0
-    );
-
-    // Fallback projected monthly rent when no invoices generated yet for the month
-    const projectedMonthlyRent = activeTenants.reduce(
-      (s, t) => s + (t.lease_type === 'Rental' ? t.monthly_rent : 0) + t.monthly_maintenance_charge,
-      0
-    );
-
-    const kpiIncome = monthInvoices.length > 0 ? payableToOwner : projectedMonthlyRent;
-
-    return {
-      kpiIncome,
-      collectedAmount,
-      pendingInvoicesCount,
-      pendingDuesAmount,
-      monthInvoicesCount: monthInvoices.length,
-    };
-  }, [invoices, billingMonth, selectedPropertyId, activeTenants]);
 
   const occupancyStats = useMemo(() => {
     const total = scopedUnits.length;
@@ -259,68 +254,240 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     return { total, occupied, vacant, pct };
   }, [scopedUnits]);
 
-  const desktopPropertyCards = useMemo(() => {
-    const q = desktopSearch.trim().toLowerCase();
-    const expiringIds = new Set(expiringTenants.map((item) => item.tenant.id));
-
-    return [...scopedUnits]
-      .sort((a, b) => {
-        if (a.property_id !== b.property_id) {
-          return a.property_id.localeCompare(b.property_id);
-        }
-        const rankDiff = getFloorSortRank(a.floor) - getFloorSortRank(b.floor);
-        if (rankDiff !== 0) return rankDiff;
-        return a.unit_name.localeCompare(b.unit_name);
-      })
-      .map((unit) => {
-        const property = properties.find((p) => p.property_id === unit.property_id);
-        const tenant = unit.current_tenant_id
-          ? tenants.find((t) => t.id === unit.current_tenant_id && t.is_active) ||
-            null
-          : null;
-        const isExpiring = tenant ? expiringIds.has(tenant.id) : false;
-        return { unit, property, tenant, isExpiring };
-      })
-      .filter(({ unit, property, tenant, isExpiring }) => {
-        if (desktopUnitFilter === 'OCCUPIED' && unit.status !== 'OCCUPIED') return false;
-        if (desktopUnitFilter === 'VACANT' && unit.status !== 'VACANT') return false;
-        if (desktopUnitFilter === 'EXPIRING' && !isExpiring) return false;
-        if (!q) return true;
-        return (
-          unit.unit_name.toLowerCase().includes(q) ||
-          getUnitOriginalName(unit).toLowerCase().includes(q) ||
-          getUnitDisplayName(unit, tenants).toLowerCase().includes(q) ||
-          unit.floor.toLowerCase().includes(q) ||
-          unit.eb_rr_number.toLowerCase().includes(q) ||
-          (unit.eb_account_number || '').toLowerCase().includes(q) ||
-          unit.water_rr_number.toLowerCase().includes(q) ||
-          (unit.water_rr_number2 || '').toLowerCase().includes(q) ||
-          (property?.property_name || '').toLowerCase().includes(q) ||
-          (tenant?.full_name || '').toLowerCase().includes(q)
-        );
-      });
-  }, [scopedUnits, properties, tenants, expiringTenants, desktopUnitFilter, desktopSearch]);
-
-  const displayedTenants = useMemo(() => {
-    const base =
-      tenantFilter === 'active'
-        ? activeTenants
-        : tenantFilter === 'vacated'
-          ? vacatedTenants
-          : tenantFilter === 'expiring'
-            ? expiringTenants.map((item) => item.tenant)
-            : scopedTenants;
-
-    return [...base].sort((a, b) => {
-      if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
-      return a.full_name.localeCompare(b.full_name);
+  // Tenure classification across active scoped tenants
+  const tenureStats = useMemo(() => {
+    const allItems: TenantTenureItem[] = activeTenants.map((tenant) => {
+      const property = properties.find((p) => p.property_id === tenant.property_id);
+      const unit = units.find((u) => u.unit_id === tenant.unit_id);
+      const endDate =
+        tenant.lease_end_date ||
+        calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 11);
+      const tenureInfo = getTenureRemainingInfo(endDate, today);
+      return { tenant, property, unit, endDate, tenureInfo };
     });
-  }, [tenantFilter, activeTenants, vacatedTenants, expiringTenants, scopedTenants]);
 
-  const vacantUnits = useMemo(
-    () => scopedUnits.filter((u) => u.status === 'VACANT'),
-    [scopedUnits]
-  );
+    const expired = allItems
+      .filter((item) => item.tenureInfo.isExpired)
+      .sort((a, b) => a.tenureInfo.daysRemaining - b.tenureInfo.daysRemaining);
+
+    const dueWithin60Days = allItems
+      .filter(
+        (item) => !item.tenureInfo.isExpired && item.tenureInfo.daysRemaining <= 60
+      )
+      .sort((a, b) => a.tenureInfo.daysRemaining - b.tenureInfo.daysRemaining);
+
+    const urgentWatchlist = [...expired, ...dueWithin60Days];
+
+    // Modal also surfaces any lease within 4 months so no advance alert is hidden
+    const alertsModalList = allItems
+      .filter((item) => item.tenureInfo.isExpired || item.tenureInfo.isExpiringSoon)
+      .sort((a, b) => a.tenureInfo.daysRemaining - b.tenureInfo.daysRemaining);
+
+    return {
+      expired,
+      dueWithin60Days,
+      urgentWatchlist,
+      alertsModalList,
+      totalExpiringCount: urgentWatchlist.length,
+    };
+  }, [activeTenants, properties, units, today]);
+
+  // Financial, Collection Progress, Aging & Expenses scoped to billingMonth + selectedPropertyId
+  const financialStats = useMemo(() => {
+    const monthInvoices = invoices.filter((inv) => {
+      if (inv.billing_month !== billingMonth) return false;
+      if (selectedPropertyId !== 'ALL' && inv.property_id !== selectedPropertyId) {
+        return false;
+      }
+      return true;
+    });
+
+    let totalBilled = 0;
+    let totalCollected = 0;
+    let totalPending = 0;
+    let openCycleAmount = 0;
+    let overdueGt30Amount = 0;
+
+    const unpaidList: Array<{
+      invoice: InvoiceRecord;
+      pendingBalance: number;
+      overdueDays: number;
+    }> = [];
+    const unpaidHouseIds = new Set<string>();
+
+    monthInvoices.forEach((inv) => {
+      const b = getInvoiceBreakdown(inv);
+      const effectivePaid = Math.min(b.totalAmount, b.paidAmount);
+      const pending = Math.max(0, b.totalAmount - effectivePaid);
+      totalBilled += b.totalAmount;
+      totalCollected += effectivePaid;
+      totalPending += pending;
+
+      if (pending > 0) {
+        unpaidHouseIds.add(inv.property_id);
+        const overdueDays = getOverdueDaysForInvoice(inv, today);
+        if (overdueDays > 30) {
+          overdueGt30Amount += pending;
+        } else {
+          openCycleAmount += pending;
+        }
+        unpaidList.push({
+          invoice: inv,
+          pendingBalance: pending,
+          overdueDays,
+        });
+      }
+    });
+
+    unpaidList.sort((a, b) => {
+      if (b.overdueDays !== a.overdueDays) return b.overdueDays - a.overdueDays;
+      return b.pendingBalance - a.pendingBalance;
+    });
+
+    const projectedMonthlyRent = activeTenants.reduce(
+      (sum, t) =>
+        sum + (t.lease_type === 'Rental' ? t.monthly_rent : 0) + t.monthly_maintenance_charge,
+      0
+    );
+
+    const kpiRevenue = monthInvoices.length > 0 ? totalBilled : projectedMonthlyRent;
+    const collectedPct =
+      totalBilled > 0 ? Math.round((totalCollected / totalBilled) * 100) : 0;
+
+    const monthExpenses = expenses.filter((exp) => {
+      if (exp.month !== billingMonth) return false;
+      if (selectedPropertyId !== 'ALL' && exp.house_id !== selectedPropertyId) {
+        return false;
+      }
+      return true;
+    });
+
+    const totalExpense = monthExpenses.reduce(
+      (sum, exp) => sum + (exp.amount || 0),
+      0
+    );
+    const netBalance = totalBilled - totalExpense;
+
+    const collectedBarPct =
+      totalBilled > 0 ? Math.min(100, (totalCollected / totalBilled) * 100) : 0;
+    const openCycleBarPct =
+      totalBilled > 0 ? Math.min(100 - collectedBarPct, (openCycleAmount / totalBilled) * 100) : 0;
+    const overdueBarPct =
+      totalBilled > 0
+        ? Math.max(0, 100 - collectedBarPct - openCycleBarPct)
+        : 0;
+
+    return {
+      monthInvoicesCount: monthInvoices.length,
+      kpiRevenue,
+      totalBilled,
+      totalCollected,
+      collectedPct,
+      totalPending,
+      openCycleAmount,
+      overdueGt30Amount,
+      unpaidCount: unpaidList.length,
+      unpaidHouseCount: unpaidHouseIds.size,
+      unpaidList,
+      totalExpense,
+      expenseCount: monthExpenses.length,
+      netBalance,
+      collectedBarPct,
+      openCycleBarPct,
+      overdueBarPct,
+    };
+  }, [invoices, expenses, billingMonth, selectedPropertyId, activeTenants, today]);
+
+  // Per-house summary for P&L strip and Property-Wise Portfolio Health table
+  const houseHealthRows = useMemo(() => {
+    return visibleProperties.map((property) => {
+      const propUnits = units.filter((u) => u.property_id === property.property_id);
+      const occupiedCount = propUnits.filter((u) => u.status === 'OCCUPIED').length;
+      const totalUnitsCount = propUnits.length;
+      const occupancyPct =
+        totalUnitsCount > 0 ? Math.round((occupiedCount / totalUnitsCount) * 100) : 0;
+
+      const propInvoices = invoices.filter(
+        (inv) =>
+          inv.billing_month === billingMonth &&
+          inv.property_id === property.property_id
+      );
+
+      let billed = 0;
+      let pastDue = 0;
+      let unpaidCount = 0;
+
+      propInvoices.forEach((inv) => {
+        const b = getInvoiceBreakdown(inv);
+        billed += b.totalAmount;
+        if (b.pendingBalance > 0) {
+          pastDue += b.pendingBalance;
+          unpaidCount += 1;
+        }
+      });
+
+      const houseExpense = expenses
+        .filter(
+          (exp) =>
+            exp.month === billingMonth && exp.house_id === property.property_id
+        )
+        .reduce((sum, exp) => sum + (exp.amount || 0), 0);
+
+      const houseExpiredCount = tenureStats.expired.filter(
+        (t) => t.tenant.property_id === property.property_id
+      ).length;
+      const houseExpiringCount = tenureStats.dueWithin60Days.filter(
+        (t) => t.tenant.property_id === property.property_id
+      ).length;
+
+      const subtitleParts: string[] = [];
+      if (unpaidCount > 0) subtitleParts.push(`${unpaidCount} unpaid`);
+      if (houseExpiredCount > 0) {
+        subtitleParts.push(
+          `${houseExpiredCount} expired lease${houseExpiredCount > 1 ? 's' : ''}`
+        );
+      } else if (houseExpiringCount > 0) {
+        subtitleParts.push(`${houseExpiringCount} expiring soon`);
+      }
+
+      return {
+        property,
+        occupiedCount,
+        totalUnitsCount,
+        occupancyPct,
+        billed,
+        pastDue,
+        unpaidCount,
+        houseExpense,
+        houseNet: billed - houseExpense,
+        subtitle:
+          subtitleParts.length > 0
+            ? subtitleParts.join(' · ')
+            : `${occupiedCount}/${totalUnitsCount} occupied · All settled`,
+      };
+    });
+  }, [visibleProperties, units, invoices, expenses, billingMonth, tenureStats]);
+
+  // Action queue item count matching rendered tasks
+  const actionQueueCount = useMemo(() => {
+    let count = 0;
+    if (financialStats.unpaidCount > 0) count += 1;
+    count += tenureStats.expired.length;
+    if (tenureStats.dueWithin60Days.length > 0) count += 1;
+    if (vacantUnits.length > 0) count += 1;
+    return count;
+  }, [financialStats.unpaidCount, tenureStats.expired.length, tenureStats.dueWithin60Days.length, vacantUnits.length]);
+
+  const vacantUnitsSummary = useMemo(() => {
+    if (vacantUnits.length === 0) return '';
+    const labels = vacantUnits.slice(0, 2).map((u) => {
+      const prop = properties.find((p) => p.property_id === u.property_id);
+      const shortProp = prop ? prop.property_name.split(/\s+/).slice(0, 2).join(' ') : '';
+      return `${shortProp} ${u.unit_name || u.floor}`.trim();
+    });
+    const extra = vacantUnits.length > 2 ? ` +${vacantUnits.length - 2} more` : '';
+    return `${labels.join(' & ')}${extra}`;
+  }, [vacantUnits, properties]);
 
   const selectedTenantDetail = useMemo(() => {
     if (!selectedTenantId) return null;
@@ -331,9 +498,9 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     const endDate =
       tenant.lease_end_date ||
       calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 11);
-    const tenureInfo = getTenureRemainingInfo(endDate);
+    const tenureInfo = getTenureRemainingInfo(endDate, today);
     return { tenant, property, unit, tenureInfo };
-  }, [selectedTenantId, tenants, properties, units]);
+  }, [selectedTenantId, tenants, properties, units, today]);
 
   const handleExportInvoicesPdf = () => {
     setPdfNotice(null);
@@ -353,9 +520,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
     if (matchingInvoices.length === 0) {
       setPdfNotice(
-        `No generated invoices found for ${formatBillingMonthLabel(
-          billingMonth
-        )}. Open Invoices to generate monthly bills first.`
+        `No generated invoices found for ${monthLabel}. Open Invoices to generate monthly bills first.`
       );
       return;
     }
@@ -371,15 +536,13 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       units,
       properties,
       isAllHouses: selectedPropertyId === 'ALL',
-      filterSummary: `Month: ${formatBillingMonthLabel(
-        billingMonth
-      )}  |  House: ${houseLabel}`,
+      filterSummary: `Month: ${monthLabel}  |  House: ${houseLabel}`,
       fileName: formatInvoiceExportFileName(billingMonth),
     });
   };
 
-  // Strictly 8 launcher items in a 4x2 grid (NO Requests / Tickets module)
-  const launcherGrid = [
+  // Mobile 2x4 Quick Navigation Grid
+  const mobileQuickNav = [
     {
       id: 'properties',
       label: 'Properties',
@@ -405,7 +568,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       id: 'invoices',
       label: 'Invoices',
       icon: FileText,
-      badge: monthStats.pendingInvoicesCount,
+      badge: financialStats.unpaidCount,
       onClick: onOpenInvoices,
     },
     {
@@ -417,7 +580,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     },
     {
       id: 'maintenance',
-      label: 'Maintenance',
+      label: 'Maint.',
       icon: Wrench,
       badge: 0,
       onClick: onOpenMaintenance,
@@ -438,49 +601,43 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     },
   ];
 
+  const firstNameGreeting = useMemo(() => {
+    const raw = (session.fullName || session.username || 'Owner').trim();
+    return raw.split(/\s+/)[0] || raw;
+  }, [session.fullName, session.username]);
+
   return (
     <div className="min-h-full">
       {isDesktopLayout ? (
-        <div className="space-y-6">
-          {/* Desktop Top Summary Bar */}
+        <div className="space-y-5">
+          {/* Desktop Page Header */}
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
                 Master Portfolio Overview
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                {todayFormatted} · Billing Cycle: {formatBillingMonthLabel(billingMonth)}
+                {todayFormatted} · Billing Cycle: {monthLabel}
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {expiringTenants.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAlertsModal(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                  <span>{expiringTenants.length} Expiring Tenure(s)</span>
-                </button>
-              )}
-
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 onClick={handleExportInvoicesPdf}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shadow-2xs"
               >
-                <FileDown className="w-3.5 h-3.5 text-[#3E8E41]" />
-                <span>Export {formatBillingMonthLabel(billingMonth)} PDF</span>
+                <FileDown className="w-3.5 h-3.5 text-[#15803D]" />
+                <span>Export {monthLabel} PDF</span>
               </button>
 
               {!isReadOnly && (
                 <button
                   type="button"
                   onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0F763E] px-4 py-2 text-xs font-bold text-white hover:bg-[#0B5D30] cursor-pointer whitespace-nowrap shadow-2xs"
                 >
-                  <Plus className="w-4 h-4" />
+                  <Plus className="w-3.5 h-3.5" />
                   <span>Onboard Tenant</span>
                 </button>
               )}
@@ -497,7 +654,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                     setPdfNotice(null);
                     onOpenInvoices();
                   }}
-                  className="rounded-lg bg-amber-200/80 px-2.5 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-200 cursor-pointer"
+                  className="rounded-lg bg-amber-200/80 px-2.5 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-200 cursor-pointer whitespace-nowrap"
                 >
                   Open Invoices
                 </button>
@@ -513,363 +670,755 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
             </div>
           )}
 
-          {/* 4-Column Top Summary Row */}
+          {/* Top 4 KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* 1. Occupancy Ratio */}
             <button
               type="button"
               onClick={onOpenUnits}
-              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
+              className="rounded-2xl border border-slate-200/90 bg-white p-4 text-left hover:border-emerald-300 transition-colors cursor-pointer shadow-2xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-500">
                   Occupancy Ratio
                 </span>
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#15803D]">
                   <Building2 className="w-4 h-4" />
                 </div>
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
+              <div className="mt-2.5 flex items-baseline gap-2">
                 <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
                   {occupancyStats.occupied}/{occupancyStats.total}
                 </span>
-                <span className="text-xs font-mono font-bold text-[#3E8E41]">
+                <span className="text-xs font-mono font-bold text-[#15803D]">
                   {occupancyStats.pct}%
                 </span>
               </div>
-              <div className="mt-1 text-[11px] text-slate-500">
-                {occupancyStats.vacant} vacant unit{occupancyStats.vacant === 1 ? '' : 's'} ready
+              <div className="mt-1.5 text-xs text-slate-500">
+                {occupancyStats.vacant} vacant unit
+                {occupancyStats.vacant === 1 ? '' : 's'} ready to let
               </div>
             </button>
 
+            {/* 2. Monthly Revenue */}
             <button
               type="button"
               onClick={onOpenInvoices}
-              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
+              className="rounded-2xl border border-slate-200/90 bg-white p-4 text-left hover:border-emerald-300 transition-colors cursor-pointer shadow-2xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-500">
-                  Monthly Revenue KPI
+                  Monthly Revenue
                 </span>
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-[#15803D]">
                   <Wallet className="w-4 h-4" />
                 </div>
               </div>
-              <div className="mt-2 text-2xl font-extrabold font-mono tabular-nums text-slate-900 truncate">
-                {formatINR(monthStats.kpiIncome)}
+              <div className="mt-2.5 flex items-baseline gap-2 min-w-0">
+                <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900 truncate">
+                  {formatINR(financialStats.kpiRevenue)}
+                </span>
+                <span className="text-xs font-medium text-slate-400 whitespace-nowrap shrink-0">
+                  {monthLabel}
+                </span>
               </div>
-              <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums truncate">
-                {monthStats.monthInvoicesCount > 0
-                  ? `Collected: ${formatINR(monthStats.collectedAmount)}`
+              <div className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums truncate">
+                {financialStats.monthInvoicesCount > 0
+                  ? `Collected: ${formatINR(financialStats.totalCollected)} (${financialStats.collectedPct}%)`
                   : 'Projected recurring rent'}
               </div>
             </button>
 
+            {/* 3. Past Due */}
             <button
               type="button"
               onClick={onOpenInvoices}
-              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-amber-300 transition-colors cursor-pointer"
+              className="rounded-2xl border border-slate-200/90 bg-white p-4 text-left hover:border-rose-300 transition-colors cursor-pointer shadow-2xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-500">
-                  Pending Dues
+                  Past Due
                 </span>
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-50 text-rose-600">
                   <FileText className="w-4 h-4" />
                 </div>
               </div>
-              <div className="mt-2 text-2xl font-extrabold font-mono tabular-nums text-amber-700 truncate">
-                {formatINR(monthStats.pendingDuesAmount)}
+              <div className="mt-2.5 flex items-center gap-2 min-w-0">
+                <span
+                  className={`text-2xl font-extrabold font-mono tabular-nums truncate ${
+                    financialStats.totalPending > 0
+                      ? 'text-[#DC2626]'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {formatINR(financialStats.totalPending)}
+                </span>
+                <span className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 whitespace-nowrap shrink-0">
+                  {financialStats.unpaidCount} unpaid
+                </span>
               </div>
-              <div className="mt-1 text-[11px] text-slate-500">
-                {monthStats.pendingInvoicesCount} open invoice
-                {monthStats.pendingInvoicesCount === 1 ? '' : 's'} ({formatBillingMonthLabel(billingMonth)})
+              <div className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums truncate">
+                {formatINR(financialStats.overdueGt30Amount)} overdue &gt;30 days
               </div>
             </button>
 
+            {/* 4. Tenure Expiring */}
             <button
               type="button"
               onClick={() =>
-                expiringTenants.length > 0 ? setShowAlertsModal(true) : onOpenTenants()
+                tenureStats.alertsModalList.length > 0
+                  ? setShowAlertsModal(true)
+                  : onOpenTenants()
               }
-              className="rounded-xl border border-slate-200 bg-white p-4 text-left hover:border-[#489E44]/50 transition-colors cursor-pointer"
+              className="rounded-2xl border border-slate-200/90 bg-white p-4 text-left hover:border-amber-300 transition-colors cursor-pointer shadow-2xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-500">
-                  Active Tenancies
+                  Tenure Expiring
                 </span>
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
-                  <Users className="w-4 h-4" />
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+                  <Calendar className="w-4 h-4" />
                 </div>
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
-                  {activeTenants.length}
+              <div className="mt-2.5 flex items-center gap-2 min-w-0">
+                <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                  {tenureStats.totalExpiringCount} Lease
+                  {tenureStats.totalExpiringCount === 1 ? '' : 's'}
                 </span>
-                <span className="text-xs font-semibold text-slate-500">
-                  across {properties.length} house{properties.length === 1 ? '' : 's'}
-                </span>
+                {tenureStats.expired.length > 0 && (
+                  <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 whitespace-nowrap shrink-0">
+                    {tenureStats.expired.length} expired
+                  </span>
+                )}
               </div>
-              <div
-                className={`mt-1 text-[11px] font-medium ${
-                  expiringTenants.length > 0 ? 'text-amber-700' : 'text-slate-500'
-                }`}
-              >
-                {expiringTenants.length > 0
-                  ? `${expiringTenants.length} expiring within 4 months`
-                  : 'All active leases nominal'}
+              <div className="mt-1.5 text-xs text-slate-500 truncate">
+                {tenureStats.totalExpiringCount === 0
+                  ? 'All active leases nominal'
+                  : tenureStats.expired.length > 0
+                    ? `${tenureStats.dueWithin60Days.length} more due within 60 days`
+                    : `${tenureStats.dueWithin60Days.length} due within 60 days`}
               </div>
             </button>
           </div>
 
-          {/* Filter Toolbar for Property Cards Grid */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
-                {(
-                  [
-                    { id: 'ALL', label: `All (${scopedUnits.length})` },
-                    { id: 'OCCUPIED', label: `Occupied (${occupancyStats.occupied})` },
-                    { id: 'VACANT', label: `Vacant (${occupancyStats.vacant})` },
-                    { id: 'EXPIRING', label: `Expiring (${expiringTenants.length})` },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setDesktopUnitFilter(f.id)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
-                      desktopUnitFilter === f.id
-                        ? 'bg-white text-[#3E8E41] shadow-2xs border border-slate-200/80'
-                        : 'text-slate-600 hover:text-slate-900'
+          {/* Middle Row: Income/Expenses/Net (8 cols) + Priority Action Queue (4 cols) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+            {/* Left: Income, Expenses & Net Summary */}
+            <section className="lg:col-span-8 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between gap-5 shadow-2xs">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    Income, Expenses &amp; Net Summary
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {monthLabel} P&amp;L snapshot synced with Expenses &amp; P&amp;L
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenExpenses}
+                  className="text-xs font-bold text-[#0F763E] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Open Expenses &amp; P&amp;L
+                </button>
+              </div>
+
+              {/* 3 Financial Summary Boxes */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <div className="rounded-xl border border-slate-200/90 bg-slate-50/40 p-3.5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Total Income
+                  </div>
+                  <div className="mt-1.5 text-xl font-extrabold font-mono tabular-nums text-slate-900">
+                    {formatINR(financialStats.totalBilled)}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                    Collected: {formatINR(financialStats.totalCollected)}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/90 bg-slate-50/40 p-3.5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Total Expense
+                  </div>
+                  <div className="mt-1.5 text-xl font-extrabold font-mono tabular-nums text-slate-900">
+                    {formatINR(financialStats.totalExpense)}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    {financialStats.expenseCount} recorded item
+                    {financialStats.expenseCount === 1 ? '' : 's'}
+                  </div>
+                </div>
+
+                <div
+                  className={`rounded-xl border p-3.5 ${
+                    financialStats.netBalance >= 0
+                      ? 'border-emerald-500/70 bg-emerald-50/55'
+                      : 'border-rose-300 bg-rose-50/55'
+                  }`}
+                >
+                  <div
+                    className={`text-xs font-semibold ${
+                      financialStats.netBalance >= 0
+                        ? 'text-[#0F763E]'
+                        : 'text-rose-700'
                     }`}
                   >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-
-              <select
-                aria-label="Filter Property Cards by House"
-                value={selectedPropertyId}
-                onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 min-h-[34px]"
-              >
-                <option value="ALL">All Houses ({properties.length})</option>
-                {properties.map((p) => (
-                  <option key={p.property_id} value={p.property_id}>
-                    {p.property_name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="relative w-full sm:w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={desktopSearch}
-                onChange={(e) => setDesktopSearch(e.target.value)}
-                placeholder="Search unit, tenant, RR #..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs text-slate-900 min-h-[34px]"
-              />
-            </div>
-          </div>
-
-          {/* Multi-Column Grid of Property Cards */}
-          {desktopPropertyCards.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-white p-10 text-center space-y-2">
-              <Building2 className="w-8 h-8 text-slate-300 mx-auto" />
-              <div className="text-sm font-semibold text-slate-700">
-                No property units match the selected filters.
-              </div>
-              <p className="text-xs text-slate-500">
-                Adjust the house or tenancy status filter above to inspect units.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {desktopPropertyCards.map(({ unit, property, tenant, isExpiring }) => {
-                const statusBadge =
-                  unit.status === 'VACANT'
-                    ? {
-                        label: 'VACANT',
-                        cls: 'border-amber-200 bg-amber-50 text-amber-800',
-                      }
-                    : isExpiring
-                      ? {
-                          label: 'EXPIRING SOON',
-                          cls: 'border-amber-200 bg-amber-50 text-amber-800',
-                        }
-                      : {
-                          label: 'OCCUPIED',
-                          cls: 'border-emerald-200 bg-emerald-50 text-[#3E8E41]',
-                        };
-
-                return (
-                  <article
-                    key={unit.unit_id}
-                    className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between gap-3.5 hover:border-[#489E44]/40 transition-colors"
+                    Net Balance
+                  </div>
+                  <div
+                    className={`mt-1.5 text-xl font-extrabold font-mono tabular-nums ${
+                      financialStats.netBalance >= 0
+                        ? 'text-[#0F763E]'
+                        : 'text-rose-700'
+                    }`}
                   >
-                    <div className="space-y-3">
-                      {/* Header Row: House / Unit / Floor + Tenancy Status */}
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-[11px] font-semibold text-[#3E8E41] truncate">
-                            {property?.property_name || unit.property_id}
-                          </div>
-                          <h3 className="text-base font-bold text-slate-900 truncate">
-                            {getUnitDisplayName(unit, tenants)}{' '}
-                            <span className="text-xs font-medium text-slate-500">
-                              · {unit.unit_type}
-                            </span>
-                          </h3>
-                          <div className="text-xs text-slate-500 mt-0.5 truncate">
-                            {unit.status === 'OCCUPIED' && getUnitOriginalName(unit)
-                              ? `${getUnitOriginalName(unit)} · `
-                              : ''}
-                            Floor: <strong className="text-slate-700">{unit.floor}</strong>
-                          </div>
-                        </div>
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap shrink-0 ${statusBadge.cls}`}
-                        >
-                          {statusBadge.label}
-                        </span>
-                      </div>
+                    {financialStats.netBalance < 0 ? '-' : ''}
+                    {formatINR(Math.abs(financialStats.netBalance))}
+                  </div>
+                  <div
+                    className={`mt-1 text-[11px] font-medium ${
+                      financialStats.netBalance >= 0
+                        ? 'text-[#15803D]'
+                        : 'text-rose-700'
+                    }`}
+                  >
+                    Income minus expenses
+                  </div>
+                </div>
+              </div>
 
-                      {/* Utility RR Numbers Grid */}
-                      <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2.5 space-y-1.5 text-xs">
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-slate-500 shrink-0">
-                            <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            <span>EB ({property?.utility_provider || 'EB'})</span>
-                          </span>
-                          <span className="font-mono font-semibold text-slate-900 text-right">
-                            {formatUnitEbDisplay(unit.eb_rr_number, unit.eb_account_number)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-slate-500">
-                            <Droplets className="w-3.5 h-3.5 text-[#489E44] shrink-0" />
-                            <span>Water RR #1</span>
-                          </span>
-                          <span className="font-mono font-semibold text-slate-900">
-                            {unit.water_rr_number}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-slate-500">
-                            <Droplets className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            <span>Water RR #2</span>
-                          </span>
-                          <span className="font-mono font-semibold text-slate-900">
-                            {unit.water_rr_number2 || '—'}
-                          </span>
-                        </div>
-                      </div>
+              {/* Collection Progress Segmented Bar */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    {monthLabel} Collection Progress
+                  </span>
+                  <span className="font-mono tabular-nums font-bold text-slate-900">
+                    {formatINR(financialStats.totalCollected)} /{' '}
+                    {formatINR(financialStats.totalBilled)} ({financialStats.collectedPct}%)
+                  </span>
+                </div>
 
-                      {/* Tenancy Details */}
-                      {tenant ? (
+                <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden flex">
+                  {financialStats.totalBilled > 0 ? (
+                    <>
+                      {financialStats.collectedBarPct > 0 && (
                         <div
-                          onClick={() => setSelectedTenantId(tenant.id)}
-                          className="rounded-lg border border-slate-100 bg-white px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-50"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div
-                              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-bold text-xs ${getAvatarTone(
-                                tenant.full_name
-                              )}`}
-                            >
-                              {getInitials(tenant.full_name)}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-900 truncate">
-                                {tenant.full_name}
-                              </div>
-                              <div className="text-[11px] text-slate-500 font-mono truncate">
-                                {tenant.lease_type} · Ends {tenant.lease_end_date}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0">
-                            <div className="text-xs font-extrabold font-mono tabular-nums text-[#3E8E41]">
-                              {tenant.lease_type === 'Rental'
-                                ? formatINR(tenant.monthly_rent)
-                                : formatINR(tenant.lease_deposit)}
-                            </div>
-                            <div className="text-[10px] text-slate-400">
-                              {tenant.lease_type === 'Rental' ? '/month' : 'deposit'}
-                            </div>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                          <span className="text-slate-500 font-medium">
-                            Vacant Unit
-                          </span>
-                          <span className="text-[11px] font-medium text-amber-700">
-                            Available to Lease
-                          </span>
-                        </div>
+                          className="h-full bg-[#16A34A] transition-all"
+                          style={{ width: `${financialStats.collectedBarPct}%` }}
+                        />
                       )}
+                      {financialStats.openCycleBarPct > 0 && (
+                        <div
+                          className="h-full bg-[#B45309] transition-all"
+                          style={{ width: `${financialStats.openCycleBarPct}%` }}
+                        />
+                      )}
+                      {financialStats.overdueBarPct > 0 && (
+                        <div
+                          className="h-full bg-[#DC2626] transition-all"
+                          style={{ width: `${financialStats.overdueBarPct}%` }}
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <div className="h-full w-0" />
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums font-semibold">
+                  <span className="text-[#15803D]">
+                    Collected: {formatINR(financialStats.totalCollected)}
+                  </span>
+                  <span className="text-[#B45309]">
+                    Open Cycle: {formatINR(financialStats.openCycleAmount)}
+                  </span>
+                  <span className="text-[#DC2626]">
+                    Overdue &gt;30d: {formatINR(financialStats.overdueGt30Amount)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Per-House Net Strip */}
+              {houseHealthRows.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {houseHealthRows.map((row) => (
+                    <div key={row.property.property_id} className="min-w-0">
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {row.property.property_name}
+                      </div>
+                      <div className="text-xs font-extrabold font-mono tabular-nums text-slate-900 mt-0.5 truncate">
+                        {row.houseNet < 0 ? '-' : ''}
+                        {formatINR(Math.abs(row.houseNet))} net ·{' '}
+                        {formatINR(row.houseExpense)} exp
+                      </div>
                     </div>
+                  ))}
+                </div>
+              )}
+            </section>
 
-                    {/* Card Quick Actions */}
-                    <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => onOpenMetersForUnit(unit.unit_id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-                      >
-                        <Gauge className="w-3.5 h-3.5 text-[#489E44]" />
-                        <span>Meters</span>
-                      </button>
+            {/* Right: Priority Action Queue */}
+            <section className="lg:col-span-4 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+              <div>
+                <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Priority Action Queue
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Items needing attention this week
+                    </p>
+                  </div>
+                  <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600 whitespace-nowrap shrink-0">
+                    {actionQueueCount} task{actionQueueCount === 1 ? '' : 's'}
+                  </span>
+                </div>
 
-                      {tenant ? (
+                {actionQueueCount === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500">
+                    All caught up for {monthLabel}.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {financialStats.unpaidCount > 0 && (
+                      <div className="py-3.5 flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-50 text-rose-600">
+                            <FileText className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 truncate">
+                              {financialStats.unpaidCount} Unpaid {shortMonthWord} Invoice
+                              {financialStats.unpaidCount === 1 ? '' : 's'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate font-mono tabular-nums">
+                              {formatINR(financialStats.totalPending)} pending across{' '}
+                              {financialStats.unpaidHouseCount} house
+                              {financialStats.unpaidHouseCount === 1 ? '' : 's'}
+                            </div>
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => setSelectedTenantId(tenant.id)}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                          onClick={onOpenInvoices}
+                          className="rounded-lg bg-[#0F763E] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#0B5D30] cursor-pointer whitespace-nowrap shrink-0"
                         >
-                          <Users className="w-3.5 h-3.5 text-[#489E44]" />
-                          <span>Tenant Details</span>
+                          Send WhatsApp
                         </button>
-                      ) : (
-                        !isReadOnly && (
+                      </div>
+                    )}
+
+                    {tenureStats.expired.map(({ tenant, property, endDate }) => (
+                      <div
+                        key={tenant.id}
+                        className="py-3.5 flex items-center justify-between gap-2.5"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-700">
+                            <AlertTriangle className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 truncate">
+                              Expired Lease: {tenant.full_name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {property?.property_name || tenant.property_id} · Ended{' '}
+                              {formatShortMonthDay(endDate, true)}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAlertsModal(true)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Renew
+                        </button>
+                      </div>
+                    ))}
+
+                    {tenureStats.dueWithin60Days.length > 0 && (
+                      <div className="py-3.5 flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+                            <Calendar className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 truncate">
+                              {tenureStats.dueWithin60Days.length} Tenure
+                              {tenureStats.dueWithin60Days.length === 1 ? '' : 's'} Expiring Soon
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              Due within 60 days · Renewal prep
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAlertsModal(true)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Review
+                        </button>
+                      </div>
+                    )}
+
+                    {vacantUnits.length > 0 && (
+                      <div className="py-3.5 flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-[#15803D]">
+                            <Building2 className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 truncate">
+                              {vacantUnits.length} Vacant Unit
+                              {vacantUnits.length === 1 ? '' : 's'} Ready
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {vacantUnitsSummary}
+                            </div>
+                          </div>
+                        </div>
+                        {!isReadOnly && (
                           <button
                             type="button"
-                            onClick={() => onOpenOnboardUnit(unit.unit_id)}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#489E44] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer whitespace-nowrap"
+                            onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>Onboard Tenant</span>
+                            Onboard
                           </button>
-                        )
-                      )}
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+
+          {/* Bottom Row: Property-Wise Portfolio Health (7 cols) + Past Due & Tenure Watchlist (5 cols) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+            {/* Left: Property-Wise Portfolio Health */}
+            <section className="lg:col-span-7 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+              <div>
+                <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Property-Wise Portfolio Health
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Occupancy and {monthLabel} billing summary by house
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenProperties}
+                    className="text-xs font-bold text-[#0F763E] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Manage Houses
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500">
+                        <th className="py-2.5 pr-3">Property</th>
+                        <th className="py-2.5 px-3">Occupancy</th>
+                        <th className="py-2.5 px-3 text-right">Billed</th>
+                        <th className="py-2.5 pl-3 text-right">Past Due</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {houseHealthRows.map((row) => (
+                        <tr
+                          key={row.property.property_id}
+                          onClick={() =>
+                            onChangeSelectedPropertyId(
+                              selectedPropertyId === row.property.property_id
+                                ? 'ALL'
+                                : row.property.property_id
+                            )
+                          }
+                          className="hover:bg-slate-50/80 transition-colors cursor-pointer"
+                        >
+                          <td className="py-3 pr-3">
+                            <div className="font-bold text-slate-900">
+                              {row.property.property_name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {row.subtitle}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums">
+                            <span className="font-bold text-slate-900">
+                              {row.occupiedCount}/{row.totalUnitsCount}
+                            </span>{' '}
+                            <span className="font-semibold text-[#15803D]">
+                              ({row.occupancyPct}%)
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                            {formatINR(row.billed)}
+                          </td>
+                          <td
+                            className={`py-3 pl-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${
+                              row.pastDue > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
+                            }`}
+                          >
+                            {formatINR(row.pastDue)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t border-slate-200 bg-slate-50/60 text-xs font-extrabold">
+                        <td className="py-3 pr-3 text-slate-900">
+                          Total ({visibleProperties.length} House
+                          {visibleProperties.length === 1 ? '' : 's'})
+                        </td>
+                        <td className="py-3 px-3 font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                          {occupancyStats.occupied}/{occupancyStats.total}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                          {formatINR(financialStats.totalBilled)}
+                        </td>
+                        <td
+                          className={`py-3 pl-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                            financialStats.totalPending > 0
+                              ? 'text-[#DC2626]'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatINR(financialStats.totalPending)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            {/* Right: Past Due & Tenure Watchlist */}
+            <section className="lg:col-span-5 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+              <div>
+                <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-slate-100">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Past Due &amp; Tenure Watchlist
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Urgent payment follow-ups and upcoming lease renewals
+                    </p>
+                  </div>
+
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setWatchlistTab('past_due')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                        watchlistTab === 'past_due'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      Past Due ({financialStats.unpaidCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWatchlistTab('tenure')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                        watchlistTab === 'tenure'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      Tenure Expiring ({tenureStats.totalExpiringCount})
+                    </button>
+                  </div>
+                </div>
+
+                {watchlistTab === 'past_due' ? (
+                  financialStats.unpaidList.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      All {monthLabel} invoices are settled.
                     </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {financialStats.unpaidList.slice(0, 4).map(({ invoice, pendingBalance, overdueDays }) => {
+                        const badgeText =
+                          overdueDays > 0
+                            ? `${overdueDays}d overdue`
+                            : overdueDays === 0
+                              ? 'Due today'
+                              : `Due in ${Math.abs(overdueDays)}d`;
+                        const badgeCls =
+                          overdueDays > 30
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : overdueDays > 0
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200';
+                        const waHref = buildWhatsAppInvoiceShareUrl(
+                          invoice,
+                          senderSignature
+                        );
+
+                        return (
+                          <div
+                            key={invoice.id}
+                            className="py-3 flex items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedTenantId(invoice.tenant_id)}
+                                  className="text-xs font-bold text-slate-900 hover:text-[#0F763E] truncate text-left cursor-pointer"
+                                >
+                                  {invoice.tenant_name}
+                                </button>
+                                <span
+                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${badgeCls}`}
+                                >
+                                  {badgeText}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                {invoice.property_name} ·{' '}
+                                {invoice.floor || invoice.unit_type || invoice.unit_name}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="text-xs font-extrabold font-mono tabular-nums text-slate-900">
+                                {formatINR(pendingBalance)}
+                              </span>
+                              {!isReadOnly && (
+                                <a
+                                  href={waHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-emerald-50 hover:border-emerald-200 hover:text-[#0F763E] whitespace-nowrap"
+                                >
+                                  Remind
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : tenureStats.urgentWatchlist.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500">
+                    No leases expired or expiring within 60 days.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {tenureStats.urgentWatchlist
+                      .slice(0, 4)
+                      .map(({ tenant, property, unit, endDate, tenureInfo }) => {
+                        const propName =
+                          property?.property_name || tenant.property_id;
+                        const unitName = unit?.unit_name || tenant.unit_id;
+                        const waHref = `https://wa.me/${normalizeWhatsAppDigits(
+                          tenant.whatsapp_phone
+                        )}?text=${encodeURIComponent(
+                          formatTenureReminderWhatsApp({
+                            recipient: 'tenant',
+                            tenant,
+                            propertyName: propName,
+                            unitName,
+                            remainingLabel: tenureInfo.label,
+                            senderSignature,
+                          })
+                        )}`;
+
+                        return (
+                          <div
+                            key={tenant.id}
+                            className="py-3 flex items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedTenantId(tenant.id)}
+                                  className="text-xs font-bold text-slate-900 hover:text-[#0F763E] truncate text-left cursor-pointer"
+                                >
+                                  {tenant.full_name}
+                                </button>
+                                <span
+                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                                    tenureInfo.isExpired
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {tenureInfo.label}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                {propName} · {unit?.floor || unitName}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-600 whitespace-nowrap">
+                                {formatShortMonthDay(endDate, false)}
+                              </span>
+                              {!isReadOnly && (
+                                <a
+                                  href={waHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-emerald-50 hover:border-emerald-200 hover:text-[#0F763E] whitespace-nowrap"
+                                >
+                                  Remind
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 mt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400">
+                  Showing top urgent accounts
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenInvoices}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  View all in Invoices &amp; WhatsApp
+                </button>
+              </div>
+            </section>
+          </div>
         </div>
       ) : (
         <>
-          {/* 1. Emerald Green Hero Header (#489E44 -> #3E8E41) */}
-          <header className="bg-gradient-to-b from-[#489E44] to-[#3E8E41] text-white px-4 pt-4 pb-9">
-            {/* Top Bar: Logo + Date + Greeting & Role Pill | Bell + ViewToggle + User Avatar */}
+          {/* Mobile View: Deep Forest Green Hero Header */}
+          <header className="bg-gradient-to-b from-[#0C5E2D] to-[#0B4F26] text-white px-4 pt-4 pb-9">
+            {/* Top Bar */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-[#3E8E41] font-extrabold text-xs shadow-xs">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-[#0C5E2D] font-extrabold text-xs shadow-xs">
                   SR
                 </div>
                 <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-emerald-50/90 truncate">
+                  <div className="text-[11px] font-medium text-emerald-100/85 truncate">
                     {todayFormatted}
                   </div>
                   <div className="flex items-center gap-1.5 mt-0.5">
-                    <span className="text-base font-bold tracking-tight text-white truncate">
-                      Hi, {session.fullName || session.username}
+                    <span className="text-base font-extrabold tracking-tight text-white truncate">
+                      Hi, {firstNameGreeting}
                     </span>
                     <span className="rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-extrabold text-[#0f172a] leading-none shrink-0">
                       {session.accessType === 'admin' ? 'Admin' : 'Viewer'}
@@ -878,38 +1427,28 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <ViewModeSwitch variant="emerald" compact />
 
                 <button
                   type="button"
                   onClick={() => setShowAlertsModal(true)}
-                  className="relative flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+                  className="relative flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
                   aria-label="Tenure Expiry Notifications"
                 >
                   <Bell className="w-4 h-4" />
-                  {expiringTenants.length > 0 && (
+                  {tenureStats.alertsModalList.length > 0 && (
                     <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[9px] font-bold text-white shadow-xs">
-                      {expiringTenants.length}
+                      {tenureStats.alertsModalList.length}
                     </span>
                   )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onQuickLock}
-                  className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
-                  title="Quick Lock App"
-                  aria-label="Quick Lock"
-                >
-                  <Lock className="w-4 h-4" />
                 </button>
 
                 {!isReadOnly ? (
                   <button
                     type="button"
                     onClick={onOpenSettings}
-                    className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors cursor-pointer"
                     title="Settings & Sync"
                     aria-label="Open Settings"
                   >
@@ -921,345 +1460,650 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                       type="button"
                       onClick={onRefreshData}
                       disabled={isRefreshing}
-                      className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 disabled:opacity-60 transition-colors cursor-pointer"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 disabled:opacity-60 transition-colors cursor-pointer"
                       title="Refresh data from Supabase"
                       aria-label="Refresh Data"
                     >
-                      <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                      <RefreshCw
+                        className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`}
+                      />
                     </button>
                   )
                 )}
-
-                <button
-                  type="button"
-                  onClick={onOpenProfile}
-                  className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-white text-[#3E8E41] font-bold text-xs shadow-xs hover:bg-emerald-50 transition-colors cursor-pointer"
-                  title={`Profile (${session.fullName || session.username})`}
-                  aria-label="Open User Profile"
-                >
-                  <User className="w-4 h-4" />
-                </button>
               </div>
             </div>
 
-        {/* 3 Floating White Rounded KPI Cards */}
-        <div className="grid grid-cols-3 gap-2.5 mt-4">
-          <button
-            type="button"
-            onClick={onOpenTenants}
-            className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-emerald-50/40 transition-colors cursor-pointer"
-          >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
-              <Users className="w-4 h-4" />
-            </div>
-            <div className="mt-2 text-[11px] font-medium text-gray-500">Tenants</div>
-            <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums leading-tight mt-0.5">
-              {activeTenants.length}
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenUnits}
-            className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-emerald-50/40 transition-colors cursor-pointer"
-          >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
-              <Building2 className="w-4 h-4" />
-            </div>
-            <div className="mt-2 text-[11px] font-medium text-gray-500">Units</div>
-            <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums leading-tight mt-0.5">
-              {scopedUnits.length}
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenInvoices}
-            className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-emerald-50/40 transition-colors cursor-pointer"
-          >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-[#489E44]">
-              <Wallet className="w-4 h-4" />
-            </div>
-            <div className="mt-2 text-[11px] font-medium text-gray-500">Income</div>
-            <div className="text-lg font-extrabold text-[#0f172a] font-mono tabular-nums leading-tight mt-0.5 truncate">
-              {formatCompactINR(monthStats.kpiIncome)}
-            </div>
-          </button>
-        </div>
-
-        {/* 4x2 White Outline Icon Action Grid (NO Requests Icon) */}
-        <div className="grid grid-cols-4 gap-y-4 gap-x-2 mt-5">
-          {launcherGrid.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={item.onClick}
-                className="flex flex-col items-center gap-1.5 group cursor-pointer"
-              >
-                <div className="relative flex h-12 w-12 items-center justify-center rounded-2xl border border-white/40 bg-white/10 text-white group-hover:bg-white/20 transition-colors">
-                  <Icon className="w-5 h-5" />
-                  {item.badge > 0 && (
-                    <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[9px] font-bold text-white shadow-xs">
-                      {item.badge}
-                    </span>
-                  )}
-                </div>
-                <span className="text-[11px] font-semibold text-white/95 tracking-tight truncate max-w-full">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-      </header>
-
-      {/* 2. Curved White Lower Sheet */}
-      <section className="bg-white rounded-t-[28px] -mt-5 pt-5 px-4 pb-24 min-h-[55vh] space-y-4">
-        {/* Filter & Quick-Add Bar */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <select
-              aria-label="Filter Tenants List"
-              value={tenantFilter}
-              onChange={(e) => setTenantFilter(e.target.value as TenantFilterMode)}
-              className="rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs font-bold text-[#0f172a] min-h-[38px] max-w-[58%] truncate"
-            >
-              <option value="active">Active tenants ({activeTenants.length})</option>
-              <option value="expiring">Expiring soon ({expiringTenants.length})</option>
-              <option value="vacated">Vacated ({vacatedTenants.length})</option>
-              <option value="all">All tenants ({scopedTenants.length})</option>
-            </select>
-
-            {properties.length > 1 && (
-              <select
-                aria-label="Filter by Property House"
-                value={selectedPropertyId}
-                onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
-                className="rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-2 text-[11px] font-semibold text-gray-700 min-h-[38px] max-w-[42%] truncate"
-              >
-                <option value="ALL">All Houses</option>
-                {properties.map((p) => (
-                  <option key={p.property_id} value={p.property_id}>
-                    {p.property_name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleExportInvoicesPdf}
-              className="inline-flex h-9 items-center justify-center gap-1 rounded-xl border border-gray-200 bg-white px-2.5 text-[11px] font-bold text-[#0f172a] hover:bg-gray-50 cursor-pointer whitespace-nowrap"
-              title={`Export ${formatBillingMonthLabel(billingMonth)} Invoices PDF`}
-              aria-label="Export Invoices PDF"
-            >
-              <FileDown className="w-3.5 h-3.5 text-[#3E8E41]" />
-              <span>Export PDF</span>
-            </button>
-            {!isReadOnly && (
-              <button
-                type="button"
-                onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#489E44] text-white hover:bg-[#3E8E41] shadow-xs cursor-pointer"
-                title="Onboard New Tenant"
-                aria-label="Onboard New Tenant"
-              >
-                <Plus className="w-5 h-5" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {pdfNotice && (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
-            <span className="min-w-0">{safeUiText(pdfNotice)}</span>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setPdfNotice(null);
-                  onOpenInvoices();
-                }}
-                className="rounded-lg bg-amber-200/80 px-2 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-200 cursor-pointer"
-              >
-                Open Invoices
-              </button>
-              <button
-                type="button"
-                onClick={() => setPdfNotice(null)}
-                className="p-0.5 text-amber-700 hover:text-amber-950 cursor-pointer"
-                aria-label="Dismiss PDF export notice"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Expiring Tenure Callout Strip (compact) */}
-        {expiringTenants.length > 0 && tenantFilter !== 'vacated' && (
-          <button
-            type="button"
-            onClick={() => setShowAlertsModal(true)}
-            className="w-full rounded-2xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-amber-100/70 transition-colors"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span className="text-xs font-semibold text-amber-950 truncate">
-                {expiringTenants.length} tenure{expiringTenants.length === 1 ? '' : 's'} expiring within 4 months
-              </span>
-            </div>
-            <span className="text-[11px] font-bold text-amber-800 shrink-0">
-              View →
-            </span>
-          </button>
-        )}
-
-        {/* Stacked White Tenant Cards with Diagonal Corner Ribbons */}
-        {displayedTenants.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-gray-200 bg-gray-50/60 p-8 text-center space-y-2">
-            <Users className="w-7 h-7 text-gray-400 mx-auto" />
-            <div className="text-xs font-semibold text-gray-600">
-              No tenants in this filter.
-            </div>
-            {!isReadOnly && vacantUnits.length > 0 && (
-              <button
-                type="button"
-                onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#489E44] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Onboard to Vacant Unit</span>
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {displayedTenants.map((tenant) => {
-              const property = properties.find(
-                (p) => p.property_id === tenant.property_id
-              );
-              const unit = units.find((u) => u.unit_id === tenant.unit_id);
-              const endDate =
-                tenant.lease_end_date ||
-                calculateLeaseEndDate(tenant.move_in_date, tenant.tenure_months || 11);
-              const tenureInfo = getTenureRemainingInfo(endDate);
-
-              const ribbonLabel = !tenant.is_active
-                ? 'VACATED'
-                : tenureInfo.isExpiringSoon
-                  ? 'EXPIRING'
-                  : 'ACTIVE';
-              const ribbonBg = !tenant.is_active
-                ? 'bg-slate-500'
-                : tenureInfo.isExpiringSoon
-                  ? 'bg-amber-600'
-                  : 'bg-[#489E44]';
-
-              return (
-                <article
-                  key={tenant.id}
-                  onClick={() => setSelectedTenantId(tenant.id)}
-                  className="relative overflow-hidden rounded-2xl border border-gray-100 bg-white p-4 shadow-xs hover:border-[#489E44]/40 transition-colors cursor-pointer"
-                >
-                  {/* Diagonal Corner Ribbon */}
-                  <div
-                    className={`absolute top-3 -right-8 w-28 rotate-45 text-center text-[9px] font-extrabold tracking-wider py-0.5 text-white shadow-2xs pointer-events-none ${ribbonBg}`}
-                  >
-                    {ribbonLabel}
-                  </div>
-
-                  <div className="flex items-center gap-3.5 pr-8">
-                    <div
-                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full font-bold text-sm ${getAvatarTone(
-                        tenant.full_name
-                      )}`}
-                    >
-                      {getInitials(tenant.full_name)}
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-bold text-[#0f172a] truncate">
-                        {tenant.full_name}
-                      </h3>
-                      <div className="text-[11px] text-gray-500 truncate mt-0.5">
-                        {unit ? `${unit.unit_name} · ${unit.floor}` : tenant.unit_id}
-                        {property ? ` · ${property.property_name}` : ''}
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-                        {tenant.lease_type === 'Rental' ? (
-                          <span className="font-semibold text-[#3E8E41] font-mono tabular-nums">
-                            Monthly Rent: {formatINR(tenant.monthly_rent)}
-                          </span>
-                        ) : (
-                          <span className="font-semibold text-[#3E8E41] font-mono tabular-nums">
-                            Lease Deposit: {formatINR(tenant.lease_deposit)}
-                          </span>
-                        )}
-                        <span className="text-[10px] text-gray-400">
-                          · {tenant.lease_type}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Quick Vacant Units Strip (1-tap onboard) */}
-        {vacantUnits.length > 0 && (
-          <div className="pt-2 space-y-2">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                Vacant Units Ready ({vacantUnits.length})
-              </span>
+            {/* 2x2 White KPI Cards */}
+            <div className="grid grid-cols-2 gap-2.5 mt-4">
+              {/* Occupancy */}
               <button
                 type="button"
                 onClick={onOpenUnits}
-                className="text-[11px] font-semibold text-[#489E44] hover:underline cursor-pointer"
+                className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-emerald-50/40 transition-colors cursor-pointer"
               >
-                All Units →
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">
+                    Occupancy
+                  </span>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-50 text-[#15803D]">
+                    <Building2 className="w-3.5 h-3.5" />
+                  </div>
+                </div>
+                <div className="mt-1.5 flex items-baseline gap-1.5">
+                  <span className="text-xl font-extrabold font-mono tabular-nums text-slate-900 leading-tight">
+                    {occupancyStats.occupied}/{occupancyStats.total}
+                  </span>
+                  <span className="text-xs font-mono font-bold text-[#15803D]">
+                    {occupancyStats.pct}%
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 truncate">
+                  {occupancyStats.vacant} vacant ready
+                </div>
+              </button>
+
+              {/* Revenue */}
+              <button
+                type="button"
+                onClick={onOpenInvoices}
+                className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-emerald-50/40 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">
+                    Revenue
+                  </span>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-50 text-[#15803D]">
+                    <Wallet className="w-3.5 h-3.5" />
+                  </div>
+                </div>
+                <div className="mt-1.5 text-xl font-extrabold font-mono tabular-nums text-slate-900 leading-tight truncate">
+                  {formatINR(financialStats.kpiRevenue)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                  {formatINR(financialStats.totalCollected)} collected
+                </div>
+              </button>
+
+              {/* Past Due */}
+              <button
+                type="button"
+                onClick={onOpenInvoices}
+                className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">
+                    Past Due
+                  </span>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-rose-50 text-rose-600">
+                    <FileText className="w-3.5 h-3.5" />
+                  </div>
+                </div>
+                <div
+                  className={`mt-1.5 text-xl font-extrabold font-mono tabular-nums leading-tight truncate ${
+                    financialStats.totalPending > 0
+                      ? 'text-[#DC2626]'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {formatINR(financialStats.totalPending)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 truncate">
+                  {financialStats.unpaidCount} unpaid
+                </div>
+              </button>
+
+              {/* Expiring */}
+              <button
+                type="button"
+                onClick={() =>
+                  tenureStats.alertsModalList.length > 0
+                    ? setShowAlertsModal(true)
+                    : onOpenTenants()
+                }
+                className="rounded-2xl bg-white p-3.5 shadow-sm text-left hover:bg-amber-50/40 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">
+                    Expiring
+                  </span>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-amber-50 text-amber-600">
+                    <Calendar className="w-3.5 h-3.5" />
+                  </div>
+                </div>
+                <div className="mt-1.5 flex items-baseline gap-1.5">
+                  <span className="text-xl font-extrabold font-mono tabular-nums text-slate-900 leading-tight">
+                    {tenureStats.totalExpiringCount}
+                  </span>
+                  {tenureStats.expired.length > 0 && (
+                    <span className="text-[11px] font-bold text-amber-700 whitespace-nowrap">
+                      {tenureStats.expired.length} expired
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 truncate">
+                  {tenureStats.dueWithin60Days.length} due in 60d
+                </div>
               </button>
             </div>
-            <div className="space-y-2">
-              {vacantUnits.slice(0, 3).map((u) => {
-                const prop = properties.find((p) => p.property_id === u.property_id);
+
+            {/* 2x4 Quick Navigation Grid */}
+            <div className="grid grid-cols-4 gap-y-3.5 gap-x-2 mt-4">
+              {mobileQuickNav.map((item) => {
+                const Icon = item.icon;
                 return (
-                  <div
-                    key={u.unit_id}
-                    className="rounded-2xl border border-gray-100 bg-gray-50/80 px-3.5 py-2.5 flex items-center justify-between gap-2"
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={item.onClick}
+                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-[#0f172a] truncate">
-                        {u.unit_name} ({u.unit_type})
-                      </div>
-                      <div className="text-[11px] text-gray-500 truncate">
-                        {prop?.property_name} · {u.floor}
-                      </div>
+                    <div className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-white/25 bg-white/14 text-white group-hover:bg-white/25 transition-colors">
+                      <Icon className="w-5 h-5" />
+                      {item.badge > 0 && (
+                        <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[9px] font-bold text-white shadow-xs">
+                          {item.badge}
+                        </span>
+                      )}
                     </div>
-                    {!isReadOnly && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenOnboardUnit(u.unit_id)}
-                        className="rounded-xl bg-[#489E44] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#3E8E41] shrink-0 cursor-pointer"
-                      >
-                        + Onboard
-                      </button>
-                    )}
-                  </div>
+                    <span className="text-[11px] font-semibold text-white/95 tracking-tight truncate max-w-full">
+                      {item.label}
+                    </span>
+                  </button>
                 );
               })}
             </div>
-          </div>
-        )}
-      </section>
+          </header>
+
+          {/* Curved Lower Body */}
+          <section className="bg-slate-50 rounded-t-[26px] -mt-5 pt-4 px-3.5 pb-24 min-h-[55vh] space-y-3.5">
+            {/* Filter & Action Bar */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <select
+                  aria-label="Filter by Property House"
+                  value={selectedPropertyId}
+                  onChange={(e) => onChangeSelectedPropertyId(e.target.value)}
+                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900 min-h-[36px] max-w-[56%] truncate"
+                >
+                  <option value="ALL">All Houses ({properties.length})</option>
+                  {properties.map((p) => (
+                    <option key={p.property_id} value={p.property_id}>
+                      {p.property_name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Select Billing Cycle Month"
+                  value={billingMonth}
+                  onChange={(e) => onChangeBillingMonth?.(e.target.value)}
+                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900 min-h-[36px] max-w-[44%] truncate"
+                >
+                  {monthSelectOptions.map((m) => (
+                    <option key={m} value={m}>
+                      {formatBillingMonthLabel(m)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportInvoicesPdf}
+                  className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  title={`Export ${monthLabel} Invoices PDF`}
+                  aria-label="Export Invoices PDF"
+                >
+                  <FileDown className="w-4 h-4" />
+                </button>
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
+                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0C5E2D] text-white hover:bg-[#094922] shadow-xs cursor-pointer"
+                    title="Onboard New Tenant"
+                    aria-label="Onboard New Tenant"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pdfNotice && (
+              <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+                <span className="min-w-0">{safeUiText(pdfNotice)}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPdfNotice(null);
+                      onOpenInvoices();
+                    }}
+                    className="rounded-lg bg-amber-200/80 px-2 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-200 cursor-pointer"
+                  >
+                    Open Invoices
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfNotice(null)}
+                    className="p-0.5 text-amber-700 hover:text-amber-950 cursor-pointer"
+                    aria-label="Dismiss PDF export notice"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Mobile Card 1: Income, Expenses & Net */}
+            <div className="rounded-2xl border border-slate-200/90 bg-white p-4 space-y-3.5 shadow-2xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  Income, Expenses &amp; Net
+                </h3>
+                <button
+                  type="button"
+                  onClick={onOpenExpenses}
+                  className="text-xs font-bold text-[#0C5E2D] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Expenses &amp; P&amp;L →
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div className="rounded-xl border border-slate-200/90 bg-slate-50/50 p-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-500">Income</div>
+                  <div className="mt-1 text-sm font-extrabold font-mono tabular-nums text-slate-900 truncate">
+                    {formatINR(financialStats.totalBilled)}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/90 bg-slate-50/50 p-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-500">Expense</div>
+                  <div className="mt-1 text-sm font-extrabold font-mono tabular-nums text-slate-900 truncate">
+                    {formatINR(financialStats.totalExpense)}
+                  </div>
+                </div>
+
+                <div
+                  className={`rounded-xl border p-2.5 min-w-0 ${
+                    financialStats.netBalance >= 0
+                      ? 'border-emerald-500/70 bg-emerald-50/60'
+                      : 'border-rose-300 bg-rose-50/60'
+                  }`}
+                >
+                  <div
+                    className={`text-[11px] font-semibold ${
+                      financialStats.netBalance >= 0
+                        ? 'text-[#0C5E2D]'
+                        : 'text-rose-700'
+                    }`}
+                  >
+                    Net
+                  </div>
+                  <div
+                    className={`mt-1 text-sm font-extrabold font-mono tabular-nums truncate ${
+                      financialStats.netBalance >= 0
+                        ? 'text-[#0C5E2D]'
+                        : 'text-rose-700'
+                    }`}
+                  >
+                    {financialStats.netBalance < 0 ? '-' : ''}
+                    {formatINR(Math.abs(financialStats.netBalance))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    Collection Progress
+                  </span>
+                  <span className="font-mono tabular-nums font-bold text-slate-900">
+                    {financialStats.collectedPct}% (
+                    {formatINR(financialStats.totalCollected)})
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden flex">
+                  {financialStats.totalBilled > 0 && (
+                    <>
+                      {financialStats.collectedBarPct > 0 && (
+                        <div
+                          className="h-full bg-[#16A34A]"
+                          style={{ width: `${financialStats.collectedBarPct}%` }}
+                        />
+                      )}
+                      {financialStats.openCycleBarPct > 0 && (
+                        <div
+                          className="h-full bg-[#B45309]"
+                          style={{ width: `${financialStats.openCycleBarPct}%` }}
+                        />
+                      )}
+                      {financialStats.overdueBarPct > 0 && (
+                        <div
+                          className="h-full bg-[#DC2626]"
+                          style={{ width: `${financialStats.overdueBarPct}%` }}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Mobile Card 2: Tabbed Bottom Card (Actions | Houses | Watchlist) */}
+            <div className="rounded-2xl border border-slate-200/90 bg-white p-4 space-y-3 shadow-2xs">
+              <div className="grid grid-cols-3 rounded-xl bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setMobileBottomTab('actions')}
+                  className={`rounded-lg py-1.5 text-xs cursor-pointer transition-colors whitespace-nowrap ${
+                    mobileBottomTab === 'actions'
+                      ? 'bg-white text-slate-900 font-bold shadow-2xs'
+                      : 'text-slate-500 font-semibold'
+                  }`}
+                >
+                  Actions ({actionQueueCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileBottomTab('houses')}
+                  className={`rounded-lg py-1.5 text-xs cursor-pointer transition-colors whitespace-nowrap ${
+                    mobileBottomTab === 'houses'
+                      ? 'bg-white text-slate-900 font-bold shadow-2xs'
+                      : 'text-slate-500 font-semibold'
+                  }`}
+                >
+                  Houses ({houseHealthRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileBottomTab('watchlist')}
+                  className={`rounded-lg py-1.5 text-xs cursor-pointer transition-colors whitespace-nowrap ${
+                    mobileBottomTab === 'watchlist'
+                      ? 'bg-white text-slate-900 font-bold shadow-2xs'
+                      : 'text-slate-500 font-semibold'
+                  }`}
+                >
+                  Watchlist
+                </button>
+              </div>
+
+              {mobileBottomTab === 'actions' && (
+                <div className="divide-y divide-slate-100">
+                  {actionQueueCount === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      All caught up for {monthLabel}.
+                    </div>
+                  ) : (
+                    <>
+                      {financialStats.unpaidCount > 0 && (
+                        <div className="py-3 flex items-center justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 truncate">
+                              {financialStats.unpaidCount} Unpaid {shortMonthWord} Invoice
+                              {financialStats.unpaidCount === 1 ? '' : 's'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                              {formatINR(financialStats.totalPending)} pending
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={onOpenInvoices}
+                            className="rounded-xl bg-[#0C5E2D] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#094922] cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            WhatsApp
+                          </button>
+                        </div>
+                      )}
+
+                      {tenureStats.expired.map(({ tenant, property, endDate }) => (
+                        <div
+                          key={tenant.id}
+                          className="py-3 flex items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 truncate">
+                              Expired: {tenant.full_name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                              {property?.property_name || tenant.property_id} · Ended{' '}
+                              {formatShortMonthDay(endDate, false)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowAlertsModal(true)}
+                            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Renew
+                          </button>
+                        </div>
+                      ))}
+
+                      {tenureStats.dueWithin60Days.length > 0 && (
+                        <div className="py-3 flex items-center justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 truncate">
+                              {tenureStats.dueWithin60Days.length} Tenure
+                              {tenureStats.dueWithin60Days.length === 1 ? '' : 's'} Expiring Soon
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                              Due within 60 days · Renewal prep
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowAlertsModal(true)}
+                            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Review
+                          </button>
+                        </div>
+                      )}
+
+                      {vacantUnits.length > 0 && (
+                        <div className="py-3 flex items-center justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 truncate">
+                              {vacantUnits.length} Vacant Unit
+                              {vacantUnits.length === 1 ? '' : 's'} Ready
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                              {vacantUnitsSummary}
+                            </div>
+                          </div>
+                          {!isReadOnly && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenOnboardUnit(vacantUnits[0]?.unit_id)}
+                              className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              Onboard
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {mobileBottomTab === 'houses' && (
+                <div className="divide-y divide-slate-100">
+                  {houseHealthRows.map((row) => (
+                    <div
+                      key={row.property.property_id}
+                      onClick={() =>
+                        onChangeSelectedPropertyId(
+                          selectedPropertyId === row.property.property_id
+                            ? 'ALL'
+                            : row.property.property_id
+                        )
+                      }
+                      className="py-3 flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-slate-900 truncate">
+                          {row.property.property_name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                          {row.occupiedCount}/{row.totalUnitsCount} ({row.occupancyPct}%) ·{' '}
+                          {row.subtitle}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 font-mono tabular-nums">
+                        <div className="text-xs font-bold text-slate-900">
+                          {formatINR(row.billed)}
+                        </div>
+                        <div
+                          className={`text-[11px] font-bold ${
+                            row.pastDue > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
+                          }`}
+                        >
+                          Due: {formatINR(row.pastDue)}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {mobileBottomTab === 'watchlist' && (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setWatchlistTab('past_due')}
+                      className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
+                        watchlistTab === 'past_due'
+                          ? 'border-[#0C5E2D] bg-emerald-50 text-[#0C5E2D]'
+                          : 'border-slate-200 bg-white text-slate-600'
+                      }`}
+                    >
+                      Past Due ({financialStats.unpaidCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWatchlistTab('tenure')}
+                      className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
+                        watchlistTab === 'tenure'
+                          ? 'border-[#0C5E2D] bg-emerald-50 text-[#0C5E2D]'
+                          : 'border-slate-200 bg-white text-slate-600'
+                      }`}
+                    >
+                      Tenure Expiring ({tenureStats.totalExpiringCount})
+                    </button>
+                  </div>
+
+                  {watchlistTab === 'past_due' ? (
+                    financialStats.unpaidList.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-500">
+                        All {monthLabel} invoices are settled.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100">
+                        {financialStats.unpaidList.slice(0, 5).map(({ invoice, pendingBalance, overdueDays }) => (
+                          <div
+                            key={invoice.id}
+                            className="py-2.5 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-bold text-slate-900 truncate">
+                                  {invoice.tenant_name}
+                                </span>
+                                {overdueDays > 0 && (
+                                  <span
+                                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                      overdueDays > 30
+                                        ? 'bg-rose-50 text-rose-700'
+                                        : 'bg-amber-50 text-amber-800'
+                                    }`}
+                                  >
+                                    {overdueDays}d overdue
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {invoice.property_name} · {invoice.floor || invoice.unit_name}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-extrabold font-mono tabular-nums text-slate-900">
+                                {formatINR(pendingBalance)}
+                              </span>
+                              {!isReadOnly && (
+                                <a
+                                  href={buildWhatsAppInvoiceShareUrl(invoice, senderSignature)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800"
+                                >
+                                  Remind
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : tenureStats.urgentWatchlist.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      No leases expired or expiring within 60 days.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {tenureStats.urgentWatchlist.map(({ tenant, property, unit, tenureInfo }) => {
+                        const propName = property?.property_name || tenant.property_id;
+                        const unitName = unit?.unit_name || tenant.unit_id;
+                        const waHref = `https://wa.me/${normalizeWhatsAppDigits(
+                          tenant.whatsapp_phone
+                        )}?text=${encodeURIComponent(
+                          formatTenureReminderWhatsApp({
+                            recipient: 'tenant',
+                            tenant,
+                            propertyName: propName,
+                            unitName,
+                            remainingLabel: tenureInfo.label,
+                            senderSignature,
+                          })
+                        )}`;
+                        return (
+                          <div
+                            key={tenant.id}
+                            className="py-2.5 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {tenant.full_name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {propName} · {tenureInfo.label}
+                              </div>
+                            </div>
+                            {!isReadOnly && (
+                              <a
+                                href={waHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 shrink-0"
+                              >
+                                Remind
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
         </>
       )}
 
@@ -1277,7 +2121,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   Tenure Expiry Alerts
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Active tenancies within final 4 months
+                  Expired leases &amp; active tenancies within final 4 months
                 </p>
               </div>
               <button
@@ -1290,94 +2134,106 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               </button>
             </div>
 
-            {expiringTenants.length === 0 ? (
+            {tenureStats.alertsModalList.length === 0 ? (
               <div className="rounded-2xl bg-gray-50 p-6 text-center text-xs text-gray-500">
-                No leases expiring within the next 4 months.
+                No expired leases or tenancies expiring within the next 4 months.
               </div>
             ) : (
               <div className="space-y-3">
-                {expiringTenants.map(({ tenant, property, unit, tenureInfo }) => {
-                  const propName = property?.property_name || tenant.property_id;
-                  const unitName = unit?.unit_name || tenant.unit_id;
-                  const tenantWaHref = `https://wa.me/${normalizeWhatsAppDigits(
-                    tenant.whatsapp_phone
-                  )}?text=${encodeURIComponent(
-                    formatTenureReminderWhatsApp({
-                      recipient: 'tenant',
-                      tenant,
-                      propertyName: propName,
-                      unitName,
-                      remainingLabel: tenureInfo.label,
-                      senderSignature,
-                    })
-                  )}`;
-                  const ownerWaHref = `https://wa.me/${normalizeWhatsAppDigits(
-                    ownerWhatsappPhone || tenant.whatsapp_phone
-                  )}?text=${encodeURIComponent(
-                    formatTenureReminderWhatsApp({
-                      recipient: 'owner',
-                      tenant,
-                      propertyName: propName,
-                      unitName,
-                      remainingLabel: tenureInfo.label,
-                      senderSignature,
-                    })
-                  )}`;
+                {tenureStats.alertsModalList.map(
+                  ({ tenant, property, unit, endDate, tenureInfo }) => {
+                    const propName = property?.property_name || tenant.property_id;
+                    const unitName = unit?.unit_name || tenant.unit_id;
+                    const tenantWaHref = `https://wa.me/${normalizeWhatsAppDigits(
+                      tenant.whatsapp_phone
+                    )}?text=${encodeURIComponent(
+                      formatTenureReminderWhatsApp({
+                        recipient: 'tenant',
+                        tenant,
+                        propertyName: propName,
+                        unitName,
+                        remainingLabel: tenureInfo.label,
+                        senderSignature,
+                      })
+                    )}`;
+                    const ownerWaHref = `https://wa.me/${normalizeWhatsAppDigits(
+                      ownerWhatsappPhone || tenant.whatsapp_phone
+                    )}?text=${encodeURIComponent(
+                      formatTenureReminderWhatsApp({
+                        recipient: 'owner',
+                        tenant,
+                        propertyName: propName,
+                        unitName,
+                        remainingLabel: tenureInfo.label,
+                        senderSignature,
+                      })
+                    )}`;
 
-                  return (
-                    <div
-                      key={tenant.id}
-                      className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 space-y-2.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="text-[11px] font-semibold text-[#3E8E41]">
-                            {propName} · {unitName}
+                    return (
+                      <div
+                        key={tenant.id}
+                        className={`rounded-2xl border p-3.5 space-y-2.5 ${
+                          tenureInfo.isExpired
+                            ? 'border-rose-200 bg-rose-50/60'
+                            : 'border-amber-200 bg-amber-50/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-semibold text-[#15803D]">
+                              {propName} · {unitName}
+                            </div>
+                            <div className="text-sm font-bold text-[#0f172a]">
+                              {tenant.full_name}
+                            </div>
+                            <div className="text-[11px] font-mono text-gray-500">
+                              Ends {endDate} ({tenant.lease_type})
+                            </div>
                           </div>
-                          <div className="text-sm font-bold text-[#0f172a]">
-                            {tenant.full_name}
-                          </div>
-                          <div className="text-[11px] font-mono text-gray-500">
-                            Ends {tenant.lease_end_date} ({tenant.lease_type})
-                          </div>
+                          <span
+                            className={`rounded-lg px-2 py-0.5 text-[11px] font-mono font-bold ${
+                              tenureInfo.isExpired
+                                ? 'bg-rose-100 text-rose-900'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {tenureInfo.label}
+                          </span>
                         </div>
-                        <span className="rounded-lg bg-amber-100 px-2 py-0.5 text-[11px] font-mono font-bold text-amber-900">
-                          {tenureInfo.label}
-                        </span>
+
+                        {!isReadOnly && (
+                          <div className="flex gap-2">
+                            <a
+                              href={tenantWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-[#0F763E] px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-[#0B5D30]"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>Remind Tenant</span>
+                            </a>
+                            <a
+                              href={ownerWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-[11px] font-semibold text-[#0f172a] hover:bg-gray-50"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 text-[#0F763E]" />
+                              <span>Alert Owner</span>
+                            </a>
+                          </div>
+                        )}
                       </div>
-
-                      {!isReadOnly && (
-                        <div className="flex gap-2">
-                          <a
-                            href={tenantWaHref}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-[#489E44] px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-[#3E8E41]"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            <span>Remind Tenant</span>
-                          </a>
-                          <a
-                            href={ownerWaHref}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-[11px] font-semibold text-[#0f172a] hover:bg-gray-50"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5 text-[#489E44]" />
-                            <span>Alert Owner</span>
-                          </a>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  }
+                )}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Tenant Quick-Detail Modal (when tapping a tenant card on Home Dashboard) */}
+      {/* Tenant Quick-Detail Modal */}
       {selectedTenantDetail && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#0f172a]/55 backdrop-blur-xs p-0 sm:p-4 print:hidden"
@@ -1419,7 +2275,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               <div className="flex justify-between">
                 <span className="text-gray-500">Agreement Type</span>
                 <span className="font-bold text-[#0f172a]">
-                  {selectedTenantDetail.tenant.lease_type} ({selectedTenantDetail.tenant.tenure_months}m)
+                  {selectedTenantDetail.tenant.lease_type} (
+                  {selectedTenantDetail.tenant.tenure_months}m)
                 </span>
               </div>
               <div className="flex justify-between">
@@ -1428,7 +2285,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                     ? 'Monthly Rent'
                     : 'Lease Deposit'}
                 </span>
-                <span className="font-mono font-bold text-[#3E8E41]">
+                <span className="font-mono font-bold text-[#15803D]">
                   {selectedTenantDetail.tenant.lease_type === 'Rental'
                     ? formatINR(selectedTenantDetail.tenant.monthly_rent)
                     : formatINR(selectedTenantDetail.tenant.lease_deposit)}
@@ -1483,7 +2340,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 }}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#0f172a] hover:bg-gray-50 cursor-pointer"
               >
-                <Gauge className="w-4 h-4 text-[#489E44]" />
+                <Gauge className="w-4 h-4 text-[#0F763E]" />
                 <span>Capture Meters</span>
               </button>
 
@@ -1495,7 +2352,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 }}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#0f172a] hover:bg-gray-50 cursor-pointer"
               >
-                <FileText className="w-4 h-4 text-[#489E44]" />
+                <FileText className="w-4 h-4 text-[#0F763E]" />
                 <span>View Invoices</span>
               </button>
 
@@ -1505,7 +2362,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   setSelectedTenantId(null);
                   onOpenTenants();
                 }}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#489E44] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#3E8E41] cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0F763E] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#0B5D30] cursor-pointer"
               >
                 <Users className="w-4 h-4" />
                 <span>{isReadOnly ? 'View Tenant Info' : 'Edit & Agreement'}</span>

@@ -4,6 +4,7 @@ import {
   FileText,
   Gauge,
   Home,
+  Landmark,
   LayoutDashboard,
   Lock,
   Megaphone,
@@ -118,6 +119,12 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
       label: 'Expenses & P&L',
       icon: Receipt,
       isActiveMatch: activeView === 'expenses' || activeView === 'add-expense',
+    },
+    {
+      id: 'debt-capital',
+      label: 'Debt & Capital',
+      icon: Landmark,
+      isActiveMatch: activeView === 'debt-capital',
     },
     {
       id: 'announcements',

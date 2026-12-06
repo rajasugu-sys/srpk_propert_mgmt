@@ -697,5 +697,9 @@ export const INITIAL_ESTATE_DATASET: EstateDataset = {
   utilityReadings: INITIAL_READINGS,
   invoices: INITIAL_INVOICES,
   expenses: INITIAL_EXPENSES,
+  goldLoans: [],
+  chitFunds: [],
+  familyCapital: [],
+  leaseAllocations: [],
   settings: DEFAULT_APP_SETTINGS,
 };

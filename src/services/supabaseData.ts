@@ -2,14 +2,20 @@ import { requireSupabaseClient } from '../lib/supabase';
 import {
   AdditionalChargeItem,
   AppSettings,
+  ChitFundRecord,
   CommonEbMode,
   DeductionRow,
   EbCollectionMode,
   EstateDataset,
   ExpenseCategory,
   ExpenseRecord,
+  FamilyCapitalEntryType,
+  FamilyCapitalRecord,
+  FundPurposeCategory,
+  GoldLoanRecord,
   HouseMaintenanceBill,
   InvoiceRecord,
+  LeaseAllocationRecord,
   LeaseType,
   PaymentStatus,
   PropertyHouse,
@@ -17,6 +23,8 @@ import {
   Unit,
   UtilityProvider,
   UtilityReading,
+  WealthOwner,
+  WealthStatus,
 } from '../types/estate';
 import {
   buildDefaultWaterReference,
@@ -203,6 +211,10 @@ const SETTINGS_KEY_UNIT_META = 'estate_unit_meta';
 const SETTINGS_KEY_TENANT_META = 'estate_tenant_meta';
 const SETTINGS_KEY_UTILITY_META = 'estate_utility_meta';
 const SETTINGS_KEY_INVOICE_META = 'estate_invoice_meta';
+const SETTINGS_KEY_GOLD_LOANS = 'estate_gold_loans';
+const SETTINGS_KEY_CHIT_FUNDS = 'estate_chit_funds';
+const SETTINGS_KEY_FAMILY_CAPITAL = 'estate_family_capital';
+const SETTINGS_KEY_LEASE_ALLOCATIONS = 'estate_lease_allocations';
 
 function toNum(v: unknown, fallback = 0): number {
   if (v === null || v === undefined) return fallback;
@@ -339,6 +351,133 @@ function isMissingColumnError(err: unknown): boolean {
     (text.includes('column') &&
       (text.includes('does not exist') || text.includes('could not find')))
   );
+}
+
+function isMissingTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(obj.code || '').toUpperCase();
+  const text = `${String(obj.message || '')} ${String(obj.details || '')}`.toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    text.includes('does not exist') ||
+    text.includes('could not find the table') ||
+    text.includes('relation')
+  );
+}
+
+function normalizeWealthOwner(raw: unknown): WealthOwner {
+  const s = String(raw || '').trim();
+  if (s === 'Mom' || s === 'Karthik' || s === 'Common') return s;
+  return 'Common';
+}
+
+function normalizePurposeCategory(raw: unknown): FundPurposeCategory {
+  const s = String(raw || '').trim();
+  if (
+    s === 'Property Construction' ||
+    s === 'Debt / Lease Settlement' ||
+    s === 'Investment / Savings' ||
+    s === 'Medical / Emergency' ||
+    s === 'Personal / Other'
+  ) {
+    return s;
+  }
+  return 'Property Construction';
+}
+
+function normalizeWealthStatus(raw: unknown): WealthStatus {
+  const s = String(raw || '').trim();
+  return s === 'Settled' ? 'Settled' : 'Active';
+}
+
+function mapGoldLoanRow(row: Record<string, unknown>): GoldLoanRecord {
+  const principal = toNum(row.principal_amount, 0);
+  const initial = Math.max(principal, toNum(row.initial_principal, principal));
+  const rate = toNum(row.interest_rate_pct, 0);
+  const monthly =
+    toNum(row.monthly_interest, 0) > 0
+      ? toNum(row.monthly_interest, 0)
+      : Math.round((principal * (rate / 100)) / 12);
+  return {
+    id: String(row.id || ''),
+    lender_name: String(row.lender_name || ''),
+    account_number: String(row.account_number || ''),
+    owner: normalizeWealthOwner(row.owner),
+    purpose_category: normalizePurposeCategory(row.purpose_category),
+    purpose_note: String(row.purpose_note || ''),
+    gold_weight_grams: toNum(row.gold_weight_grams, 0),
+    initial_principal: initial,
+    principal_amount: principal,
+    interest_rate_pct: rate,
+    monthly_interest: monthly,
+    renewal_date: String(row.renewal_date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    status: normalizeWealthStatus(row.status),
+    last_interest_paid_date: row.last_interest_paid_date
+      ? String(row.last_interest_paid_date).slice(0, 10)
+      : null,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapChitFundRow(row: Record<string, unknown>): ChitFundRecord {
+  return {
+    id: String(row.id || ''),
+    chit_name: String(row.chit_name || ''),
+    account_number: String(row.account_number || ''),
+    organizer: String(row.organizer || ''),
+    owner: normalizeWealthOwner(row.owner),
+    purpose_category: normalizePurposeCategory(row.purpose_category),
+    purpose_note: String(row.purpose_note || ''),
+    total_value: toNum(row.total_value, 0),
+    monthly_installment: toNum(row.monthly_installment, 0),
+    total_months: Math.max(1, Math.round(toNum(row.total_months, 20))),
+    paid_months: Math.max(0, Math.round(toNum(row.paid_months, 0))),
+    total_paid: toNum(row.total_paid, 0),
+    dividend_earned: toNum(row.dividend_earned, 0),
+    is_prized: Boolean(row.is_prized),
+    prized_amount: toNum(row.prized_amount, 0),
+    next_due_date: String(row.next_due_date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    status: normalizeWealthStatus(row.status),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapFamilyCapitalRow(row: Record<string, unknown>): FamilyCapitalRecord {
+  const entryType: FamilyCapitalEntryType =
+    String(row.entry_type || '') === 'Personal Borrowing'
+      ? 'Personal Borrowing'
+      : 'Capital Put In';
+  const totalAmt = toNum(row.total_amount, 0);
+  const remAmt =
+    row.remaining_amount !== undefined && row.remaining_amount !== null
+      ? toNum(row.remaining_amount, totalAmt)
+      : totalAmt;
+  return {
+    id: String(row.id || ''),
+    person_or_source: String(row.person_or_source || ''),
+    entry_type: entryType,
+    owner: normalizeWealthOwner(row.owner),
+    purpose_category: normalizePurposeCategory(row.purpose_category),
+    purpose_note: String(row.purpose_note || ''),
+    total_amount: totalAmt,
+    remaining_amount: Math.max(0, remAmt),
+    entry_date: String(row.entry_date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    interest_rate_pct: toNum(row.interest_rate_pct, 0),
+    status: normalizeWealthStatus(row.status),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapLeaseAllocationRow(row: Record<string, unknown>): LeaseAllocationRecord {
+  return {
+    tenant_id: String(row.tenant_id || ''),
+    owner: normalizeWealthOwner(row.owner),
+    purpose_category: normalizePurposeCategory(row.purpose_category),
+    purpose_note: String(row.purpose_note || ''),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
 }
 
 export function mapPropertyRowToUnitAndHouse(
@@ -631,6 +770,10 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     invoicesRes,
     settingsRes,
     expensesRes,
+    goldLoansRes,
+    chitFundsRes,
+    familyCapitalRes,
+    leaseAllocationsRes,
   ] = await Promise.all([
     client
       .from('properties')
@@ -663,6 +806,10 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       .from('expenses')
       .select('id, property_id, expense_date, category, title, amount, notes')
       .order('expense_date', { ascending: false }),
+    client.from('gold_loans').select('*').order('renewal_date', { ascending: true }),
+    client.from('chit_funds').select('*').order('next_due_date', { ascending: true }),
+    client.from('family_capital').select('*').order('entry_date', { ascending: false }),
+    client.from('lease_allocations').select('*'),
   ]);
 
   let resolvedPropRows = (propsRes.data || null) as SupabasePropertyRow[] | null;
@@ -1167,6 +1314,58 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     });
   }
 
+  // Debt & Capital (use dedicated Supabase tables if provisioned, otherwise seamlessly read from settings JSON)
+  const fallbackGoldLoans = parseJsonSetting<GoldLoanRecord[]>(
+    settingsMap.get(SETTINGS_KEY_GOLD_LOANS),
+    []
+  );
+  const fallbackChitFunds = parseJsonSetting<ChitFundRecord[]>(
+    settingsMap.get(SETTINGS_KEY_CHIT_FUNDS),
+    []
+  );
+  const fallbackFamilyCapital = parseJsonSetting<FamilyCapitalRecord[]>(
+    settingsMap.get(SETTINGS_KEY_FAMILY_CAPITAL),
+    []
+  );
+  const fallbackLeaseAllocations = parseJsonSetting<LeaseAllocationRecord[]>(
+    settingsMap.get(SETTINGS_KEY_LEASE_ALLOCATIONS),
+    []
+  );
+
+  const goldLoans: GoldLoanRecord[] =
+    !goldLoansRes.error && Array.isArray(goldLoansRes.data)
+      ? (goldLoansRes.data as Array<Record<string, unknown>>).map(mapGoldLoanRow)
+      : isMissingTableError(goldLoansRes.error)
+        ? fallbackGoldLoans.map((g) => mapGoldLoanRow(g as unknown as Record<string, unknown>))
+        : fallbackGoldLoans;
+
+  const chitFunds: ChitFundRecord[] =
+    !chitFundsRes.error && Array.isArray(chitFundsRes.data)
+      ? (chitFundsRes.data as Array<Record<string, unknown>>).map(mapChitFundRow)
+      : isMissingTableError(chitFundsRes.error)
+        ? fallbackChitFunds.map((c) => mapChitFundRow(c as unknown as Record<string, unknown>))
+        : fallbackChitFunds;
+
+  const familyCapital: FamilyCapitalRecord[] =
+    !familyCapitalRes.error && Array.isArray(familyCapitalRes.data)
+      ? (familyCapitalRes.data as Array<Record<string, unknown>>).map(mapFamilyCapitalRow)
+      : isMissingTableError(familyCapitalRes.error)
+        ? fallbackFamilyCapital.map((fc) =>
+            mapFamilyCapitalRow(fc as unknown as Record<string, unknown>)
+          )
+        : fallbackFamilyCapital;
+
+  const leaseAllocations: LeaseAllocationRecord[] =
+    !leaseAllocationsRes.error && Array.isArray(leaseAllocationsRes.data)
+      ? (leaseAllocationsRes.data as Array<Record<string, unknown>>).map(
+          mapLeaseAllocationRow
+        )
+      : isMissingTableError(leaseAllocationsRes.error)
+        ? fallbackLeaseAllocations.map((la) =>
+            mapLeaseAllocationRow(la as unknown as Record<string, unknown>)
+          )
+        : fallbackLeaseAllocations;
+
   return {
     properties: Array.from(housesMap.values()),
     units,
@@ -1175,6 +1374,10 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     utilityReadings,
     invoices,
     expenses,
+    goldLoans,
+    chitFunds,
+    familyCapital,
+    leaseAllocations,
     settings,
   };
 }
@@ -1985,4 +2188,208 @@ export async function deleteExpenseFromSupabase(expenseId: string): Promise<stri
     throw new Error(formatErrorMessage(error, 'Failed deleting expense from Supabase.'));
   }
   return (data?.[0] as { id?: string } | undefined)?.id || expenseId;
+}
+
+// =========================================================================
+// Debt & Capital Persistence (Dedicated tables with seamless settings fallback)
+// =========================================================================
+
+export async function upsertGoldLoanToSupabase(
+  loan: GoldLoanRecord
+): Promise<GoldLoanRecord> {
+  const client = requireSupabaseClient();
+  const normalized = mapGoldLoanRow({
+    ...loan,
+    updated_at: new Date().toISOString(),
+  } as unknown as Record<string, unknown>);
+
+  const { data, error } = await client
+    .from('gold_loans')
+    .upsert(normalized, { onConflict: 'id' })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    return mapGoldLoanRow(data as Record<string, unknown>);
+  }
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed saving gold loan to Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<GoldLoanRecord[]>(
+    SETTINGS_KEY_GOLD_LOANS,
+    []
+  );
+  const next = [
+    normalized,
+    ...existing.filter((item) => item.id !== normalized.id),
+  ];
+  await writeJsonSettingToSupabase(SETTINGS_KEY_GOLD_LOANS, next);
+  return normalized;
+}
+
+export async function deleteGoldLoanFromSupabase(loanId: string): Promise<string> {
+  const client = requireSupabaseClient();
+  const { error } = await client.from('gold_loans').delete().eq('id', loanId);
+
+  if (!error) return loanId;
+  if (!isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed deleting gold loan from Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<GoldLoanRecord[]>(
+    SETTINGS_KEY_GOLD_LOANS,
+    []
+  );
+  await writeJsonSettingToSupabase(
+    SETTINGS_KEY_GOLD_LOANS,
+    existing.filter((item) => item.id !== loanId)
+  );
+  return loanId;
+}
+
+export async function upsertChitFundToSupabase(
+  chit: ChitFundRecord
+): Promise<ChitFundRecord> {
+  const client = requireSupabaseClient();
+  const normalized = mapChitFundRow({
+    ...chit,
+    updated_at: new Date().toISOString(),
+  } as unknown as Record<string, unknown>);
+
+  const { data, error } = await client
+    .from('chit_funds')
+    .upsert(normalized, { onConflict: 'id' })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    return mapChitFundRow(data as Record<string, unknown>);
+  }
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed saving chit fund to Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<ChitFundRecord[]>(
+    SETTINGS_KEY_CHIT_FUNDS,
+    []
+  );
+  const next = [
+    normalized,
+    ...existing.filter((item) => item.id !== normalized.id),
+  ];
+  await writeJsonSettingToSupabase(SETTINGS_KEY_CHIT_FUNDS, next);
+  return normalized;
+}
+
+export async function deleteChitFundFromSupabase(chitId: string): Promise<string> {
+  const client = requireSupabaseClient();
+  const { error } = await client.from('chit_funds').delete().eq('id', chitId);
+
+  if (!error) return chitId;
+  if (!isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed deleting chit fund from Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<ChitFundRecord[]>(
+    SETTINGS_KEY_CHIT_FUNDS,
+    []
+  );
+  await writeJsonSettingToSupabase(
+    SETTINGS_KEY_CHIT_FUNDS,
+    existing.filter((item) => item.id !== chitId)
+  );
+  return chitId;
+}
+
+export async function upsertFamilyCapitalToSupabase(
+  record: FamilyCapitalRecord
+): Promise<FamilyCapitalRecord> {
+  const client = requireSupabaseClient();
+  const normalized = mapFamilyCapitalRow({
+    ...record,
+    updated_at: new Date().toISOString(),
+  } as unknown as Record<string, unknown>);
+
+  const { data, error } = await client
+    .from('family_capital')
+    .upsert(normalized, { onConflict: 'id' })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    return mapFamilyCapitalRow(data as Record<string, unknown>);
+  }
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed saving family capital to Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<FamilyCapitalRecord[]>(
+    SETTINGS_KEY_FAMILY_CAPITAL,
+    []
+  );
+  const next = [
+    normalized,
+    ...existing.filter((item) => item.id !== normalized.id),
+  ];
+  await writeJsonSettingToSupabase(SETTINGS_KEY_FAMILY_CAPITAL, next);
+  return normalized;
+}
+
+export async function deleteFamilyCapitalFromSupabase(itemId: string): Promise<string> {
+  const client = requireSupabaseClient();
+  const { error } = await client.from('family_capital').delete().eq('id', itemId);
+
+  if (!error) return itemId;
+  if (!isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed deleting family capital from Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<FamilyCapitalRecord[]>(
+    SETTINGS_KEY_FAMILY_CAPITAL,
+    []
+  );
+  await writeJsonSettingToSupabase(
+    SETTINGS_KEY_FAMILY_CAPITAL,
+    existing.filter((item) => item.id !== itemId)
+  );
+  return itemId;
+}
+
+export async function upsertLeaseAllocationToSupabase(
+  allocation: LeaseAllocationRecord
+): Promise<LeaseAllocationRecord> {
+  const client = requireSupabaseClient();
+  const normalized = mapLeaseAllocationRow({
+    ...allocation,
+    updated_at: new Date().toISOString(),
+  } as unknown as Record<string, unknown>);
+
+  const { data, error } = await client
+    .from('lease_allocations')
+    .upsert(normalized, { onConflict: 'tenant_id' })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    return mapLeaseAllocationRow(data as Record<string, unknown>);
+  }
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(formatErrorMessage(error, 'Failed saving lease purpose allocation to Supabase.'));
+  }
+
+  const existing = await readJsonSettingFromSupabase<LeaseAllocationRecord[]>(
+    SETTINGS_KEY_LEASE_ALLOCATIONS,
+    []
+  );
+  const next = [
+    normalized,
+    ...existing.filter((item) => item.tenant_id !== normalized.tenant_id),
+  ];
+  await writeJsonSettingToSupabase(SETTINGS_KEY_LEASE_ALLOCATIONS, next);
+  return normalized;
 }

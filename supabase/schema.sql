@@ -242,3 +242,99 @@ CREATE POLICY "Authenticated delete meter readings"
   ON storage.objects FOR DELETE
   TO authenticated
   USING (bucket_id = 'meter-readings');
+
+-- 12. Debt & Capital Tables (Gold Loans, Chit Funds, Family Capital, Lease Allocations)
+CREATE TABLE IF NOT EXISTS public.gold_loans (
+  id TEXT PRIMARY KEY,
+  lender_name TEXT NOT NULL,
+  account_number TEXT NOT NULL DEFAULT '',
+  owner TEXT NOT NULL DEFAULT 'Common' CHECK (owner IN ('Common', 'Mom', 'Karthik')),
+  purpose_category TEXT NOT NULL DEFAULT 'Property Construction',
+  purpose_note TEXT NOT NULL DEFAULT '',
+  gold_weight_grams NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  initial_principal NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  principal_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  interest_rate_pct NUMERIC(6, 2) NOT NULL DEFAULT 0,
+  monthly_interest NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  renewal_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Settled')),
+  last_interest_paid_date DATE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.chit_funds (
+  id TEXT PRIMARY KEY,
+  chit_name TEXT NOT NULL,
+  account_number TEXT NOT NULL DEFAULT '',
+  organizer TEXT NOT NULL DEFAULT '',
+  owner TEXT NOT NULL DEFAULT 'Common' CHECK (owner IN ('Common', 'Mom', 'Karthik')),
+  purpose_category TEXT NOT NULL DEFAULT 'Investment / Savings',
+  purpose_note TEXT NOT NULL DEFAULT '',
+  total_value NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  monthly_installment NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  total_months INTEGER NOT NULL DEFAULT 20,
+  paid_months INTEGER NOT NULL DEFAULT 0,
+  total_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  dividend_earned NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  is_prized BOOLEAN NOT NULL DEFAULT FALSE,
+  prized_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  next_due_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Settled')),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.family_capital (
+  id TEXT PRIMARY KEY,
+  person_or_source TEXT NOT NULL,
+  entry_type TEXT NOT NULL DEFAULT 'Capital Put In' CHECK (entry_type IN ('Capital Put In', 'Personal Borrowing')),
+  owner TEXT NOT NULL DEFAULT 'Common' CHECK (owner IN ('Common', 'Mom', 'Karthik')),
+  purpose_category TEXT NOT NULL DEFAULT 'Property Construction',
+  purpose_note TEXT NOT NULL DEFAULT '',
+  total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  remaining_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  entry_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  interest_rate_pct NUMERIC(6, 2) NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Settled')),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.lease_allocations (
+  tenant_id TEXT PRIMARY KEY REFERENCES public.tenants(id) ON DELETE CASCADE,
+  owner TEXT NOT NULL DEFAULT 'Common' CHECK (owner IN ('Common', 'Mom', 'Karthik')),
+  purpose_category TEXT NOT NULL DEFAULT 'Property Construction',
+  purpose_note TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.gold_loans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chit_funds ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.family_capital ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lease_allocations ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Authenticated manage gold_loans" ON public.gold_loans;
+CREATE POLICY "Authenticated manage gold_loans"
+  ON public.gold_loans FOR ALL
+  TO authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Authenticated manage chit_funds" ON public.chit_funds;
+CREATE POLICY "Authenticated manage chit_funds"
+  ON public.chit_funds FOR ALL
+  TO authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Authenticated manage family_capital" ON public.family_capital;
+CREATE POLICY "Authenticated manage family_capital"
+  ON public.family_capital FOR ALL
+  TO authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Authenticated manage lease_allocations" ON public.lease_allocations;
+CREATE POLICY "Authenticated manage lease_allocations"
+  ON public.lease_allocations FOR ALL
+  TO authenticated
+  USING (true)
+  WITH CHECK (true);

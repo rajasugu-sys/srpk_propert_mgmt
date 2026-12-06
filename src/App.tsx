@@ -6,6 +6,7 @@ import {
   FileText,
   Fingerprint,
   Home,
+  Landmark,
   Loader2,
   Lock,
   Receipt,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AddExpensesView } from './components/AddExpensesView';
 import { AnnouncementsView } from './components/AnnouncementsView';
+import { DebtCapitalView } from './components/DebtCapitalView';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { ExpensesView } from './components/ExpensesView';
 import { InvoicesView } from './components/InvoicesView';
@@ -61,15 +63,22 @@ import {
   requestEbNotificationPermission,
 } from './services/ebDueNotification';
 import {
+  deleteChitFundFromSupabase,
   deleteExpenseFromSupabase,
+  deleteFamilyCapitalFromSupabase,
+  deleteGoldLoanFromSupabase,
   deleteHouseOnlyFromSupabase,
   deletePropertyFromSupabase,
   fetchEstateDataFromSupabase,
   insertInvoiceToSupabase,
   saveAppSettingsToSupabase,
+  upsertChitFundToSupabase,
   upsertExpensesToSupabase,
+  upsertFamilyCapitalToSupabase,
+  upsertGoldLoanToSupabase,
   upsertHouseOnlyToSupabase,
   upsertInvoiceToSupabase,
+  upsertLeaseAllocationToSupabase,
   upsertMaintenanceBillToSupabase,
   upsertPropertyToSupabase,
   upsertTenantToSupabase,
@@ -80,11 +89,15 @@ import {
   AppView,
   AuthSession,
   AutoLockTimerMode,
+  ChitFundRecord,
   DeductionRow,
   EstateDataset,
   ExpenseRecord,
+  FamilyCapitalRecord,
+  GoldLoanRecord,
   HouseMaintenanceBill,
   InvoiceRecord,
+  LeaseAllocationRecord,
   PropertyHouse,
   SyncStatus,
   TenantRecord,
@@ -117,6 +130,10 @@ const EMPTY_ESTATE_DATASET: EstateDataset = {
   utilityReadings: [],
   invoices: [],
   expenses: [],
+  goldLoans: [],
+  chitFunds: [],
+  familyCapital: [],
+  leaseAllocations: [],
   settings: DEFAULT_APP_SETTINGS,
 };
 
@@ -453,6 +470,10 @@ function AppContent() {
           utilityReadings: pulled.utilityReadings,
           invoices: pulled.invoices,
           expenses: pulled.expenses,
+          goldLoans: pulled.goldLoans || [],
+          chitFunds: pulled.chitFunds || [],
+          familyCapital: pulled.familyCapital || [],
+          leaseAllocations: pulled.leaseAllocations || [],
           settings: {
             ...DEFAULT_APP_SETTINGS,
             ...pulled.settings,
@@ -1821,6 +1842,137 @@ function AppContent() {
     return true;
   };
 
+  // OLTP Mutation Handlers — Debt & Capital (Gold Loans, Chits, Family Capital, Lease Allocations)
+  const handleSaveGoldLoan = async (loan: GoldLoanRecord): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => upsertGoldLoanToSupabase(loan),
+      {
+        fallbackError: 'Failed saving gold loan to Supabase.',
+        successMessage: 'Gold loan saved to Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      goldLoans: [
+        res.result,
+        ...(prev.goldLoans || []).filter((g) => g.id !== res.result.id),
+      ],
+    }));
+    return true;
+  };
+
+  const handleDeleteGoldLoan = async (loanId: string): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => deleteGoldLoanFromSupabase(loanId),
+      {
+        fallbackError: 'Failed deleting gold loan from Supabase.',
+        successMessage: 'Gold loan deleted from Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      goldLoans: (prev.goldLoans || []).filter((g) => g.id !== res.result),
+    }));
+    return true;
+  };
+
+  const handleSaveChitFund = async (chit: ChitFundRecord): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => upsertChitFundToSupabase(chit),
+      {
+        fallbackError: 'Failed saving chit fund to Supabase.',
+        successMessage: 'Chit fund saved to Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      chitFunds: [
+        res.result,
+        ...(prev.chitFunds || []).filter((c) => c.id !== res.result.id),
+      ],
+    }));
+    return true;
+  };
+
+  const handleDeleteChitFund = async (chitId: string): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => deleteChitFundFromSupabase(chitId),
+      {
+        fallbackError: 'Failed deleting chit fund from Supabase.',
+        successMessage: 'Chit fund deleted from Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      chitFunds: (prev.chitFunds || []).filter((c) => c.id !== res.result),
+    }));
+    return true;
+  };
+
+  const handleSaveFamilyCapital = async (
+    record: FamilyCapitalRecord
+  ): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => upsertFamilyCapitalToSupabase(record),
+      {
+        fallbackError: 'Failed saving family capital entry to Supabase.',
+        successMessage: 'Capital entry saved to Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      familyCapital: [
+        res.result,
+        ...(prev.familyCapital || []).filter((f) => f.id !== res.result.id),
+      ],
+    }));
+    return true;
+  };
+
+  const handleDeleteFamilyCapital = async (itemId: string): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => deleteFamilyCapitalFromSupabase(itemId),
+      {
+        fallbackError: 'Failed deleting family capital entry from Supabase.',
+        successMessage: 'Capital entry deleted from Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      familyCapital: (prev.familyCapital || []).filter((f) => f.id !== res.result),
+    }));
+    return true;
+  };
+
+  const handleSaveLeaseAllocation = async (
+    allocation: LeaseAllocationRecord
+  ): Promise<boolean> => {
+    const res = await runVerifiedMutation(
+      async () => upsertLeaseAllocationToSupabase(allocation),
+      {
+        fallbackError: 'Failed saving lease purpose allocation to Supabase.',
+        successMessage: 'Lease deposit purpose saved to Supabase.',
+      }
+    );
+    if (!res.ok) return false;
+    setDataset((prev) => ({
+      ...prev,
+      leaseAllocations: [
+        res.result,
+        ...(prev.leaseAllocations || []).filter(
+          (a) => a.tenant_id !== res.result.tenant_id
+        ),
+      ],
+    }));
+    return true;
+  };
+
   const handleSaveSettings = async (nextSettings: AppSettings): Promise<boolean> => {
     const res = await runVerifiedMutation(
       async () => saveAppSettingsToSupabase(nextSettings),
@@ -1924,6 +2076,7 @@ function AppContent() {
     invoices: 'Invoices & WhatsApp',
     expenses: 'Expenses & P&L',
     'add-expense': 'Record Batch Expenses',
+    'debt-capital': 'Capital, Debt & Investments',
     announcements: 'Tenant Announcements',
     profile: 'Profile & Security',
   };
@@ -2115,6 +2268,32 @@ function AppContent() {
             onSaveExpensesBatch={handleAddExpensesBatch}
             isReadOnly={isReadOnly}
             senderSignature={senderSignature}
+          />
+        )}
+
+        {activeView === 'debt-capital' && (
+          <DebtCapitalView
+            properties={dataset.properties}
+            units={dataset.units}
+            tenants={dataset.tenants}
+            invoices={dataset.invoices}
+            expenses={dataset.expenses || []}
+            billingMonth={billingMonth}
+            goldLoans={dataset.goldLoans || []}
+            chitFunds={dataset.chitFunds || []}
+            familyCapital={dataset.familyCapital || []}
+            leaseAllocations={dataset.leaseAllocations || []}
+            onBack={() => setActiveView('dashboard')}
+            onSaveGoldLoan={handleSaveGoldLoan}
+            onDeleteGoldLoan={handleDeleteGoldLoan}
+            onSaveChitFund={handleSaveChitFund}
+            onDeleteChitFund={handleDeleteChitFund}
+            onSaveFamilyCapital={handleSaveFamilyCapital}
+            onDeleteFamilyCapital={handleDeleteFamilyCapital}
+            onSaveLeaseAllocation={handleSaveLeaseAllocation}
+            onAddExpense={(exp) => handleAddExpensesBatch([exp])}
+            isReadOnly={isReadOnly}
+            createdByLabel={session.fullName || session.username || 'Owner'}
           />
         )}
 
@@ -2413,23 +2592,23 @@ function AppContent() {
           {/* Active Screen Canvas */}
           <main className="w-full min-w-0 print:p-0">{mainViewContent}</main>
 
-          {/* Fixed 4-Tab Bottom Navigation Bar (Home | Expenses | Invoices | Profile) */}
+          {/* Fixed 5-Tab Bottom Navigation Bar (Home | Expenses | Invoices | Debt & Cap | Profile) */}
           <nav
             className="fixed bottom-0 left-0 right-0 z-40 print:hidden"
             aria-label="Bottom Navigation"
           >
-            <div className="max-w-md mx-auto bg-white/95 backdrop-blur-md border-t border-gray-200 grid grid-cols-4 h-16 pb-safe">
+            <div className="max-w-md mx-auto bg-white/95 backdrop-blur-md border-t border-gray-200 grid grid-cols-5 h-16 pb-safe">
               <button
                 type="button"
                 onClick={() => setActiveView('dashboard')}
                 className={`flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
                   activeView === 'dashboard'
-                    ? 'text-[#489E44]'
+                    ? 'text-[#0F5132]'
                     : 'text-gray-400 hover:text-gray-600'
                 }`}
               >
                 <Home className="w-5 h-5" />
-                <span className="text-[11px] font-bold">Home</span>
+                <span className="text-[10px] font-bold">Home</span>
               </button>
 
               <button
@@ -2437,12 +2616,12 @@ function AppContent() {
                 onClick={() => setActiveView('expenses')}
                 className={`flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
                   activeView === 'expenses' || activeView === 'add-expense'
-                    ? 'text-[#489E44]'
+                    ? 'text-[#0F5132]'
                     : 'text-gray-400 hover:text-gray-600'
                 }`}
               >
                 <Receipt className="w-5 h-5" />
-                <span className="text-[11px] font-bold">Expenses</span>
+                <span className="text-[10px] font-bold">Expenses</span>
               </button>
 
               <button
@@ -2450,7 +2629,7 @@ function AppContent() {
                 onClick={() => setActiveView('invoices')}
                 className={`relative flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
                   activeView === 'invoices'
-                    ? 'text-[#489E44]'
+                    ? 'text-[#0F5132]'
                     : 'text-gray-400 hover:text-gray-600'
                 }`}
               >
@@ -2462,7 +2641,22 @@ function AppContent() {
                     </span>
                   )}
                 </div>
-                <span className="text-[11px] font-bold">Invoices</span>
+                <span className="text-[10px] font-bold">Invoices</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveView('debt-capital')}
+                className={`flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                  activeView === 'debt-capital'
+                    ? 'text-[#0F5132]'
+                    : 'text-gray-400 hover:text-gray-600'
+                }`}
+              >
+                <Landmark className="w-5 h-5" />
+                <span className="text-[10px] font-bold whitespace-nowrap">
+                  Debt &amp; Cap
+                </span>
               </button>
 
               <button
@@ -2470,12 +2664,12 @@ function AppContent() {
                 onClick={() => setActiveView('profile')}
                 className={`flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
                   activeView === 'profile'
-                    ? 'text-[#489E44]'
+                    ? 'text-[#0F5132]'
                     : 'text-gray-400 hover:text-gray-600'
                 }`}
               >
                 <User className="w-5 h-5" />
-                <span className="text-[11px] font-bold">Profile</span>
+                <span className="text-[10px] font-bold">Profile</span>
               </button>
             </div>
           </nav>

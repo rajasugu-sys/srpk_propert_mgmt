@@ -228,6 +228,81 @@ export interface ExpenseRecord {
   created_by: string;
 }
 
+export type WealthOwner = 'Common' | 'Mom' | 'Karthik';
+
+export type FundPurposeCategory =
+  | 'Property Construction'
+  | 'Debt / Lease Settlement'
+  | 'Investment / Savings'
+  | 'Medical / Emergency'
+  | 'Personal / Other';
+
+export type WealthStatus = 'Active' | 'Settled';
+
+export interface GoldLoanRecord {
+  id: string;
+  lender_name: string;
+  account_number: string;
+  owner: WealthOwner;
+  purpose_category: FundPurposeCategory;
+  purpose_note: string;
+  gold_weight_grams: number;
+  initial_principal: number;
+  principal_amount: number;
+  interest_rate_pct: number;
+  monthly_interest: number;
+  renewal_date: string; // YYYY-MM-DD
+  status: WealthStatus;
+  last_interest_paid_date?: string | null;
+  updated_at?: string;
+}
+
+export interface ChitFundRecord {
+  id: string;
+  chit_name: string;
+  account_number: string;
+  organizer: string;
+  owner: WealthOwner;
+  purpose_category: FundPurposeCategory;
+  purpose_note: string;
+  total_value: number;
+  monthly_installment: number;
+  total_months: number;
+  paid_months: number;
+  total_paid: number;
+  dividend_earned: number;
+  is_prized: boolean;
+  prized_amount?: number;
+  next_due_date: string; // YYYY-MM-DD
+  status: WealthStatus;
+  updated_at?: string;
+}
+
+export type FamilyCapitalEntryType = 'Capital Put In' | 'Personal Borrowing';
+
+export interface FamilyCapitalRecord {
+  id: string;
+  person_or_source: string;
+  entry_type: FamilyCapitalEntryType;
+  owner: WealthOwner;
+  purpose_category: FundPurposeCategory;
+  purpose_note: string;
+  total_amount: number;
+  remaining_amount: number;
+  entry_date: string; // YYYY-MM-DD
+  interest_rate_pct?: number;
+  status: WealthStatus;
+  updated_at?: string;
+}
+
+export interface LeaseAllocationRecord {
+  tenant_id: string;
+  owner: WealthOwner;
+  purpose_category: FundPurposeCategory;
+  purpose_note: string;
+  updated_at?: string;
+}
+
 export interface EstateDataset {
   properties: PropertyHouse[];
   units: Unit[];
@@ -236,6 +311,10 @@ export interface EstateDataset {
   utilityReadings: UtilityReading[];
   invoices: InvoiceRecord[];
   expenses: ExpenseRecord[];
+  goldLoans?: GoldLoanRecord[];
+  chitFunds?: ChitFundRecord[];
+  familyCapital?: FamilyCapitalRecord[];
+  leaseAllocations?: LeaseAllocationRecord[];
   settings: AppSettings;
 }
 
@@ -249,5 +328,6 @@ export type AppView =
   | 'invoices'
   | 'expenses'
   | 'add-expense'
+  | 'debt-capital'
   | 'announcements'
   | 'profile';

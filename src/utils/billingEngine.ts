@@ -1,7 +1,9 @@
 import type {
   CommonEbMode,
   EbCollectionMode,
+  InvoicePaymentRecord,
   InvoiceRecord,
+  PaymentMode,
   PropertyHouse,
   TenantRecord,
   Unit,
@@ -80,6 +82,123 @@ export function formatInvoicePaidDate(paidAt: string | null | undefined): string
     }
   }
   return raw;
+}
+
+export function formatShortPaymentDate(dateStr: string | null | undefined): string {
+  if (!dateStr || !String(dateStr).trim()) return '';
+  const raw = String(dateStr).trim();
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  if (isoMatch) {
+    const d = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+    if (!Number.isNaN(d.getTime())) {
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mmm = d.toLocaleDateString('en-US', { month: 'short' });
+      const yyyy = d.getFullYear();
+      return `${dd} ${mmm} ${yyyy}`;
+    }
+  }
+  return raw;
+}
+
+export const PAYMENT_MODE_OPTIONS: PaymentMode[] = [
+  'GPay',
+  'PhonePe',
+  'Credit',
+  'Cash',
+];
+
+export function normalizePaymentMode(raw: unknown): PaymentMode {
+  const s = String(raw || '').trim();
+  if (s === 'PhonePe' || s === 'Credit' || s === 'Cash' || s === 'GPay') {
+    return s;
+  }
+  return 'GPay';
+}
+
+export function sortInvoicePaymentsChronological(
+  payments: InvoicePaymentRecord[] | undefined | null
+): InvoicePaymentRecord[] {
+  if (!Array.isArray(payments) || payments.length === 0) return [];
+  return [...payments].sort((a, b) => {
+    const da = String(a.paid_date || '').slice(0, 10);
+    const db = String(b.paid_date || '').slice(0, 10);
+    if (da !== db) return da.localeCompare(db);
+    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  });
+}
+
+export function formatPaymentHistoryLine(payment: InvoicePaymentRecord): string {
+  const datePart = formatShortPaymentDate(payment.paid_date) || payment.paid_date;
+  const amountPart = formatINR(payment.amount_paid || 0);
+  const modePart = payment.payment_mode || 'GPay';
+  return `${datePart} – ${amountPart} (${modePart})`;
+}
+
+export interface BillingCycleSchedule {
+  billingMonth: string;
+  generatedBeforeIso: string;
+  reminderStartIso: string;
+  dueDateIso: string;
+  generatedBeforeLabel: string;
+  reminderStartLabel: string;
+  reminderStartFullLabel: string;
+  dueDateLabel: string;
+  dueDateShortLabel: string;
+  dueDateInvoiceLabel: string;
+  isReminderActive: boolean;
+  isPastDueDate: boolean;
+  isDueToday: boolean;
+}
+
+export function getBillingCycleSchedule(
+  billingMonth: string,
+  referenceDate: Date = new Date()
+): BillingCycleSchedule {
+  const [rawY, rawM] = String(billingMonth || '').split('-').map(Number);
+  const y = Number.isFinite(rawY) && rawY > 1900 ? rawY : referenceDate.getFullYear();
+  const m = Number.isFinite(rawM) && rawM >= 1 && rawM <= 12 ? rawM : referenceDate.getMonth() + 1;
+
+  // Bills for billingMonth (e.g. Nov 2026) are generated before 5th of following month (Dec 5),
+  // WhatsApp reminders start on 7th (Dec 7), and due date is ALWAYS 10th (Dec 10).
+  const nextMonthFirst = new Date(y, m, 1);
+  const ny = nextMonthFirst.getFullYear();
+  const nmIndex = nextMonthFirst.getMonth();
+  const nmStr = String(nmIndex + 1).padStart(2, '0');
+
+  const genDate = new Date(ny, nmIndex, 5);
+  const remDate = new Date(ny, nmIndex, 7);
+  const dueDate = new Date(ny, nmIndex, 10);
+
+  const startToday = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate()
+  );
+
+  const fmtMonthDayYear = (d: Date) =>
+    d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const fmtMonthDay = (d: Date) =>
+    d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const fmtDayMonthYear = (d: Date) =>
+    `${String(d.getDate()).padStart(2, '0')} ${d.toLocaleDateString('en-US', {
+      month: 'short',
+    })} ${d.getFullYear()}`;
+
+  return {
+    billingMonth,
+    generatedBeforeIso: `${ny}-${nmStr}-05`,
+    reminderStartIso: `${ny}-${nmStr}-07`,
+    dueDateIso: `${ny}-${nmStr}-10`,
+    generatedBeforeLabel: fmtMonthDayYear(genDate),
+    reminderStartLabel: fmtMonthDay(remDate),
+    reminderStartFullLabel: fmtMonthDayYear(remDate),
+    dueDateLabel: fmtMonthDayYear(dueDate),
+    dueDateShortLabel: fmtMonthDay(dueDate),
+    dueDateInvoiceLabel: fmtDayMonthYear(dueDate),
+    isReminderActive: startToday.getTime() >= remDate.getTime(),
+    isPastDueDate: startToday.getTime() > dueDate.getTime(),
+    isDueToday: startToday.getTime() === dueDate.getTime(),
+  };
 }
 
 export function buildDefaultWaterReference(params: {
@@ -267,6 +386,10 @@ export interface InvoiceBreakdownSummary {
   ebModeLabel: 'Unpaid' | 'Paid';
   ebPaidDateLabel: string;
   paidDateLabel: string;
+  paymentHistory: InvoicePaymentRecord[];
+  latestPaymentMode: PaymentMode | null;
+  dueDateIso: string;
+  dueDateLabel: string;
 }
 
 export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary {
@@ -302,14 +425,34 @@ export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary
       : computedBldgOthers;
 
   const totalAmount = rent + water + cleaning + motor + others + lastMonthBalance;
-  const paidAmount = Math.max(0, Math.round(inv.amount_paid || 0));
-  const pendingBalance = Math.max(0, totalAmount - paidAmount);
+  const paymentHistory = sortInvoicePaymentsChronological(inv.payment_history);
+  const historySum =
+    paymentHistory.length > 0
+      ? Math.round(
+          paymentHistory.reduce((sum, p) => sum + (Number(p.amount_paid) || 0), 0)
+        )
+      : null;
+  const paidAmount =
+    historySum !== null
+      ? Math.max(0, historySum)
+      : Math.max(0, Math.round(inv.amount_paid || 0));
+  const pendingBalance =
+    inv.payment_status === 'Paid & Closed'
+      ? 0
+      : Math.max(0, totalAmount - paidAmount);
   const eb = Math.round(inv.eb_amount || 0);
   const ebCollectionMode = resolveEbCollectionMode(inv);
   const ebModeLabel: 'Unpaid' | 'Paid' = ebCollectionMode;
   const ebPaidDateLabel =
     ebCollectionMode === 'Unpaid' ? '' : formatInvoicePaidDate(inv.eb_paid_date);
-  const paidDateLabel = formatInvoicePaidDate(inv.paid_at);
+  const latestPayment =
+    paymentHistory.length > 0 ? paymentHistory[paymentHistory.length - 1] : null;
+  const paidDateLabel = formatInvoicePaidDate(
+    latestPayment?.paid_date || inv.paid_date || inv.paid_at
+  );
+  const latestPaymentMode: PaymentMode | null =
+    latestPayment?.payment_mode || inv.payment_mode || null;
+  const schedule = getBillingCycleSchedule(inv.billing_month);
 
   return {
     rent,
@@ -326,6 +469,10 @@ export function getInvoiceBreakdown(inv: InvoiceRecord): InvoiceBreakdownSummary
     ebModeLabel,
     ebPaidDateLabel,
     paidDateLabel,
+    paymentHistory,
+    latestPaymentMode,
+    dueDateIso: schedule.dueDateIso,
+    dueDateLabel: schedule.dueDateLabel,
   };
 }
 
@@ -758,24 +905,32 @@ export function formatWhatsAppPnLReport(params: {
 }
 
 export interface InvoiceDueTiming {
-  isOverdue: boolean;
+  isPastDue: boolean;
   isDueSoon: boolean;
+  isReminderActive: boolean;
   label: string;
   dueDate: string;
+  dueDateLabel: string;
+  reminderStartLabel: string;
 }
 
 export function getInvoiceDueTiming(
   invoice: InvoiceRecord,
   referenceDate: Date = new Date()
 ): InvoiceDueTiming {
-  const dueDate = invoice.due_date || `${invoice.billing_month}-05`;
+  const schedule = getBillingCycleSchedule(invoice.billing_month, referenceDate);
   if (invoice.is_locked || invoice.balance_due <= 0) {
-    return { isOverdue: false, isDueSoon: false, label: 'Settled', dueDate };
+    return {
+      isPastDue: false,
+      isDueSoon: false,
+      isReminderActive: false,
+      label: 'Settled',
+      dueDate: schedule.dueDateIso,
+      dueDateLabel: schedule.dueDateLabel,
+      reminderStartLabel: schedule.reminderStartLabel,
+    };
   }
-  const parts = dueDate.split('-').map(Number);
-  if (parts.length !== 3 || parts.some(Number.isNaN)) {
-    return { isOverdue: false, isDueSoon: false, label: 'Due', dueDate };
-  }
+  const parts = schedule.dueDateIso.split('-').map(Number);
   const today = new Date(
     referenceDate.getFullYear(),
     referenceDate.getMonth(),
@@ -785,21 +940,35 @@ export function getInvoiceDueTiming(
   const diffDays = Math.ceil((due.getTime() - today.getTime()) / 86400000);
   if (diffDays < 0) {
     return {
-      isOverdue: true,
+      isPastDue: true,
       isDueSoon: false,
-      label: `Overdue ${Math.abs(diffDays)}d`,
-      dueDate,
+      isReminderActive: true,
+      label: `Due ${schedule.dueDateShortLabel}`,
+      dueDate: schedule.dueDateIso,
+      dueDateLabel: schedule.dueDateLabel,
+      reminderStartLabel: schedule.reminderStartLabel,
     };
   }
-  if (diffDays <= 5) {
+  if (diffDays === 0) {
     return {
-      isOverdue: false,
+      isPastDue: false,
       isDueSoon: true,
-      label: diffDays === 0 ? 'Due Today' : `Due in ${diffDays}d`,
-      dueDate,
+      isReminderActive: schedule.isReminderActive,
+      label: `Due Today (${schedule.dueDateShortLabel})`,
+      dueDate: schedule.dueDateIso,
+      dueDateLabel: schedule.dueDateLabel,
+      reminderStartLabel: schedule.reminderStartLabel,
     };
   }
-  return { isOverdue: false, isDueSoon: false, label: `Due ${dueDate}`, dueDate };
+  return {
+    isPastDue: false,
+    isDueSoon: diffDays <= 5,
+    isReminderActive: schedule.isReminderActive,
+    label: `Due ${schedule.dueDateShortLabel}`,
+    dueDate: schedule.dueDateIso,
+    dueDateLabel: schedule.dueDateLabel,
+    reminderStartLabel: schedule.reminderStartLabel,
+  };
 }
 
 export function toSqlBillingMonth(yyyyMm: string): string {
@@ -822,14 +991,26 @@ export function formatWhatsAppInvoiceMessage(
   senderSignature = 'SRKP Rental Management'
 ): string {
   const breakdown = getInvoiceBreakdown(inv);
+  const schedule = getBillingCycleSchedule(inv.billing_month);
   const monthLabel = formatFullMonthYearLabel(inv.billing_month);
   const invoiceNo = inv.invoice_number || inv.id;
+
+  const historyLines =
+    breakdown.paymentHistory.length > 0
+      ? [
+          `*Payment History:*`,
+          ...breakdown.paymentHistory.map(
+            (p) => `• ${formatPaymentHistoryLine(p)}`
+          ),
+        ]
+      : [];
 
   const lines = [
     `*${inv.property_name} — ${inv.unit_name}*`,
     `*Monthly Rental & Utility Invoice (${monthLabel})*`,
     `Invoice No: ${invoiceNo}`,
     `Tenant: *${inv.tenant_name}*`,
+    `Payment Due Date: *${schedule.dueDateInvoiceLabel}*`,
     `--------------------------------`,
     `• Monthly Rent: ${formatINR(breakdown.rent)}`,
     `• Water Sub-Meter (${inv.water_net_units.toLocaleString('en-IN')} L × ₹${inv.water_rate}/L): ${formatINR(breakdown.water)}`,
@@ -842,10 +1023,14 @@ export function formatWhatsAppInvoiceMessage(
     `--------------------------------`,
     `*Total Payable to Owner: ${formatINR(breakdown.totalAmount)}*`,
     `Status: *${inv.payment_status}*`,
+    ...historyLines,
     ...(breakdown.paidAmount > 0
+      ? [`Total Paid: ${formatINR(breakdown.paidAmount)}`]
+      : []),
+    ...(breakdown.pendingBalance > 0
       ? [
-          `Amount Paid: ${formatINR(breakdown.paidAmount)}`,
-          `Pending Balance: *${formatINR(breakdown.pendingBalance)}*`,
+          `*Pending Balance Due: ${formatINR(breakdown.pendingBalance)}*`,
+          `Kindly clear the pending balance by *${schedule.dueDateInvoiceLabel}*.`,
         ]
       : []),
     ``,

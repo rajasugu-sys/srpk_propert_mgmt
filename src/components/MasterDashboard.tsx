@@ -39,6 +39,7 @@ import {
   formatInvoiceExportFileName,
   formatTenureReminderWhatsApp,
   formatUnitEbDisplay,
+  getBillingCycleSchedule,
   getInvoiceBreakdown,
   getRecentBillingMonthOptions,
   getTenureRemainingInfo,
@@ -82,7 +83,7 @@ interface MasterDashboardProps {
   senderSignature?: string;
 }
 
-type WatchlistTab = 'past_due' | 'tenure';
+type WatchlistTab = 'unpaid' | 'tenure';
 type MobileBottomTab = 'actions' | 'houses' | 'watchlist';
 
 const AVATAR_PALETTES = [
@@ -130,14 +131,6 @@ function getShortMonthWord(yyyyMm: string): string {
   return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short' });
 }
 
-function getOverdueDaysForInvoice(inv: InvoiceRecord, today: Date): number {
-  const dueStr = inv.due_date || `${inv.billing_month}-05`;
-  const due = parseIsoDateLocal(dueStr);
-  if (!due) return 0;
-  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  return Math.floor((startToday.getTime() - due.getTime()) / 86400000);
-}
-
 interface TenantTenureItem {
   tenant: TenantRecord;
   property?: PropertyHouse;
@@ -176,13 +169,17 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   senderSignature = 'SRKP Rental Management',
 }) => {
   const { isDesktopLayout } = useLayoutMode();
-  const [watchlistTab, setWatchlistTab] = useState<WatchlistTab>('past_due');
+  const [watchlistTab, setWatchlistTab] = useState<WatchlistTab>('unpaid');
   const [mobileBottomTab, setMobileBottomTab] = useState<MobileBottomTab>('actions');
   const [showAlertsModal, setShowAlertsModal] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
 
   const today = useMemo(() => new Date(), []);
+  const cycleSchedule = useMemo(
+    () => getBillingCycleSchedule(billingMonth, today),
+    [billingMonth, today]
+  );
 
   const todayFormatted = useMemo(() => {
     return today.toLocaleDateString('en-US', {
@@ -305,13 +302,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     let totalBilled = 0;
     let totalCollected = 0;
     let totalPending = 0;
-    let openCycleAmount = 0;
-    let overdueGt30Amount = 0;
 
     const unpaidList: Array<{
       invoice: InvoiceRecord;
       pendingBalance: number;
-      overdueDays: number;
     }> = [];
     const unpaidHouseIds = new Set<string>();
 
@@ -325,24 +319,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
       if (pending > 0) {
         unpaidHouseIds.add(inv.property_id);
-        const overdueDays = getOverdueDaysForInvoice(inv, today);
-        if (overdueDays > 30) {
-          overdueGt30Amount += pending;
-        } else {
-          openCycleAmount += pending;
-        }
         unpaidList.push({
           invoice: inv,
           pendingBalance: pending,
-          overdueDays,
         });
       }
     });
 
-    unpaidList.sort((a, b) => {
-      if (b.overdueDays !== a.overdueDays) return b.overdueDays - a.overdueDays;
-      return b.pendingBalance - a.pendingBalance;
-    });
+    unpaidList.sort((a, b) => b.pendingBalance - a.pendingBalance);
 
     const projectedMonthlyRent = activeTenants.reduce(
       (sum, t) =>
@@ -370,12 +354,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
 
     const collectedBarPct =
       totalBilled > 0 ? Math.min(100, (totalCollected / totalBilled) * 100) : 0;
-    const openCycleBarPct =
-      totalBilled > 0 ? Math.min(100 - collectedBarPct, (openCycleAmount / totalBilled) * 100) : 0;
-    const overdueBarPct =
-      totalBilled > 0
-        ? Math.max(0, 100 - collectedBarPct - openCycleBarPct)
-        : 0;
+    const unpaidBarPct =
+      totalBilled > 0 ? Math.max(0, 100 - collectedBarPct) : 0;
 
     return {
       monthInvoicesCount: monthInvoices.length,
@@ -384,8 +364,6 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       totalCollected,
       collectedPct,
       totalPending,
-      openCycleAmount,
-      overdueGt30Amount,
       unpaidCount: unpaidList.length,
       unpaidHouseCount: unpaidHouseIds.size,
       unpaidList,
@@ -393,10 +371,9 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       expenseCount: monthExpenses.length,
       netBalance,
       collectedBarPct,
-      openCycleBarPct,
-      overdueBarPct,
+      unpaidBarPct,
     };
-  }, [invoices, expenses, billingMonth, selectedPropertyId, activeTenants, today]);
+  }, [invoices, expenses, billingMonth, selectedPropertyId, activeTenants]);
 
   // Per-house summary for P&L strip and Property-Wise Portfolio Health table
   const houseHealthRows = useMemo(() => {
@@ -414,14 +391,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
       );
 
       let billed = 0;
-      let pastDue = 0;
+      let unpaidAmount = 0;
       let unpaidCount = 0;
 
       propInvoices.forEach((inv) => {
         const b = getInvoiceBreakdown(inv);
         billed += b.totalAmount;
         if (b.pendingBalance > 0) {
-          pastDue += b.pendingBalance;
+          unpaidAmount += b.pendingBalance;
           unpaidCount += 1;
         }
       });
@@ -456,7 +433,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
         totalUnitsCount,
         occupancyPct,
         billed,
-        pastDue,
+        unpaidAmount,
         unpaidCount,
         houseExpense,
         houseNet: billed - houseExpense,
@@ -729,7 +706,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               </div>
             </button>
 
-            {/* 3. Past Due */}
+            {/* 3. Unpaid */}
             <button
               type="button"
               onClick={onOpenInvoices}
@@ -737,7 +714,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-500">
-                  Past Due
+                  Unpaid
                 </span>
                 <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-50 text-rose-600">
                   <FileText className="w-4 h-4" />
@@ -758,7 +735,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 </span>
               </div>
               <div className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums truncate">
-                {formatINR(financialStats.overdueGt30Amount)} overdue &gt;30 days
+                Due {cycleSchedule.dueDateLabel}
               </div>
             </button>
 
@@ -909,16 +886,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                           style={{ width: `${financialStats.collectedBarPct}%` }}
                         />
                       )}
-                      {financialStats.openCycleBarPct > 0 && (
-                        <div
-                          className="h-full bg-[#B45309] transition-all"
-                          style={{ width: `${financialStats.openCycleBarPct}%` }}
-                        />
-                      )}
-                      {financialStats.overdueBarPct > 0 && (
+                      {financialStats.unpaidBarPct > 0 && (
                         <div
                           className="h-full bg-[#DC2626] transition-all"
-                          style={{ width: `${financialStats.overdueBarPct}%` }}
+                          style={{ width: `${financialStats.unpaidBarPct}%` }}
                         />
                       )}
                     </>
@@ -931,11 +902,9 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   <span className="text-[#15803D]">
                     Collected: {formatINR(financialStats.totalCollected)}
                   </span>
-                  <span className="text-[#B45309]">
-                    Open Cycle: {formatINR(financialStats.openCycleAmount)}
-                  </span>
                   <span className="text-[#DC2626]">
-                    Overdue &gt;30d: {formatINR(financialStats.overdueGt30Amount)}
+                    Unpaid (Due {cycleSchedule.dueDateLabel}):{' '}
+                    {formatINR(financialStats.totalPending)}
                   </span>
                 </div>
               </div>
@@ -994,18 +963,26 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                               {financialStats.unpaidCount === 1 ? '' : 's'}
                             </div>
                             <div className="text-[11px] text-slate-500 truncate font-mono tabular-nums">
-                              {formatINR(financialStats.totalPending)} pending across{' '}
-                              {financialStats.unpaidHouseCount} house
-                              {financialStats.unpaidHouseCount === 1 ? '' : 's'}
+                              {formatINR(financialStats.totalPending)} pending · Due{' '}
+                              {cycleSchedule.dueDateShortLabel} ·{' '}
+                              {cycleSchedule.isReminderActive
+                                ? `Reminders active (from ${cycleSchedule.reminderStartLabel})`
+                                : `Reminders start ${cycleSchedule.reminderStartLabel}`}
                             </div>
                           </div>
                         </div>
                         <button
                           type="button"
                           onClick={onOpenInvoices}
-                          className="rounded-lg bg-[#0F763E] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#0B5D30] cursor-pointer whitespace-nowrap shrink-0"
+                          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                            cycleSchedule.isReminderActive
+                              ? 'bg-[#0F763E] text-white hover:bg-[#0B5D30]'
+                              : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          }`}
                         >
-                          Send WhatsApp
+                          {cycleSchedule.isReminderActive
+                            ? 'Send WhatsApp'
+                            : `Starts ${cycleSchedule.reminderStartLabel}`}
                         </button>
                       </div>
                     )}
@@ -1098,7 +1075,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
             </section>
           </div>
 
-          {/* Bottom Row: Property-Wise Portfolio Health (7 cols) + Past Due & Tenure Watchlist (5 cols) */}
+          {/* Bottom Row: Property-Wise Portfolio Health (7 cols) + Unpaid Invoices & Tenure Watchlist (5 cols) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
             {/* Left: Property-Wise Portfolio Health */}
             <section className="lg:col-span-7 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
@@ -1128,7 +1105,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                         <th className="py-2.5 pr-3">Property</th>
                         <th className="py-2.5 px-3">Occupancy</th>
                         <th className="py-2.5 px-3 text-right">Billed</th>
-                        <th className="py-2.5 pl-3 text-right">Past Due</th>
+                        <th className="py-2.5 pl-3 text-right">Unpaid</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
@@ -1165,10 +1142,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                           </td>
                           <td
                             className={`py-3 pl-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${
-                              row.pastDue > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
+                              row.unpaidAmount > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
                             }`}
                           >
-                            {formatINR(row.pastDue)}
+                            {formatINR(row.unpaidAmount)}
                           </td>
                         </tr>
                       ))}
@@ -1201,30 +1178,30 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               </div>
             </section>
 
-            {/* Right: Past Due & Tenure Watchlist */}
+            {/* Right: Unpaid Invoices & Tenure Watchlist */}
             <section className="lg:col-span-5 rounded-2xl border border-slate-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
               <div>
                 <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-slate-100">
                   <div className="min-w-0">
                     <h3 className="text-sm font-extrabold text-slate-900">
-                      Past Due &amp; Tenure Watchlist
+                      Unpaid Invoices &amp; Tenure Watchlist
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Urgent payment follow-ups and upcoming lease renewals
+                      Payment follow-ups (Due {cycleSchedule.dueDateLabel}) and lease renewals
                     </p>
                   </div>
 
                   <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setWatchlistTab('past_due')}
+                      onClick={() => setWatchlistTab('unpaid')}
                       className={`rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
-                        watchlistTab === 'past_due'
+                        watchlistTab === 'unpaid'
                           ? 'bg-white text-slate-900 shadow-2xs'
                           : 'text-slate-500 hover:text-slate-800'
                       }`}
                     >
-                      Past Due ({financialStats.unpaidCount})
+                      Unpaid ({financialStats.unpaidCount})
                     </button>
                     <button
                       type="button"
@@ -1240,26 +1217,22 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   </div>
                 </div>
 
-                {watchlistTab === 'past_due' ? (
+                {watchlistTab === 'unpaid' ? (
                   financialStats.unpaidList.length === 0 ? (
                     <div className="py-10 text-center text-xs text-slate-500">
                       All {monthLabel} invoices are settled.
                     </div>
                   ) : (
                     <div className="divide-y divide-slate-100">
-                      {financialStats.unpaidList.slice(0, 4).map(({ invoice, pendingBalance, overdueDays }) => {
+                      {financialStats.unpaidList.slice(0, 4).map(({ invoice, pendingBalance }) => {
                         const badgeText =
-                          overdueDays > 0
-                            ? `${overdueDays}d overdue`
-                            : overdueDays === 0
-                              ? 'Due today'
-                              : `Due in ${Math.abs(overdueDays)}d`;
+                          invoice.payment_status === 'Partially Paid'
+                            ? `Part-Paid · Due ${cycleSchedule.dueDateShortLabel}`
+                            : `Due ${cycleSchedule.dueDateShortLabel}`;
                         const badgeCls =
-                          overdueDays > 30
-                            ? 'bg-rose-50 text-rose-700 border-rose-200'
-                            : overdueDays > 0
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : 'bg-slate-100 text-slate-700 border-slate-200';
+                          invoice.payment_status === 'Partially Paid'
+                            ? 'bg-sky-50 text-sky-700 border-sky-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200';
                         const waHref = buildWhatsAppInvoiceShareUrl(
                           invoice,
                           senderSignature
@@ -1300,7 +1273,11 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                                   href={waHref}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-emerald-50 hover:border-emerald-200 hover:text-[#0F763E] whitespace-nowrap"
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold whitespace-nowrap ${
+                                    cycleSchedule.isReminderActive
+                                      ? 'border-emerald-300 bg-emerald-50 text-[#0F763E] hover:bg-emerald-100'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                  }`}
                                 >
                                   Remind
                                 </a>
@@ -1524,7 +1501,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                 </div>
               </button>
 
-              {/* Past Due */}
+              {/* Unpaid */}
               <button
                 type="button"
                 onClick={onOpenInvoices}
@@ -1532,7 +1509,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="text-xs font-medium text-slate-500">
-                    Past Due
+                    Unpaid
                   </span>
                   <div className="flex h-6 w-6 items-center justify-center rounded-md bg-rose-50 text-rose-600">
                     <FileText className="w-3.5 h-3.5" />
@@ -1548,7 +1525,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   {formatINR(financialStats.totalPending)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500 truncate">
-                  {financialStats.unpaidCount} unpaid
+                  {financialStats.unpaidCount} unpaid · Due {cycleSchedule.dueDateShortLabel}
                 </div>
               </button>
 
@@ -1775,20 +1752,18 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                           style={{ width: `${financialStats.collectedBarPct}%` }}
                         />
                       )}
-                      {financialStats.openCycleBarPct > 0 && (
-                        <div
-                          className="h-full bg-[#B45309]"
-                          style={{ width: `${financialStats.openCycleBarPct}%` }}
-                        />
-                      )}
-                      {financialStats.overdueBarPct > 0 && (
+                      {financialStats.unpaidBarPct > 0 && (
                         <div
                           className="h-full bg-[#DC2626]"
-                          style={{ width: `${financialStats.overdueBarPct}%` }}
+                          style={{ width: `${financialStats.unpaidBarPct}%` }}
                         />
                       )}
                     </>
                   )}
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+                  <span>Unpaid: {formatINR(financialStats.totalPending)}</span>
+                  <span>Due {cycleSchedule.dueDateShortLabel}</span>
                 </div>
               </div>
             </div>
@@ -1846,16 +1821,25 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                               {financialStats.unpaidCount} Unpaid {shortMonthWord} Invoice
                               {financialStats.unpaidCount === 1 ? '' : 's'}
                             </div>
-                            <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                              {formatINR(financialStats.totalPending)} pending
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
+                              {formatINR(financialStats.totalPending)} pending ·{' '}
+                              {cycleSchedule.isReminderActive
+                                ? `Due ${cycleSchedule.dueDateShortLabel} · Active`
+                                : `Reminders start ${cycleSchedule.reminderStartLabel}`}
                             </div>
                           </div>
                           <button
                             type="button"
                             onClick={onOpenInvoices}
-                            className="rounded-xl bg-[#0C5E2D] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#094922] cursor-pointer whitespace-nowrap shrink-0"
+                            className={`rounded-xl px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                              cycleSchedule.isReminderActive
+                                ? 'bg-[#0C5E2D] text-white hover:bg-[#094922]'
+                                : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                            }`}
                           >
-                            WhatsApp
+                            {cycleSchedule.isReminderActive
+                              ? 'WhatsApp'
+                              : `Starts ${cycleSchedule.reminderStartLabel}`}
                           </button>
                         </div>
                       )}
@@ -1961,10 +1945,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                         </div>
                         <div
                           className={`text-[11px] font-bold ${
-                            row.pastDue > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
+                            row.unpaidAmount > 0 ? 'text-[#DC2626]' : 'text-emerald-700'
                           }`}
                         >
-                          Due: {formatINR(row.pastDue)}
+                          Unpaid: {formatINR(row.unpaidAmount)}
                         </div>
                       </div>
                     </div>
@@ -1977,14 +1961,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setWatchlistTab('past_due')}
+                      onClick={() => setWatchlistTab('unpaid')}
                       className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
-                        watchlistTab === 'past_due'
+                        watchlistTab === 'unpaid'
                           ? 'border-[#0C5E2D] bg-emerald-50 text-[#0C5E2D]'
                           : 'border-slate-200 bg-white text-slate-600'
                       }`}
                     >
-                      Past Due ({financialStats.unpaidCount})
+                      Unpaid ({financialStats.unpaidCount})
                     </button>
                     <button
                       type="button"
@@ -1999,14 +1983,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                     </button>
                   </div>
 
-                  {watchlistTab === 'past_due' ? (
+                  {watchlistTab === 'unpaid' ? (
                     financialStats.unpaidList.length === 0 ? (
                       <div className="py-6 text-center text-xs text-slate-500">
                         All {monthLabel} invoices are settled.
                       </div>
                     ) : (
                       <div className="divide-y divide-slate-100">
-                        {financialStats.unpaidList.slice(0, 5).map(({ invoice, pendingBalance, overdueDays }) => (
+                        {financialStats.unpaidList.slice(0, 5).map(({ invoice, pendingBalance }) => (
                           <div
                             key={invoice.id}
                             className="py-2.5 flex items-center justify-between gap-2"
@@ -2016,17 +2000,17 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                                 <span className="text-xs font-bold text-slate-900 truncate">
                                   {invoice.tenant_name}
                                 </span>
-                                {overdueDays > 0 && (
-                                  <span
-                                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
-                                      overdueDays > 30
-                                        ? 'bg-rose-50 text-rose-700'
-                                        : 'bg-amber-50 text-amber-800'
-                                    }`}
-                                  >
-                                    {overdueDays}d overdue
-                                  </span>
-                                )}
+                                <span
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                    invoice.payment_status === 'Partially Paid'
+                                      ? 'bg-sky-50 text-sky-700'
+                                      : 'bg-amber-50 text-amber-800'
+                                  }`}
+                                >
+                                  {invoice.payment_status === 'Partially Paid'
+                                    ? 'Part-Paid'
+                                    : `Due ${cycleSchedule.dueDateShortLabel}`}
+                                </span>
                               </div>
                               <div className="text-[11px] text-slate-500 truncate">
                                 {invoice.property_name} · {invoice.floor || invoice.unit_name}
@@ -2041,7 +2025,11 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                                   href={buildWhatsAppInvoiceShareUrl(invoice, senderSignature)}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800"
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                                    cycleSchedule.isReminderActive
+                                      ? 'border-emerald-300 bg-emerald-50 text-[#0C5E2D]'
+                                      : 'border-slate-200 bg-white text-slate-800'
+                                  }`}
                                 >
                                   Remind
                                 </a>

@@ -4,6 +4,7 @@ import {
   buildDefaultWaterReference,
   formatFullMonthYearLabel,
   formatINR,
+  formatShortPaymentDate,
   formatUnitEbDisplay,
   getInvoiceBreakdown,
 } from '../utils/billingEngine';
@@ -54,8 +55,11 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
     others: othersAmount,
     lastMonthBalance,
     totalAmount,
+    paidAmount,
+    pendingBalance,
     eb: ebBillAmount,
     paidDateLabel,
+    paymentHistory,
   } = getInvoiceBreakdown(invoice);
 
   const waterRef =
@@ -234,27 +238,99 @@ export const InvoiceImageTemplate: React.FC<InvoiceImageTemplateProps> = ({
             </td>
           </tr>
 
-          {/* Row 11: Paid Date (Blank when unpaid) */}
-          <tr>
-            <td
-              style={{
-                ...CELL_BASE,
-                backgroundColor: '#FFFF00',
-                fontWeight: 700,
-              }}
-            >
-              Paid Date
-            </td>
-            <td
-              style={{
-                ...AMOUNT_CELL,
-                backgroundColor: '#FFC000',
-                fontWeight: 700,
-              }}
-            >
-              {paidDateLabel || '\u00A0'}
-            </td>
-          </tr>
+          {/* Row 11+: Chronological Partial Payment History or Paid Date */}
+          {paymentHistory.length > 0 ? (
+            <>
+              {paymentHistory.map((payment) => (
+                <tr key={payment.id}>
+                  <td
+                    style={{
+                      ...CELL_BASE,
+                      backgroundColor: '#F0FDF4',
+                      fontWeight: 600,
+                      fontSize: '12px',
+                    }}
+                  >
+                    Paid ({formatShortPaymentDate(payment.paid_date)} ·{' '}
+                    {payment.payment_mode})
+                  </td>
+                  <td
+                    style={{
+                      ...AMOUNT_CELL,
+                      backgroundColor: '#F0FDF4',
+                      fontWeight: 700,
+                      fontSize: '12px',
+                    }}
+                  >
+                    {formatINR(payment.amount_paid)}
+                  </td>
+                </tr>
+              ))}
+              <tr>
+                <td
+                  style={{
+                    ...CELL_BASE,
+                    backgroundColor: '#FFFF00',
+                    fontWeight: 700,
+                  }}
+                >
+                  Total Paid
+                </td>
+                <td
+                  style={{
+                    ...AMOUNT_CELL,
+                    backgroundColor: '#FFC000',
+                    fontWeight: 700,
+                  }}
+                >
+                  {formatINR(paidAmount)}
+                </td>
+              </tr>
+              {pendingBalance > 0 && (
+                <tr>
+                  <td
+                    style={{
+                      ...CELL_BASE,
+                      fontWeight: 700,
+                      color: '#C00000',
+                    }}
+                  >
+                    Balance Due
+                  </td>
+                  <td
+                    style={{
+                      ...AMOUNT_CELL,
+                      fontWeight: 700,
+                      color: '#C00000',
+                    }}
+                  >
+                    {formatINR(pendingBalance)}
+                  </td>
+                </tr>
+              )}
+            </>
+          ) : (
+            <tr>
+              <td
+                style={{
+                  ...CELL_BASE,
+                  backgroundColor: '#FFFF00',
+                  fontWeight: 700,
+                }}
+              >
+                Paid Date
+              </td>
+              <td
+                style={{
+                  ...AMOUNT_CELL,
+                  backgroundColor: '#FFC000',
+                  fontWeight: 700,
+                }}
+              >
+                {paidDateLabel || '\u00A0'}
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

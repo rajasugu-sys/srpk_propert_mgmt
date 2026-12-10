@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable';
 import type { InvoiceRecord, PropertyHouse, Unit } from '../types/estate';
 import {
   formatBillingMonthLabel,
+  formatPaymentHistoryLine,
   formatUnitEbDisplay,
   getFloorOrder,
   getInvoiceBreakdown,
@@ -138,9 +139,16 @@ export function exportInvoicesSummaryPdf({
       ebDisplay && ebDisplay !== 'N/A' ? ebDisplay : '',
     ].filter(Boolean);
 
-    const statusDateCell = b.paidDateLabel
-      ? `${inv.payment_status}\n${b.paidDateLabel}`
-      : inv.payment_status;
+    const historyLines =
+      b.paymentHistory.length > 0
+        ? b.paymentHistory.map((p) => formatPaymentHistoryLine(p))
+        : b.paidDateLabel
+          ? [b.paidDateLabel]
+          : [];
+    const statusDateCell =
+      historyLines.length > 0
+        ? `${inv.payment_status}\n${historyLines.join('\n')}`
+        : inv.payment_status;
 
     return [
       `${inv.tenant_name}\n${formatBillingMonthLabel(inv.billing_month)}`,

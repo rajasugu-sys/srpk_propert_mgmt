@@ -90,9 +90,35 @@ CREATE TABLE IF NOT EXISTS public.invoices (
   water_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
   maintenance_share NUMERIC(12, 2) NOT NULL DEFAULT 0,
   total_payable NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  balance_due NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  paid_date DATE,
+  payment_mode TEXT,
+  payment_notes TEXT NOT NULL DEFAULT '',
   payment_status TEXT NOT NULL DEFAULT 'Unpaid',
   CONSTRAINT uq_invoice_tenant_month UNIQUE (tenant_id, billing_month)
 );
+
+ALTER TABLE public.invoices ADD COLUMN IF NOT EXISTS amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0;
+ALTER TABLE public.invoices ADD COLUMN IF NOT EXISTS balance_due NUMERIC(12, 2) NOT NULL DEFAULT 0;
+ALTER TABLE public.invoices ADD COLUMN IF NOT EXISTS paid_date DATE;
+ALTER TABLE public.invoices ADD COLUMN IF NOT EXISTS payment_mode TEXT;
+ALTER TABLE public.invoices ADD COLUMN IF NOT EXISTS payment_notes TEXT NOT NULL DEFAULT '';
+
+-- 6b. Invoice Payments Table (append-only chronological payment history per invoice)
+CREATE TABLE IF NOT EXISTS public.invoice_payments (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  invoice_id TEXT NOT NULL REFERENCES public.invoices(id) ON DELETE CASCADE,
+  amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  payment_mode TEXT NOT NULL DEFAULT 'GPay' CHECK (payment_mode IN ('GPay', 'PhonePe', 'Credit', 'Cash')),
+  paid_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  status TEXT NOT NULL DEFAULT 'Partially Paid' CHECK (status IN ('Partially Paid', 'Partially Paid & Closed', 'Paid & Closed')),
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_payments_invoice_date
+  ON public.invoice_payments (invoice_id, paid_date ASC, created_at ASC);
 
 -- 7. Expenses Table (for Expenses & Add Expenses screen)
 CREATE TABLE IF NOT EXISTS public.expenses (
@@ -130,6 +156,7 @@ ALTER TABLE public.tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.maintenance_bills ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.utility_readings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.invoice_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.expenses ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Authenticated read settings" ON public.settings;
@@ -176,6 +203,13 @@ CREATE POLICY "Authenticated manage utility_readings"
 DROP POLICY IF EXISTS "Authenticated manage invoices" ON public.invoices;
 CREATE POLICY "Authenticated manage invoices"
   ON public.invoices FOR ALL
+  TO authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Authenticated manage invoice_payments" ON public.invoice_payments;
+CREATE POLICY "Authenticated manage invoice_payments"
+  ON public.invoice_payments FOR ALL
   TO authenticated
   USING (true)
   WITH CHECK (true);

@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Lock,
+  MessageCircle,
   Pencil,
   Plus,
   Printer,
@@ -28,14 +29,17 @@ import {
   EbCollectionMode,
   HouseMaintenanceBill,
   InvoiceRecord,
+  PaymentMode,
   PaymentStatus,
   PropertyHouse,
   TenantRecord,
   Unit,
   UtilityReading,
 } from '../types/estate';
+import type { InvoicePaymentEventInput } from '../services/supabaseData';
 import {
   buildDefaultWaterReference,
+  buildWhatsAppInvoiceShareUrl,
   calculateUnitBuildingShares,
   computeWaterConsumptionAndCost,
   DEFAULT_WATER_RATE,
@@ -43,14 +47,19 @@ import {
   formatFullMonthYearLabel,
   formatINR,
   formatInvoiceExportFileName,
+  formatPaymentHistoryLine,
+  formatShortPaymentDate,
   formatUnitEbDisplay,
+  getBillingCycleSchedule,
   getInvoiceBreakdown,
   getRecentBillingMonthOptions,
   getUnitDisplayName,
   getUnitOriginalName,
   isInvoiceLockedStatus,
+  normalizePaymentMode,
   normalizeWaterRate,
   normalizeWhatsAppDigits,
+  PAYMENT_MODE_OPTIONS,
   resolveEbCollectionMode,
 } from '../utils/billingEngine';
 import { exportInvoicesSummaryPdf } from '../utils/invoicePdfExport';
@@ -89,7 +98,10 @@ interface InvoicesViewProps {
   onChangeSelectedPropertyId: (propertyId: string) => void;
   onChangeBillingMonth: (month: string) => void;
   onCreateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
-  onUpdateInvoice: (invoice: InvoiceRecord) => Promise<boolean> | boolean | void;
+  onUpdateInvoice: (
+    invoice: InvoiceRecord,
+    paymentEvent?: InvoicePaymentEventInput | null
+  ) => Promise<boolean> | boolean | void;
   onSyncUnpaidInvoices?: (
     billingMonth: string,
     selectedPropertyId: string
@@ -163,8 +175,11 @@ async function renderInvoiceToCanvasBlob(
     others,
     lastMonthBalance,
     totalAmount,
+    paidAmount,
+    pendingBalance,
     eb,
     paidDateLabel,
+    paymentHistory,
   } = getInvoiceBreakdown(invoice);
 
   const waterRef =
@@ -193,10 +208,55 @@ async function renderInvoiceToCanvasBlob(
     leftBg: string;
     rightBg?: string;
     leftColor?: string;
+    rightColor?: string;
     boldLeft?: boolean;
     boldRight?: boolean;
     fontSize?: number;
   };
+
+  const paymentRows: CanvasRow[] =
+    paymentHistory.length > 0
+      ? [
+          ...paymentHistory.map((p) => ({
+            left: `Paid (${formatShortPaymentDate(p.paid_date)} · ${p.payment_mode})`,
+            right: formatINR(p.amount_paid),
+            leftBg: '#FFFFFF',
+            rightBg: '#FFFFFF',
+            boldRight: true,
+          })),
+          {
+            left: 'Total Paid',
+            right: formatINR(paidAmount),
+            leftBg: '#FFFF00',
+            rightBg: '#FFC000',
+            boldLeft: true,
+            boldRight: true,
+          },
+          ...(pendingBalance > 0
+            ? [
+                {
+                  left: 'Balance Due',
+                  right: formatINR(pendingBalance),
+                  leftBg: '#FEE2E2',
+                  rightBg: '#FECACA',
+                  leftColor: '#B91C1C',
+                  rightColor: '#B91C1C',
+                  boldLeft: true,
+                  boldRight: true,
+                },
+              ]
+            : []),
+        ]
+      : [
+          {
+            left: 'Paid Date',
+            right: paidDateLabel || '',
+            leftBg: '#FFFF00',
+            rightBg: '#FFC000',
+            boldLeft: true,
+            boldRight: true,
+          },
+        ];
 
   const rows: CanvasRow[] = [
     {
@@ -282,14 +342,7 @@ async function renderInvoiceToCanvasBlob(
       rightBg: '#FFFFFF',
       boldRight: true,
     },
-    {
-      left: 'Paid Date',
-      right: paidDateLabel || '',
-      leftBg: '#FFFF00',
-      rightBg: '#FFC000',
-      boldLeft: true,
-      boldRight: true,
-    },
+    ...paymentRows,
   ];
 
   const measureCanvas = document.createElement('canvas');
@@ -367,7 +420,7 @@ async function renderInvoiceToCanvasBlob(
       });
 
       if (row.right) {
-        ctx.fillStyle = '#000000';
+        ctx.fillStyle = row.rightColor || '#000000';
         ctx.font = `${row.boldRight ? '700' : '600'} ${row.fSize}px Arial, Helvetica, sans-serif`;
         ctx.fillText(row.right, x0 + col1Width + col2Width / 2, y + row.height / 2);
       }
@@ -465,11 +518,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const invoiceCaptureRef = useRef<HTMLDivElement | null>(null);
 
-  // Edit / Update Status Modal state (only payment statuses, EB mode & dates are editable)
+  // Edit / Update Status Modal state (payment mode, installment payments, EB mode & dates)
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [editStatus, setEditStatus] = useState<PaymentStatus>('Unpaid');
-  const [editAmountPaid, setEditAmountPaid] = useState<string>('0');
+  const [editInstallmentAmount, setEditInstallmentAmount] = useState<string>('');
   const [editPaidDate, setEditPaidDate] = useState<string>('');
+  const [editPaymentMode, setEditPaymentMode] = useState<PaymentMode>('GPay');
+  const [editPaymentNotes, setEditPaymentNotes] = useState<string>('');
   const [editEbCollectionMode, setEditEbCollectionMode] =
     useState<EbCollectionMode>('Unpaid');
   const [editEbPaidDate, setEditEbPaidDate] = useState<string>('');
@@ -691,6 +746,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       motor_bill_amount: motorBillAmount,
       others_amount: othersAmount,
       generated_at: new Date().toISOString(),
+      due_date: getBillingCycleSchedule(billingMonth).dueDateIso,
       paid_at: null,
       closed_at: null,
     };
@@ -817,11 +873,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (inv.is_locked) return;
     const resolvedMode = resolveEbCollectionMode(inv);
     const todayIso = new Date().toISOString().slice(0, 10);
+    const breakdown = getInvoiceBreakdown(inv);
+    const remaining = Math.max(0, breakdown.totalAmount - breakdown.paidAmount);
 
     setEditingInvoiceId(inv.id);
     setEditStatus(inv.payment_status);
-    setEditAmountPaid(String(inv.amount_paid || 0));
-    setEditPaidDate(inv.paid_at ? String(inv.paid_at).slice(0, 10) : '');
+    setEditInstallmentAmount(
+      inv.payment_status === 'Paid & Closed' ? String(remaining) : ''
+    );
+    setEditPaidDate(todayIso);
+    setEditPaymentMode(normalizePaymentMode(inv.payment_mode));
+    setEditPaymentNotes('');
     setEditEbCollectionMode(resolvedMode);
     setEditEbPaidDate(
       resolvedMode === 'Unpaid'
@@ -855,6 +917,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (!editingInvoice || !editingBreakdown) return 0;
     return editingBreakdown.totalAmount;
   }, [editingInvoice, editingBreakdown]);
+
+  const editExistingPaid = useMemo(() => {
+    if (!editingBreakdown) return 0;
+    return editingBreakdown.paidAmount;
+  }, [editingBreakdown]);
+
+  const editRemainingBeforeNew = useMemo(
+    () => Math.max(0, editPreviewTotalPayable - editExistingPaid),
+    [editPreviewTotalPayable, editExistingPaid]
+  );
 
   const getInlineEbDraft = (
     inv: InvoiceRecord
@@ -945,32 +1017,66 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (!editingInvoice || editingInvoice.is_locked) return;
     setEditError(null);
 
-    let nextPaid = 0;
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const existingPaid = editExistingPaid;
+    const existingRemaining = editRemainingBeforeNew;
+    let installmentAmount = 0;
+    let nextPaid = existingPaid;
+
     if (editStatus === 'Unpaid') {
+      if (existingPaid > 0) {
+        setEditError(
+          'This invoice already has recorded payment entries and cannot be reverted to Unpaid.'
+        );
+        return;
+      }
+      installmentAmount = 0;
       nextPaid = 0;
-    } else if (editStatus === 'Paid & Closed') {
-      nextPaid = editPreviewTotalPayable;
     } else {
-      const parsed = Number(editAmountPaid);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setEditError('Enter a valid Amount Paid (0 or more).');
+      if (!PAYMENT_MODE_OPTIONS.includes(editPaymentMode)) {
+        setEditError('Please select a valid Payment Mode (GPay, PhonePe, Credit, or Cash).');
         return;
       }
-      if (parsed > editPreviewTotalPayable) {
-        setEditError(
-          `Amount Paid cannot exceed Total Amount (${formatINR(
-            editPreviewTotalPayable
-          )}).`
-        );
+      if (!editPaidDate.trim()) {
+        setEditError('Please select a Paid Date for this payment.');
         return;
       }
-      if (editStatus === 'Partially Paid & Closed' && parsed >= editPreviewTotalPayable) {
-        setEditError(
-          'Remaining balance is ₹0 — choose "Paid & Closed" instead.'
-        );
-        return;
+
+      if (editStatus === 'Paid & Closed') {
+        installmentAmount = existingRemaining;
+        nextPaid = editPreviewTotalPayable;
+      } else {
+        const rawInput = editInstallmentAmount.trim();
+        const parsed = rawInput === '' ? 0 : Number(rawInput);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          setEditError('Enter a valid Payment Amount (0 or more).');
+          return;
+        }
+        const roundedInstallment = Math.round(parsed);
+        if (existingPaid === 0 && roundedInstallment <= 0) {
+          setEditError('Enter a Payment Amount greater than ₹0.');
+          return;
+        }
+        if (roundedInstallment > existingRemaining) {
+          setEditError(
+            `This payment (${formatINR(roundedInstallment)}) exceeds remaining balance (${formatINR(
+              existingRemaining
+            )}).`
+          );
+          return;
+        }
+        if (
+          editStatus === 'Partially Paid & Closed' &&
+          existingPaid + roundedInstallment >= editPreviewTotalPayable
+        ) {
+          setEditError(
+            'Remaining balance is ₹0 — choose "Paid & Closed" instead.'
+          );
+          return;
+        }
+        installmentAmount = roundedInstallment;
+        nextPaid = Math.min(editPreviewTotalPayable, existingPaid + installmentAmount);
       }
-      nextPaid = Math.round(parsed);
     }
 
     const nextBalance =
@@ -978,12 +1084,43 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         ? 0
         : Math.max(0, editPreviewTotalPayable - nextPaid);
     const nextLocked = isInvoiceLockedStatus(editStatus);
-    const todayIso = new Date().toISOString().slice(0, 10);
     const nextEbPaidToOwner = false;
     const nextEbPaidDate =
       editEbCollectionMode === 'Unpaid'
         ? null
         : editEbPaidDate.trim() || todayIso;
+
+    const resolvedPaidDate = editPaidDate.trim() || todayIso;
+    const trimmedNotes = editPaymentNotes.trim();
+    const shouldAppendPaymentEvent =
+      editStatus !== 'Unpaid' &&
+      (installmentAmount > 0 ||
+        editStatus !== editingInvoice.payment_status ||
+        trimmedNotes !== '');
+
+    const paymentEvent: InvoicePaymentEventInput | null = shouldAppendPaymentEvent
+      ? {
+          amount_paid: installmentAmount,
+          payment_mode: editPaymentMode,
+          paid_date: resolvedPaidDate,
+          status: editStatus as Exclude<PaymentStatus, 'Unpaid'>,
+          notes: trimmedNotes,
+          legacyBaseline:
+            (editingInvoice.payment_history?.length ?? 0) === 0 && existingPaid > 0
+              ? {
+                  amount_paid: existingPaid,
+                  payment_mode: normalizePaymentMode(editingInvoice.payment_mode),
+                  paid_date:
+                    editingInvoice.paid_date || editingInvoice.paid_at || resolvedPaidDate,
+                  status:
+                    editingInvoice.payment_status === 'Unpaid'
+                      ? 'Partially Paid'
+                      : editingInvoice.payment_status,
+                  notes: 'Previous recorded payment',
+                }
+              : null,
+        }
+      : null;
 
     const updated: InvoiceRecord = {
       ...editingInvoice,
@@ -994,24 +1131,42 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       amount_paid: nextPaid,
       balance_due: nextBalance,
       payment_status: editStatus,
+      payment_mode: editStatus === 'Unpaid' ? null : editPaymentMode,
+      payment_notes:
+        editStatus === 'Unpaid'
+          ? ''
+          : trimmedNotes || editingInvoice.payment_notes || '',
       is_locked: nextLocked,
+      paid_date:
+        nextPaid > 0
+          ? resolvedPaidDate
+          : editStatus === 'Unpaid'
+            ? null
+            : editingInvoice.paid_date || editingInvoice.paid_at || null,
       paid_at:
         nextPaid > 0
-          ? editPaidDate.trim() || editingInvoice.paid_at || todayIso
-          : null,
+          ? resolvedPaidDate
+          : editStatus === 'Unpaid'
+            ? null
+            : editingInvoice.paid_at || null,
       closed_at: nextLocked ? todayIso : null,
     };
 
     setIsSavingStatus(true);
     try {
-      const ok = await onUpdateInvoice(updated);
+      const ok = await onUpdateInvoice(updated, paymentEvent);
       if (ok === false) {
         setEditError(
-          'Failed saving invoice status in Supabase. Check the error banner and retry.'
+          'Failed saving invoice payment in Supabase. Check the error banner and retry.'
         );
         return;
       }
       setEditingInvoiceId(null);
+      setGenSuccess(
+        paymentEvent
+          ? `Recorded ${formatINR(installmentAmount)} (${editPaymentMode}) for ${editingInvoice.tenant_name || editingInvoice.unit_name}.`
+          : `Updated invoice status for ${editingInvoice.tenant_name || editingInvoice.unit_name}.`
+      );
     } finally {
       setIsSavingStatus(false);
     }
@@ -1299,6 +1454,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     }
   };
 
+  const cycleSchedule = useMemo(
+    () => getBillingCycleSchedule(billingMonth),
+    [billingMonth]
+  );
+
   const monthSelectOptions = useMemo(
     () =>
       getRecentBillingMonthOptions(
@@ -1355,6 +1515,22 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">
                   Rent + Water + Maintenance + Motor + Others + Last Month Balance
                 </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-semibold text-slate-700">
+                  Due: {cycleSchedule.dueDateLabel}
+                </span>
+                <span
+                  className={`rounded-lg border px-2.5 py-1 font-semibold ${
+                    cycleSchedule.isReminderActive
+                      ? 'border-emerald-200 bg-emerald-50 text-[#0F763E]'
+                      : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  {cycleSchedule.isReminderActive
+                    ? `WhatsApp Reminders Active (since ${cycleSchedule.reminderStartLabel})`
+                    : `WhatsApp Reminders start ${cycleSchedule.reminderStartLabel}`}
+                </span>
               </div>
             </div>
 
@@ -1838,9 +2014,24 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               )}
                               <span>{inv.payment_status}</span>
                             </span>
-                            <div className="mt-1 text-[10px] font-mono text-gray-500">
-                              {b.paidDateLabel ? `Paid: ${b.paidDateLabel}` : 'Not Paid'}
-                            </div>
+                            {b.paymentHistory.length > 0 ? (
+                              <div className="mt-1 space-y-0.5">
+                                {b.paymentHistory.map((p) => (
+                                  <div
+                                    key={p.id}
+                                    className="text-[10px] font-mono text-gray-600"
+                                  >
+                                    {formatPaymentHistoryLine(p)}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="mt-1 text-[10px] font-mono text-gray-500">
+                                {b.paidDateLabel
+                                  ? `Paid: ${b.paidDateLabel}${b.latestPaymentMode ? ` (${b.latestPaymentMode})` : ''}`
+                                  : `Due: ${b.dueDateLabel}`}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
                             <div className="font-mono tabular-nums font-semibold text-[#0f172a]">
@@ -1968,6 +2159,22 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                 <Share2 className="w-3 h-3" />
                                 <span>WhatsApp Invoice</span>
                               </button>
+                              {!isReadOnly && b.pendingBalance > 0 && (
+                                <a
+                                  href={buildWhatsAppInvoiceShareUrl(inv, effectiveSignature)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
+                                    cycleSchedule.isReminderActive
+                                      ? 'border-emerald-300 bg-emerald-50 text-[#0F763E] hover:bg-emerald-100'
+                                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                  }`}
+                                  title={`Send WhatsApp Payment Reminder (Due ${b.dueDateLabel})`}
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>Remind</span>
+                                </a>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -2264,6 +2471,29 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       </div>
                     </div>
 
+                    {b.paymentHistory.length > 0 ? (
+                      <div className="rounded-xl border border-gray-100 bg-gray-50 px-3 py-2 space-y-1 text-[11px]">
+                        <div className="font-bold text-slate-700">Payment History</div>
+                        {b.paymentHistory.map((p) => (
+                          <div
+                            key={p.id}
+                            className="flex items-center justify-between gap-2 font-mono text-slate-600"
+                          >
+                            <span>
+                              {formatShortPaymentDate(p.paid_date)} ({p.payment_mode})
+                            </span>
+                            <span className="font-bold text-[#0f172a]">
+                              {formatINR(p.amount_paid)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : b.pendingBalance > 0 ? (
+                      <div className="text-[11px] font-medium text-slate-500 px-1">
+                        Due: {b.dueDateLabel}
+                      </div>
+                    ) : null}
+
                     <div className="grid grid-cols-2 gap-2.5">
                       {!isReadOnly && (
                         <button
@@ -2308,6 +2538,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         <Share2 className="w-3.5 h-3.5 shrink-0" />
                         <span>WhatsApp Invoice</span>
                       </button>
+
+                      {!isReadOnly && b.pendingBalance > 0 && (
+                        <a
+                          href={buildWhatsAppInvoiceShareUrl(inv, effectiveSignature)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-bold min-h-[38px] whitespace-nowrap transition-colors ${
+                            cycleSchedule.isReminderActive
+                              ? 'border-emerald-300 bg-emerald-50 text-[#0F763E] hover:bg-emerald-100'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {cycleSchedule.isReminderActive
+                              ? `Send Payment Reminder (Due ${b.dueDateLabel})`
+                              : `Payment Reminder (Active from ${cycleSchedule.reminderStartLabel})`}
+                          </span>
+                        </a>
+                      )}
                     </div>
                   </article>
                 );
@@ -2514,6 +2764,40 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 )}
               </div>
 
+              {/* Existing Chronological Payment History (Append-Only) */}
+              {editingBreakdown && editingBreakdown.paymentHistory.length > 0 && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#0f172a]">
+                    <span>Recorded Payment History</span>
+                    <span className="font-mono text-[#3E8E41]">
+                      Paid: {formatINR(editExistingPaid)}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-emerald-100 rounded-lg border border-emerald-200/80 bg-white text-[11px]">
+                    {editingBreakdown.paymentHistory.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#0f172a]">
+                            {formatShortPaymentDate(p.paid_date)} · {p.payment_mode}
+                          </div>
+                          {p.notes && (
+                            <div className="text-[10px] text-gray-500 truncate">
+                              {p.notes}
+                            </div>
+                          )}
+                        </div>
+                        <span className="font-mono font-bold text-[#3E8E41] shrink-0">
+                          {formatINR(p.amount_paid)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* 4 Exact Payment Statuses */}
               <div>
                 <label className="block text-xs font-bold text-[#0f172a] mb-2">
@@ -2522,18 +2806,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   {ALL_STATUSES.map((st) => {
                     const isClosedOption = isInvoiceLockedStatus(st);
+                    const disableUnpaid = st === 'Unpaid' && editExistingPaid > 0;
                     return (
                       <button
                         key={st}
                         type="button"
+                        disabled={disableUnpaid}
                         onClick={() => {
                           setEditStatus(st);
-                          if (st === 'Unpaid') setEditAmountPaid('0');
-                          if (st === 'Paid & Closed') {
-                            setEditAmountPaid(String(editPreviewTotalPayable));
+                          if (st === 'Unpaid') {
+                            setEditInstallmentAmount('0');
+                          } else if (st === 'Paid & Closed') {
+                            setEditInstallmentAmount(String(editRemainingBeforeNew));
+                          } else if (
+                            Number(editInstallmentAmount) === editRemainingBeforeNew &&
+                            editingInvoice.payment_status !== 'Paid & Closed'
+                          ) {
+                            setEditInstallmentAmount('');
                           }
                         }}
-                        className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                        className={`text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                           editStatus === st
                             ? 'border-[#489E44] bg-emerald-50 text-[#3E8E41]'
                             : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
@@ -2554,71 +2846,153 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               {(editStatus === 'Partially Paid' ||
                 editStatus === 'Partially Paid & Closed') && (
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Amount Paid by Tenant (INR) *
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-semibold text-gray-700">
+                      {editExistingPaid > 0
+                        ? 'New Installment Amount (INR) *'
+                        : 'Amount Paid by Tenant (INR) *'}
+                    </label>
+                    <span className="text-[11px] font-mono text-gray-500">
+                      Max {formatINR(editRemainingBeforeNew)}
+                    </span>
+                  </div>
                   <input
                     type="number"
                     min={0}
-                    max={editPreviewTotalPayable}
-                    value={editAmountPaid}
-                    onChange={(e) => setEditAmountPaid(e.target.value)}
+                    max={editRemainingBeforeNew}
+                    placeholder={`Enter installment up to ${editRemainingBeforeNew}`}
+                    value={editInstallmentAmount}
+                    onChange={(e) => setEditInstallmentAmount(e.target.value)}
                     className="w-full rounded-xl border border-gray-200 px-3.5 py-2.5 text-sm font-mono tabular-nums font-bold text-[#0f172a] min-h-[44px]"
                   />
                 </div>
               )}
 
               {editStatus !== 'Unpaid' && (
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Paid Date (Shown on PNG Invoice)
-                  </label>
-                  <input
-                    type="date"
-                    value={editPaidDate}
-                    onChange={(e) => setEditPaidDate(e.target.value)}
-                    className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="invoice-payment-mode-select"
+                      className="block text-xs font-semibold text-gray-700 mb-1"
+                    >
+                      Payment Mode *
+                    </label>
+                    <select
+                      id="invoice-payment-mode-select"
+                      required
+                      value={editPaymentMode}
+                      onChange={(e) =>
+                        setEditPaymentMode(normalizePaymentMode(e.target.value))
+                      }
+                      className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-semibold text-[#0f172a] min-h-[42px]"
+                    >
+                      {PAYMENT_MODE_OPTIONS.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {mode}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="invoice-paid-date-input"
+                      className="block text-xs font-semibold text-gray-700 mb-1"
+                    >
+                      Paid Date *
+                    </label>
+                    <input
+                      id="invoice-paid-date-input"
+                      type="date"
+                      required
+                      value={editPaidDate}
+                      onChange={(e) => setEditPaidDate(e.target.value)}
+                      className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-sm font-mono text-[#0f172a] min-h-[42px]"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="invoice-payment-notes-input"
+                      className="block text-xs font-semibold text-gray-700 mb-1"
+                    >
+                      Payment Notes (Optional)
+                    </label>
+                    <input
+                      id="invoice-payment-notes-input"
+                      type="text"
+                      placeholder="e.g., UTR / GPay ref / part payment note"
+                      value={editPaymentNotes}
+                      onChange={(e) => setEditPaymentNotes(e.target.value)}
+                      className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-xs text-[#0f172a] min-h-[40px]"
+                    />
+                  </div>
                 </div>
               )}
 
               {/* Live Totals Summary */}
-              <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5 space-y-1.5 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Total Payable to Owner</span>
-                  <span className="font-mono tabular-nums font-bold text-[#0f172a]">
-                    {formatINR(editPreviewTotalPayable)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Amount Paid</span>
-                  <span className="font-mono tabular-nums font-semibold text-[#3E8E41]">
-                    {formatINR(
-                      editStatus === 'Unpaid'
-                        ? 0
-                        : editStatus === 'Paid & Closed'
-                          ? editPreviewTotalPayable
-                          : Number(editAmountPaid) || 0
+              {(() => {
+                const previewNewInstallment =
+                  editStatus === 'Unpaid'
+                    ? 0
+                    : editStatus === 'Paid & Closed'
+                      ? editRemainingBeforeNew
+                      : Math.max(0, Math.round(Number(editInstallmentAmount) || 0));
+                const previewCumulativePaid =
+                  editStatus === 'Unpaid'
+                    ? 0
+                    : editStatus === 'Paid & Closed'
+                      ? editPreviewTotalPayable
+                      : Math.min(
+                          editPreviewTotalPayable,
+                          editExistingPaid + previewNewInstallment
+                        );
+                const previewBalance =
+                  editStatus === 'Paid & Closed'
+                    ? 0
+                    : Math.max(0, editPreviewTotalPayable - previewCumulativePaid);
+
+                return (
+                  <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5 space-y-1.5 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-gray-600">Total Payable to Owner</span>
+                      <span className="font-mono tabular-nums font-bold text-[#0f172a]">
+                        {formatINR(editPreviewTotalPayable)}
+                      </span>
+                    </div>
+                    {editExistingPaid > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Previously Paid</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-700">
+                          {formatINR(editExistingPaid)}
+                        </span>
+                      </div>
                     )}
-                  </span>
-                </div>
-                <div className="flex justify-between pt-1.5 border-t border-gray-200 font-bold text-sm">
-                  <span className="text-[#0f172a]">Remaining Balance Due</span>
-                  <span className="font-mono tabular-nums text-[#3E8E41]">
-                    {formatINR(
-                      editStatus === 'Paid & Closed'
-                        ? 0
-                        : Math.max(
-                            0,
-                            editPreviewTotalPayable -
-                              (editStatus === 'Unpaid'
-                                ? 0
-                                : Number(editAmountPaid) || 0)
-                          )
+                    {editStatus !== 'Unpaid' && (
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">
+                          This Payment ({editPaymentMode})
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-[#3E8E41]">
+                          + {formatINR(previewNewInstallment)}
+                        </span>
+                      </div>
                     )}
-                  </span>
-                </div>
-              </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-600">Total Cumulative Paid</span>
+                      <span className="font-mono tabular-nums font-bold text-[#3E8E41]">
+                        {formatINR(previewCumulativePaid)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between pt-1.5 border-t border-gray-200 font-bold text-sm">
+                      <span className="text-[#0f172a]">Remaining Balance Due</span>
+                      <span className="font-mono tabular-nums text-[#3E8E41]">
+                        {formatINR(previewBalance)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {isInvoiceLockedStatus(editStatus) && (
                 <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
@@ -2827,22 +3201,56 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   </span>
                 </div>
 
-                {activeModalInvoice.amount_paid > 0 && (
-                  <>
-                    <div className="flex justify-between px-3.5 py-2 bg-emerald-50 text-[#3E8E41] font-semibold">
-                      <span>Amount Paid</span>
-                      <span className="font-mono tabular-nums">
-                        {formatINR(activeModalInvoice.amount_paid)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between px-3.5 py-2.5 bg-white font-bold text-rose-700">
-                      <span>Remaining Balance Due</span>
-                      <span className="font-mono tabular-nums">
-                        {formatINR(activeModalInvoice.balance_due)}
-                      </span>
-                    </div>
-                  </>
-                )}
+                {(() => {
+                  const activeModalBreakdown = getInvoiceBreakdown(activeModalInvoice);
+                  return (
+                    <>
+                      {activeModalBreakdown.paymentHistory.map((p) => (
+                        <div
+                          key={p.id}
+                          className="flex justify-between px-3.5 py-2 bg-emerald-50/60 text-slate-700"
+                        >
+                          <div>
+                            <div className="font-semibold text-[#0f172a]">
+                              Paid ({formatShortPaymentDate(p.paid_date)} · {p.payment_mode})
+                            </div>
+                            {p.notes && (
+                              <div className="text-[10px] text-gray-500">{p.notes}</div>
+                            )}
+                          </div>
+                          <span className="font-mono tabular-nums font-semibold text-[#3E8E41]">
+                            {formatINR(p.amount_paid)}
+                          </span>
+                        </div>
+                      ))}
+
+                      {(activeModalBreakdown.paidAmount > 0 ||
+                        activeModalBreakdown.pendingBalance > 0) && (
+                        <>
+                          {activeModalBreakdown.paidAmount > 0 && (
+                            <div className="flex justify-between px-3.5 py-2 bg-emerald-50 text-[#3E8E41] font-semibold">
+                              <span>Total Paid</span>
+                              <span className="font-mono tabular-nums">
+                                {formatINR(activeModalBreakdown.paidAmount)}
+                              </span>
+                            </div>
+                          )}
+                          <div className="flex justify-between px-3.5 py-2.5 bg-white font-bold text-rose-700">
+                            <span>
+                              Remaining Balance Due
+                              {activeModalBreakdown.pendingBalance > 0
+                                ? ` (Due ${activeModalBreakdown.dueDateLabel})`
+                                : ''}
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              {formatINR(activeModalBreakdown.pendingBalance)}
+                            </span>
+                          </div>
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Single Unified PNG WhatsApp Share, Download & Print Actions */}
@@ -2858,6 +3266,25 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     {isGeneratingImage ? 'Generating PNG...' : 'WhatsApp Invoice'}
                   </span>
                 </button>
+
+                {!isReadOnly && getInvoiceBreakdown(activeModalInvoice).pendingBalance > 0 && (
+                  <a
+                    href={buildWhatsAppInvoiceShareUrl(
+                      activeModalInvoice,
+                      effectiveSignature
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`w-full inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold min-h-[40px] transition-colors ${
+                      cycleSchedule.isReminderActive
+                        ? 'border-emerald-300 bg-emerald-50 text-[#0F763E] hover:bg-emerald-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>WhatsApp Payment Reminder</span>
+                  </a>
+                )}
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -2987,6 +3414,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <div className="text-right text-sm font-mono">
               <div className="font-bold">{printableInvoice.id}</div>
               <div>{formatBillingMonthLabel(printableInvoice.billing_month)}</div>
+              <div>Due Date: {getInvoiceBreakdown(printableInvoice).dueDateLabel}</div>
               <div>Status: {printableInvoice.payment_status}</div>
             </div>
           </div>
@@ -3129,26 +3557,43 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   {formatINR(printableInvoice.total_payable_to_owner)}
                 </td>
               </tr>
-              {printableInvoice.amount_paid > 0 && (
-                <>
-                  <tr>
-                    <td colSpan={2} className="border border-slate-300 py-2 px-3 text-right">
-                      Amount Paid
-                    </td>
-                    <td className="border border-slate-300 py-2 px-3 text-right font-mono">
-                      {formatINR(printableInvoice.amount_paid)}
-                    </td>
-                  </tr>
-                  <tr className="font-bold">
-                    <td colSpan={2} className="border border-slate-300 py-2 px-3 text-right">
-                      Balance Due
-                    </td>
-                    <td className="border border-slate-300 py-2 px-3 text-right font-mono">
-                      {formatINR(printableInvoice.balance_due)}
-                    </td>
-                  </tr>
-                </>
-              )}
+              {(() => {
+                const printBreakdown = getInvoiceBreakdown(printableInvoice);
+                return (
+                  <>
+                    {printBreakdown.paymentHistory.map((p) => (
+                      <tr key={p.id}>
+                        <td colSpan={2} className="border border-slate-300 py-2 px-3 text-right">
+                          Paid ({formatShortPaymentDate(p.paid_date)} · {p.payment_mode})
+                        </td>
+                        <td className="border border-slate-300 py-2 px-3 text-right font-mono">
+                          {formatINR(p.amount_paid)}
+                        </td>
+                      </tr>
+                    ))}
+                    {printBreakdown.paidAmount > 0 && (
+                      <>
+                        <tr className="font-semibold">
+                          <td colSpan={2} className="border border-slate-300 py-2 px-3 text-right">
+                            Total Paid
+                          </td>
+                          <td className="border border-slate-300 py-2 px-3 text-right font-mono">
+                            {formatINR(printBreakdown.paidAmount)}
+                          </td>
+                        </tr>
+                        <tr className="font-bold">
+                          <td colSpan={2} className="border border-slate-300 py-2 px-3 text-right">
+                            Balance Due
+                          </td>
+                          <td className="border border-slate-300 py-2 px-3 text-right font-mono">
+                            {formatINR(printBreakdown.pendingBalance)}
+                          </td>
+                        </tr>
+                      </>
+                    )}
+                  </>
+                );
+              })()}
             </tfoot>
           </table>
 

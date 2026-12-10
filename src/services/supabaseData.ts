@@ -14,9 +14,11 @@ import {
   FundPurposeCategory,
   GoldLoanRecord,
   HouseMaintenanceBill,
+  InvoicePaymentRecord,
   InvoiceRecord,
   LeaseAllocationRecord,
   LeaseType,
+  PaymentMode,
   PaymentStatus,
   PropertyHouse,
   TenantRecord,
@@ -35,13 +37,16 @@ import {
   formatFloorLabel,
   formatUnitEbDisplay,
   fromSqlBillingMonth,
+  getBillingCycleSchedule,
   getDefaultBillingMonthKey,
   getFloorSortRank,
   getUnitDisplayName,
   isInvoiceLockedStatus,
   normalizeEbCollectionMode,
+  normalizePaymentMode,
   normalizeWaterRate,
   resolveTenantCommonEbMode,
+  sortInvoicePaymentsChronological,
   toSqlBillingMonth,
 } from '../utils/billingEngine';
 import { formatErrorMessage } from '../utils/errorFormat';
@@ -131,6 +136,11 @@ export interface SupabaseInvoiceRow {
   water_amount: number;
   maintenance_share: number;
   total_payable: number;
+  amount_paid?: number;
+  balance_due?: number;
+  paid_date?: string | null;
+  payment_mode?: string | null;
+  payment_notes?: string | null;
   payment_status: string;
 }
 
@@ -199,6 +209,9 @@ interface InvoiceMetaEntry {
   total_payable_to_owner?: number;
   amount_paid?: number;
   balance_due?: number;
+  payment_mode?: PaymentMode | null;
+  payment_notes?: string;
+  paid_date?: string | null;
   keb_account_id?: string;
   water_reference?: string;
   generated_at?: string;
@@ -211,6 +224,7 @@ const SETTINGS_KEY_UNIT_META = 'estate_unit_meta';
 const SETTINGS_KEY_TENANT_META = 'estate_tenant_meta';
 const SETTINGS_KEY_UTILITY_META = 'estate_utility_meta';
 const SETTINGS_KEY_INVOICE_META = 'estate_invoice_meta';
+const SETTINGS_KEY_INVOICE_PAYMENTS = 'estate_invoice_payments';
 const SETTINGS_KEY_GOLD_LOANS = 'estate_gold_loans';
 const SETTINGS_KEY_CHIT_FUNDS = 'estate_chit_funds';
 const SETTINGS_KEY_FAMILY_CAPITAL = 'estate_family_capital';
@@ -269,6 +283,22 @@ function normalizePaymentStatus(raw: unknown): PaymentStatus {
   if (s === 'Partially Paid & Closed') return 'Partially Paid & Closed';
   if (s === 'Partially Paid') return 'Partially Paid';
   return 'Unpaid';
+}
+
+function mapInvoicePaymentRow(row: Record<string, unknown>): InvoicePaymentRecord {
+  const rawStatus = normalizePaymentStatus(row.status);
+  const status: Exclude<PaymentStatus, 'Unpaid'> =
+    rawStatus === 'Unpaid' ? 'Partially Paid' : rawStatus;
+  return {
+    id: String(row.id || ''),
+    invoice_id: String(row.invoice_id || ''),
+    amount_paid: Math.max(0, toNum(row.amount_paid, 0)),
+    payment_mode: normalizePaymentMode(row.payment_mode),
+    paid_date: String(row.paid_date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    status,
+    notes: String(row.notes || ''),
+    created_at: String(row.created_at || new Date().toISOString()),
+  };
 }
 
 export function buildCanonicalHouseId(houseName: string): string {
@@ -762,12 +792,17 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     'id, property_id, full_name, phone_whatsapp, email, lease_start_date, lease_end_date, agreed_rent, deposit_paid, water_charge, is_active, move_out_date, deductions, final_refund_amount';
   const EXTENDED_TENANT_SELECT = `${BASE_TENANT_SELECT}, common_eb_mode, fixed_common_eb_amount`;
 
+  const BASE_INVOICE_SELECT =
+    'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status';
+  const EXTENDED_INVOICE_SELECT = `${BASE_INVOICE_SELECT}, amount_paid, balance_due, paid_date, payment_mode, payment_notes`;
+
   const [
     propsRes,
     tenantsRes,
     maintRes,
     readingsRes,
     invoicesRes,
+    invoicePaymentsRes,
     settingsRes,
     expensesRes,
     goldLoansRes,
@@ -797,10 +832,13 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       .order('billing_month', { ascending: false }),
     client
       .from('invoices')
-      .select(
-        'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status'
-      )
+      .select(EXTENDED_INVOICE_SELECT)
       .order('billing_month', { ascending: false }),
+    client
+      .from('invoice_payments')
+      .select('*')
+      .order('paid_date', { ascending: true })
+      .order('created_at', { ascending: true }),
     client.from('settings').select('key, value'),
     client
       .from('expenses')
@@ -835,6 +873,17 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     resolvedTenantError = fallbackTenantsRes.error;
   }
 
+  let resolvedInvoiceRows = (invoicesRes.data || null) as SupabaseInvoiceRow[] | null;
+  let resolvedInvoiceError = invoicesRes.error;
+  if (resolvedInvoiceError && isMissingColumnError(resolvedInvoiceError)) {
+    const fallbackInvoicesRes = await client
+      .from('invoices')
+      .select(BASE_INVOICE_SELECT)
+      .order('billing_month', { ascending: false });
+    resolvedInvoiceRows = (fallbackInvoicesRes.data || null) as SupabaseInvoiceRow[] | null;
+    resolvedInvoiceError = fallbackInvoicesRes.error;
+  }
+
   if (resolvedPropError) {
     throw new Error(formatErrorMessage(resolvedPropError, 'Failed loading properties.'));
   }
@@ -851,8 +900,8 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       formatErrorMessage(readingsRes.error, 'Failed loading utility_readings.')
     );
   }
-  if (invoicesRes.error) {
-    throw new Error(formatErrorMessage(invoicesRes.error, 'Failed loading invoices.'));
+  if (resolvedInvoiceError) {
+    throw new Error(formatErrorMessage(resolvedInvoiceError, 'Failed loading invoices.'));
   }
   if (settingsRes.error) {
     throw new Error(formatErrorMessage(settingsRes.error, 'Failed loading settings.'));
@@ -889,12 +938,36 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
     settingsMap.get(SETTINGS_KEY_INVOICE_META),
     {}
   );
+  const fallbackInvoicePayments = parseJsonSetting<InvoicePaymentRecord[]>(
+    settingsMap.get(SETTINGS_KEY_INVOICE_PAYMENTS),
+    []
+  );
+  const allInvoicePayments: InvoicePaymentRecord[] =
+    !invoicePaymentsRes.error && Array.isArray(invoicePaymentsRes.data)
+      ? (invoicePaymentsRes.data as Array<Record<string, unknown>>).map(
+          mapInvoicePaymentRow
+        )
+      : isMissingTableError(invoicePaymentsRes.error)
+        ? fallbackInvoicePayments.map((p) =>
+            mapInvoicePaymentRow(p as unknown as Record<string, unknown>)
+          )
+        : fallbackInvoicePayments;
+
+  const paymentsByInvoiceId = new Map<string, InvoicePaymentRecord[]>();
+  allInvoicePayments.forEach((p) => {
+    const arr = paymentsByInvoiceId.get(p.invoice_id) || [];
+    arr.push(p);
+    paymentsByInvoiceId.set(p.invoice_id, arr);
+  });
+  paymentsByInvoiceId.forEach((list, invId) => {
+    paymentsByInvoiceId.set(invId, sortInvoicePaymentsChronological(list));
+  });
 
   const propRows = resolvedPropRows || [];
   const tenantRows = resolvedTenantRows || [];
   const maintRows = (maintRes.data || []) as SupabaseMaintenanceRow[];
   const readingRows = (readingsRes.data || []) as SupabaseUtilityRow[];
-  const invoiceRows = (invoicesRes.data || []) as SupabaseInvoiceRow[];
+  const invoiceRows = resolvedInvoiceRows || [];
 
   // Build House groups from savedHousesList first (supports 0-unit Houses cleanly)
   const housesMap = new Map<string, PropertyHouse>();
@@ -1205,20 +1278,48 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
             ? rawDbPayable
             : computedPayable;
 
+    const invoicePayments = paymentsByInvoiceId.get(inv.id) || [];
+    const historyPaidTotal =
+      invoicePayments.length > 0
+        ? Math.round(
+            invoicePayments.reduce((sum, p) => sum + (Number(p.amount_paid) || 0), 0)
+          )
+        : null;
+    const latestPayment =
+      invoicePayments.length > 0
+        ? invoicePayments[invoicePayments.length - 1]
+        : null;
+
     const amountPaid =
-      invMeta?.amount_paid !== undefined
-        ? toNum(invMeta.amount_paid, 0)
-        : status === 'Paid & Closed'
-          ? totalPayable
-          : 0;
+      historyPaidTotal !== null
+        ? historyPaidTotal
+        : inv.amount_paid !== undefined && inv.amount_paid !== null
+          ? toNum(inv.amount_paid, 0)
+          : invMeta?.amount_paid !== undefined
+            ? toNum(invMeta.amount_paid, 0)
+            : status === 'Paid & Closed'
+              ? totalPayable
+              : 0;
     const balanceDue =
-      isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
-        ? Math.max(0, computedPayable - amountPaid)
-        : invMeta?.balance_due !== undefined
-          ? Math.max(0, totalPayable - amountPaid)
-          : status === 'Paid & Closed'
-            ? 0
-            : Math.max(0, totalPayable - amountPaid);
+      status === 'Paid & Closed'
+        ? 0
+        : isOpenActiveInvoice || (isUnpaidOpen && (Boolean(readingObj) || Boolean(houseMaint)))
+          ? Math.max(0, computedPayable - amountPaid)
+          : Math.max(0, totalPayable - amountPaid);
+
+    const resolvedPaidDate =
+      latestPayment?.paid_date ||
+      (inv.paid_date ? String(inv.paid_date).slice(0, 10) : null) ||
+      invMeta?.paid_date ||
+      invMeta?.paid_at ||
+      null;
+    const resolvedPaymentMode =
+      latestPayment?.payment_mode ||
+      (inv.payment_mode ? normalizePaymentMode(inv.payment_mode) : invMeta?.payment_mode ?? null);
+    const resolvedPaymentNotes =
+      latestPayment?.notes ||
+      String(inv.payment_notes ?? invMeta?.payment_notes ?? '');
+    const cycleSchedule = getBillingCycleSchedule(monthStr);
 
     const dynamicUnitName = unitObj
       ? getUnitDisplayName(unitObj, tenants)
@@ -1263,6 +1364,10 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
       amount_paid: amountPaid,
       balance_due: balanceDue,
       payment_status: status,
+      payment_mode: resolvedPaymentMode,
+      payment_notes: resolvedPaymentNotes,
+      paid_date: resolvedPaidDate,
+      payment_history: invoicePayments,
       is_locked: isLocked,
       keb_account_id: unitObj
         ? formatUnitEbDisplay(unitObj.eb_rr_number, unitObj.eb_account_number)
@@ -1279,8 +1384,9 @@ export async function fetchEstateDataFromSupabase(): Promise<EstateDataset> {
         }),
       motor_bill_amount: motorBillAmount,
       others_amount: othersAmount,
+      due_date: cycleSchedule.dueDateIso,
       generated_at: invMeta?.generated_at || new Date().toISOString(),
-      paid_at: invMeta?.paid_at ?? null,
+      paid_at: resolvedPaidDate,
       closed_at: invMeta?.closed_at ?? (isLocked ? new Date().toISOString() : null),
     };
   });
@@ -1904,6 +2010,9 @@ function toInvoiceMetaEntry(invoice: InvoiceRecord): InvoiceMetaEntry {
     total_payable_to_owner: toNum(invoice.total_payable_to_owner, 0),
     amount_paid: toNum(invoice.amount_paid, 0),
     balance_due: toNum(invoice.balance_due, 0),
+    payment_mode: invoice.payment_mode ?? null,
+    payment_notes: invoice.payment_notes || '',
+    paid_date: invoice.paid_date ?? invoice.paid_at ?? null,
     keb_account_id: invoice.keb_account_id || '',
     water_reference: invoice.water_reference || '',
     generated_at: invoice.generated_at,
@@ -1914,7 +2023,8 @@ function toInvoiceMetaEntry(invoice: InvoiceRecord): InvoiceMetaEntry {
 
 function mergeInvoiceWithDbRow(
   baseInvoice: InvoiceRecord,
-  dbRow: SupabaseInvoiceRow
+  dbRow: SupabaseInvoiceRow,
+  paymentHistoryOverride?: InvoicePaymentRecord[]
 ): InvoiceRecord {
   const status = normalizePaymentStatus(dbRow.payment_status);
   const totalPayable =
@@ -1922,12 +2032,26 @@ function mergeInvoiceWithDbRow(
       ? toNum(dbRow.total_payable, 0)
       : baseInvoice.total_payable_to_owner;
   const isLocked = isInvoiceLockedStatus(status);
+  const paymentHistory = sortInvoicePaymentsChronological(
+    paymentHistoryOverride ?? baseInvoice.payment_history
+  );
+  const historySum =
+    paymentHistory.length > 0
+      ? Math.round(
+          paymentHistory.reduce((sum, p) => sum + (Number(p.amount_paid) || 0), 0)
+        )
+      : null;
+
   const amountPaid =
-    status === 'Paid & Closed'
-      ? totalPayable
-      : status === 'Unpaid'
-        ? 0
-        : Math.min(baseInvoice.amount_paid, totalPayable);
+    historySum !== null
+      ? historySum
+      : dbRow.amount_paid !== undefined && dbRow.amount_paid !== null
+        ? Math.min(toNum(dbRow.amount_paid, 0), totalPayable)
+        : status === 'Paid & Closed'
+          ? totalPayable
+          : status === 'Unpaid'
+            ? 0
+            : Math.min(baseInvoice.amount_paid, totalPayable);
   const balanceDue =
     status === 'Paid & Closed' ? 0 : Math.max(0, totalPayable - amountPaid);
 
@@ -1944,6 +2068,23 @@ function mergeInvoiceWithDbRow(
       ? toNum(dbRow.maintenance_share, 0)
       : baseInvoice.building_maintenance_share;
 
+  const latestPayment =
+    paymentHistory.length > 0 ? paymentHistory[paymentHistory.length - 1] : null;
+  const resolvedPaidDate =
+    latestPayment?.paid_date ||
+    (dbRow.paid_date ? String(dbRow.paid_date).slice(0, 10) : null) ||
+    baseInvoice.paid_date ||
+    baseInvoice.paid_at ||
+    null;
+  const resolvedPaymentMode =
+    latestPayment?.payment_mode ||
+    (dbRow.payment_mode ? normalizePaymentMode(dbRow.payment_mode) : baseInvoice.payment_mode ?? null);
+  const resolvedPaymentNotes =
+    latestPayment?.notes ||
+    (dbRow.payment_notes !== undefined && dbRow.payment_notes !== null
+      ? String(dbRow.payment_notes)
+      : baseInvoice.payment_notes || '');
+
   return {
     ...baseInvoice,
     id: dbRow.id,
@@ -1959,6 +2100,12 @@ function mergeInvoiceWithDbRow(
     amount_paid: amountPaid,
     balance_due: balanceDue,
     payment_status: status,
+    payment_mode: resolvedPaymentMode,
+    payment_notes: resolvedPaymentNotes,
+    paid_date: resolvedPaidDate,
+    paid_at: resolvedPaidDate,
+    payment_history: paymentHistory,
+    due_date: getBillingCycleSchedule(fromSqlBillingMonth(dbRow.billing_month)).dueDateIso,
     is_locked: isLocked,
   };
 }
@@ -1989,7 +2136,7 @@ export async function insertInvoiceToSupabase(
     );
   }
 
-  const row: SupabaseInvoiceRow = {
+  const baseRow: SupabaseInvoiceRow = {
     id: invoice.id,
     invoice_number: invoice.invoice_number || invoice.id,
     tenant_id: invoice.tenant_id,
@@ -2003,13 +2150,35 @@ export async function insertInvoiceToSupabase(
     payment_status: invoice.payment_status,
   };
 
-  const { data, error } = await client
+  const extendedRow: SupabaseInvoiceRow = {
+    ...baseRow,
+    amount_paid: toNum(invoice.amount_paid, 0),
+    balance_due: toNum(invoice.balance_due, 0),
+    paid_date: invoice.paid_date || invoice.paid_at || null,
+    payment_mode: invoice.payment_mode || null,
+    payment_notes: invoice.payment_notes || '',
+  };
+
+  const BASE_SELECT =
+    'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status';
+  const EXTENDED_SELECT = `${BASE_SELECT}, amount_paid, balance_due, paid_date, payment_mode, payment_notes`;
+
+  let { data, error } = await client
     .from('invoices')
-    .insert(row)
-    .select(
-      'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status'
-    )
+    .insert(extendedRow)
+    .select(EXTENDED_SELECT)
     .single();
+
+  if (error && isMissingColumnError(error)) {
+    const fallback = await client
+      .from('invoices')
+      .insert(baseRow)
+      .select(BASE_SELECT)
+      .single();
+    data = fallback.data as typeof data;
+    error = fallback.error;
+  }
+
   if (error) {
     throw new Error(
       formatErrorMessage(
@@ -2037,7 +2206,7 @@ export async function upsertInvoiceToSupabase(
   invoice: InvoiceRecord
 ): Promise<InvoiceRecord> {
   const client = requireSupabaseClient();
-  const row: SupabaseInvoiceRow = {
+  const baseRow: SupabaseInvoiceRow = {
     id: invoice.id,
     invoice_number: invoice.invoice_number || invoice.id,
     tenant_id: invoice.tenant_id,
@@ -2051,13 +2220,34 @@ export async function upsertInvoiceToSupabase(
     payment_status: invoice.payment_status,
   };
 
-  const { data, error } = await client
+  const extendedRow: SupabaseInvoiceRow = {
+    ...baseRow,
+    amount_paid: toNum(invoice.amount_paid, 0),
+    balance_due: toNum(invoice.balance_due, 0),
+    paid_date: invoice.paid_date || invoice.paid_at || null,
+    payment_mode: invoice.payment_mode || null,
+    payment_notes: invoice.payment_notes || '',
+  };
+
+  const BASE_SELECT =
+    'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status';
+  const EXTENDED_SELECT = `${BASE_SELECT}, amount_paid, balance_due, paid_date, payment_mode, payment_notes`;
+
+  let { data, error } = await client
     .from('invoices')
-    .upsert(row, { onConflict: 'id' })
-    .select(
-      'id, invoice_number, tenant_id, property_id, billing_month, rent_amount, eb_amount, water_amount, maintenance_share, total_payable, payment_status'
-    )
+    .upsert(extendedRow, { onConflict: 'id' })
+    .select(EXTENDED_SELECT)
     .single();
+
+  if (error && isMissingColumnError(error)) {
+    const fallback = await client
+      .from('invoices')
+      .upsert(baseRow, { onConflict: 'id' })
+      .select(BASE_SELECT)
+      .single();
+    data = fallback.data as typeof data;
+    error = fallback.error;
+  }
 
   if (error) {
     throw new Error(formatErrorMessage(error, 'Failed updating invoice in Supabase.'));
@@ -2075,6 +2265,186 @@ export async function upsertInvoiceToSupabase(
   await writeJsonSettingToSupabase(SETTINGS_KEY_INVOICE_META, invoiceMetaMap);
 
   return merged;
+}
+
+export interface InvoicePaymentEventInput {
+  amount_paid: number;
+  payment_mode: PaymentMode;
+  paid_date: string;
+  status: Exclude<PaymentStatus, 'Unpaid'>;
+  notes: string;
+  legacyBaseline?: {
+    amount_paid: number;
+    payment_mode: PaymentMode;
+    paid_date: string;
+    status: Exclude<PaymentStatus, 'Unpaid'>;
+    notes: string;
+  } | null;
+}
+
+export async function recordInvoicePaymentAndUpdateToSupabase(
+  invoice: InvoiceRecord,
+  paymentEvent?: InvoicePaymentEventInput | null
+): Promise<InvoiceRecord> {
+  const client = requireSupabaseClient();
+
+  let chronologicalHistory: InvoicePaymentRecord[] = sortInvoicePaymentsChronological(
+    invoice.payment_history
+  );
+
+  if (paymentEvent) {
+    const { data: existingRows, error: existingErr } = await client
+      .from('invoice_payments')
+      .select('*')
+      .eq('invoice_id', invoice.id)
+      .order('paid_date', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    const useFallbackTable = Boolean(existingErr && isMissingTableError(existingErr));
+    if (existingErr && !useFallbackTable) {
+      throw new Error(
+        formatErrorMessage(existingErr, 'Failed reading existing invoice payment history.')
+      );
+    }
+
+    if (!useFallbackTable) {
+      const priorRows = ((existingRows || []) as Array<Record<string, unknown>>).map(
+        mapInvoicePaymentRow
+      );
+
+      // Preserve any legacy pre-migration paid amount in invoice_payments without losing it
+      if (
+        priorRows.length === 0 &&
+        paymentEvent.legacyBaseline &&
+        paymentEvent.legacyBaseline.amount_paid > 0
+      ) {
+        const { error: legacyErr } = await client.from('invoice_payments').insert({
+          invoice_id: invoice.id,
+          amount_paid: Math.round(paymentEvent.legacyBaseline.amount_paid),
+          payment_mode: paymentEvent.legacyBaseline.payment_mode,
+          paid_date: paymentEvent.legacyBaseline.paid_date,
+          status: paymentEvent.legacyBaseline.status,
+          notes: paymentEvent.legacyBaseline.notes,
+        });
+        if (legacyErr) {
+          throw new Error(
+            formatErrorMessage(legacyErr, 'Failed recording baseline invoice payment.')
+          );
+        }
+      }
+
+      // Append-only INSERT for this payment event (never overwrite existing rows)
+      const { error: insertPayErr } = await client.from('invoice_payments').insert({
+        invoice_id: invoice.id,
+        amount_paid: Math.max(0, Math.round(paymentEvent.amount_paid)),
+        payment_mode: paymentEvent.payment_mode,
+        paid_date: paymentEvent.paid_date,
+        status: paymentEvent.status,
+        notes: paymentEvent.notes || '',
+      });
+
+      if (insertPayErr) {
+        throw new Error(
+          formatErrorMessage(insertPayErr, 'Failed recording invoice payment in Supabase.')
+        );
+      }
+
+      const { data: refreshedRows, error: refreshErr } = await client
+        .from('invoice_payments')
+        .select('*')
+        .eq('invoice_id', invoice.id)
+        .order('paid_date', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      if (refreshErr) {
+        throw new Error(
+          formatErrorMessage(refreshErr, 'Failed reloading invoice payment history.')
+        );
+      }
+
+      chronologicalHistory = sortInvoicePaymentsChronological(
+        ((refreshedRows || []) as Array<Record<string, unknown>>).map(
+          mapInvoicePaymentRow
+        )
+      );
+    } else {
+      const existingAll = await readJsonSettingFromSupabase<InvoicePaymentRecord[]>(
+        SETTINGS_KEY_INVOICE_PAYMENTS,
+        []
+      );
+      const priorForInv = existingAll.filter((p) => p.invoice_id === invoice.id);
+      const nextAll = [...existingAll];
+
+      if (
+        priorForInv.length === 0 &&
+        paymentEvent.legacyBaseline &&
+        paymentEvent.legacyBaseline.amount_paid > 0
+      ) {
+        nextAll.push({
+          id: `PAY-${Date.now()}-BASE`,
+          invoice_id: invoice.id,
+          amount_paid: Math.round(paymentEvent.legacyBaseline.amount_paid),
+          payment_mode: paymentEvent.legacyBaseline.payment_mode,
+          paid_date: paymentEvent.legacyBaseline.paid_date,
+          status: paymentEvent.legacyBaseline.status,
+          notes: paymentEvent.legacyBaseline.notes,
+          created_at: new Date().toISOString(),
+        });
+      }
+
+      nextAll.push({
+        id: `PAY-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+        invoice_id: invoice.id,
+        amount_paid: Math.max(0, Math.round(paymentEvent.amount_paid)),
+        payment_mode: paymentEvent.payment_mode,
+        paid_date: paymentEvent.paid_date,
+        status: paymentEvent.status,
+        notes: paymentEvent.notes || '',
+        created_at: new Date().toISOString(),
+      });
+
+      await writeJsonSettingToSupabase(SETTINGS_KEY_INVOICE_PAYMENTS, nextAll);
+      chronologicalHistory = sortInvoicePaymentsChronological(
+        nextAll.filter((p) => p.invoice_id === invoice.id)
+      );
+    }
+  }
+
+  const cumulativePaid =
+    chronologicalHistory.length > 0
+      ? Math.round(
+          chronologicalHistory.reduce((sum, p) => sum + (Number(p.amount_paid) || 0), 0)
+        )
+      : Math.max(0, Math.round(invoice.amount_paid || 0));
+  const latestPayment =
+    chronologicalHistory.length > 0
+      ? chronologicalHistory[chronologicalHistory.length - 1]
+      : null;
+  const nextBalanceDue =
+    invoice.payment_status === 'Paid & Closed'
+      ? 0
+      : Math.max(0, Math.round(invoice.total_payable_to_owner - cumulativePaid));
+
+  const enrichedInvoice: InvoiceRecord = {
+    ...invoice,
+    amount_paid: cumulativePaid,
+    balance_due: nextBalanceDue,
+    paid_date: latestPayment?.paid_date || invoice.paid_date || invoice.paid_at || null,
+    paid_at: latestPayment?.paid_date || invoice.paid_at || null,
+    payment_mode: latestPayment?.payment_mode || invoice.payment_mode || null,
+    payment_notes: latestPayment?.notes ?? invoice.payment_notes ?? '',
+    payment_history: chronologicalHistory,
+  };
+
+  const savedParent = await upsertInvoiceToSupabase(enrichedInvoice);
+  return {
+    ...savedParent,
+    payment_history: chronologicalHistory,
+    payment_mode: enrichedInvoice.payment_mode,
+    payment_notes: enrichedInvoice.payment_notes,
+    paid_date: enrichedInvoice.paid_date,
+    paid_at: enrichedInvoice.paid_at,
+  };
 }
 
 export async function saveAppSettingsToSupabase(

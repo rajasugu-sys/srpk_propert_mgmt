@@ -5,6 +5,7 @@ export type PaymentStatus =
   | 'Partially Paid'
   | 'Partially Paid & Closed'
   | 'Paid & Closed';
+export type PaymentMode = 'GPay' | 'PhonePe' | 'Credit' | 'Cash';
 export type UtilityProvider = 'BESCOM' | 'TNEB';
 export type EbCollectionMode = 'Unpaid' | 'Paid';
 export type CommonEbMode = 'shared' | 'fixed' | 'exempt';
@@ -129,6 +130,17 @@ export interface UtilityReading {
   captured_at: string;
 }
 
+export interface InvoicePaymentRecord {
+  id: string;
+  invoice_id: string;
+  amount_paid: number;
+  payment_mode: PaymentMode;
+  paid_date: string; // YYYY-MM-DD
+  status: Exclude<PaymentStatus, 'Unpaid'>;
+  notes: string;
+  created_at: string;
+}
+
 export interface InvoiceRecord {
   id: string;
   invoice_number?: string;
@@ -167,6 +179,10 @@ export interface InvoiceRecord {
   amount_paid: number;
   balance_due: number;
   payment_status: PaymentStatus;
+  payment_mode?: PaymentMode | null;
+  payment_notes?: string;
+  paid_date?: string | null;
+  payment_history?: InvoicePaymentRecord[];
   is_locked: boolean;
   keb_account_id?: string;
   water_reference?: string;

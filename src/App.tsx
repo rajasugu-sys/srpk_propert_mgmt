@@ -71,6 +71,8 @@ import {
   deletePropertyFromSupabase,
   fetchEstateDataFromSupabase,
   insertInvoiceToSupabase,
+  type InvoicePaymentEventInput,
+  recordInvoicePaymentAndUpdateToSupabase,
   saveAppSettingsToSupabase,
   upsertChitFundToSupabase,
   upsertExpensesToSupabase,
@@ -1671,13 +1673,19 @@ function AppContent() {
   };
 
   const handleUpdateInvoice = async (
-    updatedInvoice: InvoiceRecord
+    updatedInvoice: InvoiceRecord,
+    paymentEvent?: InvoicePaymentEventInput | null
   ): Promise<boolean> => {
     const prevState = datasetRef.current;
 
     const res = await runVerifiedMutation(
       async () => {
-        const savedPrimary = await upsertInvoiceToSupabase(updatedInvoice);
+        const savedPrimary = paymentEvent
+          ? await recordInvoicePaymentAndUpdateToSupabase(
+              updatedInvoice,
+              paymentEvent
+            )
+          : await upsertInvoiceToSupabase(updatedInvoice);
         const nextInvoicesRaw = prevState.invoices.map((inv) =>
           inv.id === savedPrimary.id ? savedPrimary : inv
         );

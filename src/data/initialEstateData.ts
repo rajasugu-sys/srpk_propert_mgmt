@@ -585,10 +585,14 @@ function makeSeedInvoice(params: {
     }),
     motor_bill_amount: motorBillAmount,
     others_amount: othersAmount,
-    due_date: `${reading.billing_month}-05`,
-    generated_at: '2026-11-05T12:00:00Z',
+    due_date: (() => {
+      const [y, m] = reading.billing_month.split('-').map(Number);
+      const next = new Date(y, m, 10);
+      return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-10`;
+    })(),
+    generated_at: '2026-12-04T12:00:00Z',
     paid_at: paidAt,
-    closed_at: isLocked ? paidAt || '2026-11-06' : null,
+    closed_at: isLocked ? paidAt || '2026-12-06' : null,
   };
 }
 
